@@ -22,3 +22,6 @@ cmake --build build -j2
 ctest --test-dir build --output-on-failure
 ./build/gateG1Bus
 ```
+
+## version control
+commits are made locally on `zero` (mirrored to `/mnt/hd2/velaArchive/velaUma.git`) and pushed to github from my laptop so `zero` stays offline with no cloud credentials.
