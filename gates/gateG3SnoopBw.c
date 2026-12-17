@@ -258,15 +258,15 @@ static int initHostPtrBuf(const VkCtx *ctx, size_t bytes, size_t minHostAlign,
     }
     if (mt < 0) { destroyHostPtrBuf(ctx, out); return -1; }
 
-    bool useDed = (dedReq.requiresDedicatedAllocation != VK_FALSE) ||
-                  (dedReq.prefersDedicatedAllocation != VK_FALSE);
-    VkMemoryDedicatedAllocateInfo dedAi = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-        .buffer = out->buf
-    };
+    if (dedReq.requiresDedicatedAllocation != VK_FALSE) {
+        fprintf(stderr, "[FAIL] Host pointer import cannot satisfy requiresDedicatedAllocation (VUID 02806)\n");
+        destroyHostPtrBuf(ctx, out);
+        return -1;
+    }
+    bool useDed = false;
     VkImportMemoryHostPointerInfoEXT impHost = {
         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
-        .pNext = useDed ? (const void *)&dedAi : NULL,
+        .pNext = NULL,
         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
         .pHostPointer = ptr
     };
@@ -292,11 +292,12 @@ static uint32_t fillWriteOnly(void *dst, size_t bytes, uint32_t seed) {
     uint32_t *w = (uint32_t *)dst;
     size_t n = bytes / sizeof(uint32_t);
     uint32_t sum = 0;
+    uint32_t mult = (2654435761u ^ (seed * 0x9E3779B1u)) | 1u;
     for (size_t i = 0; i < n; i += 4) {
-        uint32_t v0 = (uint32_t)((i + 0u) * 2654435761u + seed);
-        uint32_t v1 = (uint32_t)((i + 1u) * 2654435761u + seed);
-        uint32_t v2 = (uint32_t)((i + 2u) * 2654435761u + seed);
-        uint32_t v3 = (uint32_t)((i + 3u) * 2654435761u + seed);
+        uint32_t v0 = (uint32_t)((i + 0u) * mult + seed * 0x85EBCA6Bu);
+        uint32_t v1 = (uint32_t)((i + 1u) * mult + seed * 0xC2B2AE35u);
+        uint32_t v2 = (uint32_t)((i + 2u) * mult + seed * 0x27D4EB2Fu);
+        uint32_t v3 = (uint32_t)((i + 3u) * mult + seed * 0x165667B1u);
         w[i + 0] = v0;
         w[i + 1] = v1;
         w[i + 2] = v2;
@@ -532,9 +533,8 @@ int main(void) {
 
     void *pWc = NULL;
     if (vkMapMemory(ctx.dev, wcBuf.mem, 0, G3_BUF_BYTES, 0, &pWc) != VK_SUCCESS) goto cleanup;
-    pathExp[2] = fillWriteOnly(pWc, G3_BUF_BYTES, 0x3333u);
 
-    /* Populate Path 3 DEV_LOCAL with its own distinct seed (0x4444u) via wcBuf, then restore wcBuf to 0x3333u. */
+    /* Populate Path 3 DEV_LOCAL with its own distinct seed (0x4444u) via wcBuf, then fill wcBuf with 0x3333u. */
     pathExp[3] = fillWriteOnly(pWc, G3_BUF_BYTES, 0x4444u);
     if (vkResetFences(ctx.dev, 1, &fence) != VK_SUCCESS ||
         vkResetCommandBuffer(cmd, 0) != VK_SUCCESS) {
@@ -588,7 +588,7 @@ int main(void) {
     }
 
     /* 2. Dirty-line (write-only CPU fill -> immediate GPU read) + full pipeline + scalar CPU read-back (N=15). */
-    double fillBw[3][G3_PIPE_TRIALS], dirtyGpuBw[3][G3_PIPE_TRIALS], pipeBw[3][G3_PIPE_TRIALS], cpuRdBw[2][G3_PIPE_TRIALS];
+    double fillBw[3][G3_PIPE_TRIALS], dirtyGpuBw[3][G3_PIPE_TRIALS], dirtyRatio[G3_PIPE_TRIALS], pipeBw[3][G3_PIPE_TRIALS], cpuRdBw[2][G3_PIPE_TRIALS];
     if (vkMapMemory(ctx.dev, wcBuf.mem, 0, G3_BUF_BYTES, 0, &pWc) != VK_SUCCESS) goto cleanup;
     for (int t = 0; t < G3_PIPE_TRIALS; t++) {
         uint64_t t0, t1, t2;
@@ -646,12 +646,14 @@ int main(void) {
         t1 = nowMonoNs();
         if (c2 != e2) { fprintf(stderr, "[FAIL] CPU read mismatch Path 2\n"); vkUnmapMemory(ctx.dev, wcBuf.mem); goto cleanup; }
         cpuRdBw[1][t] = (double)G3_BUF_BYTES / (double)(t1 - t0);
+        dirtyRatio[t] = dirtyGpuBw[0][t] / dirtyGpuBw[2][t];
     }
     vkUnmapMemory(ctx.dev, wcBuf.mem);
 
-    StatSummary stGpu[4], stRatio, stFill[3], stDirty[3], stPipe[3], stCpuRd[2];
+    StatSummary stGpu[4], stRatio, stDirtyRatio, stFill[3], stDirty[3], stPipe[3], stCpuRd[2];
     for (int i = 0; i < 4; i++) calcStats(bw[i], G3_TRIALS, &stGpu[i]);
     calcStats(ratioArr, G3_TRIALS, &stRatio);
+    calcStats(dirtyRatio, G3_PIPE_TRIALS, &stDirtyRatio);
     for (int i = 0; i < 3; i++) {
         calcStats(fillBw[i], G3_PIPE_TRIALS, &stFill[i]);
         calcStats(dirtyGpuBw[i], G3_PIPE_TRIALS, &stDirty[i]);
@@ -674,15 +676,15 @@ int main(void) {
     printf("\n=== Write-Only Fill, Dirty-Line GPU Snoop, & Scalar CPU Read (N=%d) ===\n", G3_PIPE_TRIALS);
     printf("Write-only CPU fill : udmabuf=%.2f | hostPtr=%.2f | GTT_WC=%.2f GB/s\n",
            stFill[0].median, stFill[1].median, stFill[2].median);
-    printf("Dirty-line GPU read : udmabuf=%.2f | hostPtr=%.2f | GTT_WC=%.2f GB/s\n",
-           stDirty[0].median, stDirty[1].median, stDirty[2].median);
+    printf("Dirty-line GPU read : udmabuf=%.2f | hostPtr=%.2f | GTT_WC=%.2f GB/s (ratio med=%.1f%% CI [%.1f%%, %.1f%%])\n",
+           stDirty[0].median, stDirty[1].median, stDirty[2].median, stDirtyRatio.median * 100.0, stDirtyRatio.ciLo * 100.0, stDirtyRatio.ciHi * 100.0);
     printf("End-to-end fill+GPU : udmabuf=%.2f | hostPtr=%.2f | GTT_WC=%.2f GB/s\n",
            stPipe[0].median, stPipe[1].median, stPipe[2].median);
     printf("Scalar CPU read-back: udmabuf WB=%.2f vs GTT_WC USWC=%.2f GB/s (%.1fx cliff)\n",
            stCpuRd[0].median, stCpuRd[1].median, stCpuRd[0].median / stCpuRd[1].median);
 
-    printf("\n[%s] Gate G3 (%s): paired udmabuf/GTT_WC ratio CI [%.1f%%, %.1f%%] (dirty-line GPU=%.2f GB/s)\n",
-           passed ? "PASS" : "FAIL", decision, stRatio.ciLo * 100.0, stRatio.ciHi * 100.0, stDirty[0].median);
+    printf("\n[%s] Gate G3 (%s, clean-snoop criterion): clean CI [%.1f%%, %.1f%%] | dirty-line CI [%.1f%%, %.1f%%]\n",
+           passed ? "PASS" : "FAIL", decision, stRatio.ciLo * 100.0, stRatio.ciHi * 100.0, stDirtyRatio.ciLo * 100.0, stDirtyRatio.ciHi * 100.0);
 
     FILE *jf = fopen("results/gateG3SnoopBw.json", "w");
     if (!jf) {
@@ -708,7 +710,7 @@ int main(void) {
         "  \"devLocalGpuMedGbS\": %.3f, \"devLocalGpuMeanGbS\": %.3f, \"devLocalGpuCiLo\": %.3f, \"devLocalGpuCiHi\": %.3f,\n"
         "  \"pairedRatioMed\": %.4f, \"pairedRatioMean\": %.4f, \"pairedRatioCiLo\": %.4f, \"pairedRatioCiHi\": %.4f,\n"
         "  \"writeOnlyFillUdmabufGbS\": %.3f, \"writeOnlyFillHostPtrGbS\": %.3f, \"writeOnlyFillGttWcGbS\": %.3f,\n"
-        "  \"dirtyGpuUdmabufGbS\": %.3f, \"dirtyGpuHostPtrGbS\": %.3f, \"dirtyGpuGttWcGbS\": %.3f,\n"
+        "  \"dirtyGpuUdmabufGbS\": %.3f, \"dirtyGpuHostPtrGbS\": %.3f, \"dirtyGpuGttWcGbS\": %.3f, \"dirtyRatioMed\": %.4f, \"dirtyRatioCiLo\": %.4f, \"dirtyRatioCiHi\": %.4f,\n"
         "  \"endToEndUdmabufGbS\": %.3f, \"endToEndHostPtrGbS\": %.3f, \"endToEndGttWcGbS\": %.3f,\n"
         "  \"scalarCpuReadUdmabufGbS\": %.3f, \"scalarCpuReadGttWcGbS\": %.3f,\n"
         "  \"decision\": \"%s\",\n"
@@ -726,7 +728,7 @@ int main(void) {
         stGpu[3].median, stGpu[3].mean, stGpu[3].ciLo, stGpu[3].ciHi,
         stRatio.median, stRatio.mean, stRatio.ciLo, stRatio.ciHi,
         stFill[0].median, stFill[1].median, stFill[2].median,
-        stDirty[0].median, stDirty[1].median, stDirty[2].median,
+        stDirty[0].median, stDirty[1].median, stDirty[2].median, stDirtyRatio.median, stDirtyRatio.ciLo, stDirtyRatio.ciHi,
         stPipe[0].median, stPipe[1].median, stPipe[2].median,
         stCpuRd[0].median, stCpuRd[1].median,
         decision, passed ? "PASS" : "FAIL");
