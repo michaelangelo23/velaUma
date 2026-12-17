@@ -3,6 +3,7 @@
 #include "velaTypes.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/dma-buf.h>
 #include <linux/memfd.h>
 #include <linux/udmabuf.h>
@@ -12,16 +13,33 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+enum {
+    DMA_IOCTL_MAX_RETRIES = 64
+};
+
 static int xioctl(int fd, unsigned long req, void *arg) {
     int rc;
-    do {
+    for (int i = 0; i < DMA_IOCTL_MAX_RETRIES; i++) {
         rc = ioctl(fd, req, arg);
-    } while (rc < 0 && (errno == EINTR || errno == EAGAIN));
-    return rc;
+        if (rc == 0 || (errno != EINTR && errno != EAGAIN)) {
+            return rc;
+        }
+    }
+    return -1;
 }
 
-static int queryExtBufSupport(const VkCtx *ctx, VkBufferUsageFlags usage,
-                                bool *outDedicated) {
+static size_t runtimePageSize(void) {
+    long ps = sysconf(_SC_PAGESIZE);
+    return (ps > 0) ? (size_t)ps : (size_t)VELA_PAGE_BYTES;
+}
+
+static void resetArenaStruct(DmaArena *a) {
+    memset(a, 0, sizeof(*a));
+    a->memFd = -1;
+    a->dmaBufFd = -1;
+}
+
+static int queryExtBufSupport(const VkCtx *ctx, VkBufferUsageFlags usage) {
     VkPhysicalDeviceExternalBufferInfo extInfo = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
         .usage = usage,
@@ -37,24 +55,21 @@ static int queryExtBufSupport(const VkCtx *ctx, VkBufferUsageFlags usage,
         fprintf(stderr, "[FAIL] DMA-BUF buffer import not supported for usage=0x%x\n", usage);
         return -1;
     }
-    *outDedicated = (feat & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0;
     return 0;
 }
 
 int dmaArenaInit(const VkCtx *ctx, size_t bytes, VkBufferUsageFlags usage, DmaArena *out) {
-    if (!ctx || !ctx->dev || !out || bytes == 0 || (bytes % VELA_PAGE_BYTES) != 0) {
+    if (!out) return -1;
+    resetArenaStruct(out);
+
+    size_t pageSz = runtimePageSize();
+    if (!ctx || !ctx->dev || bytes == 0 || (bytes % pageSz) != 0) {
         return -1;
     }
-    memset(out, 0, sizeof(*out));
-    out->memFd = -1;
-    out->dmaBufFd = -1;
-
-    bool dedOnly = false;
-    if (queryExtBufSupport(ctx, usage, &dedOnly) != 0) {
+    if (queryExtBufSupport(ctx, usage) != 0) {
         return -1;
     }
 
-    /* 1. Probe VkBuffer padded size before creating memfd/udmabuf so backing covers mr.size. */
     VkExternalMemoryBufferCreateInfo extBufCi = {
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
@@ -70,13 +85,34 @@ int dmaArenaInit(const VkCtx *ctx, size_t bytes, VkBufferUsageFlags usage, DmaAr
         fprintf(stderr, "[FAIL] vkCreateBuffer (DMA-BUF) failed\n");
         return -1;
     }
+    out->initialized = true;
+    out->logicalBytes = bytes;
 
-    VkMemoryRequirements mr;
-    vkGetBufferMemoryRequirements(ctx->dev, out->buf, &mr);
-    size_t backingBytes = (mr.size > bytes) ? (size_t)mr.size : bytes;
-    backingBytes = (backingBytes + VELA_PAGE_BYTES - 1) & ~(size_t)(VELA_PAGE_BYTES - 1);
+    VkMemoryDedicatedRequirements dedReq = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS
+    };
+    VkMemoryRequirements2 mr2 = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+        .pNext = &dedReq
+    };
+    VkBufferMemoryRequirementsInfo2 bmri2 = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
+        .buffer = out->buf
+    };
+    vkGetBufferMemoryRequirements2(ctx->dev, &bmri2, &mr2);
+    VkMemoryRequirements mr = mr2.memoryRequirements;
+    bool useDedicated = (dedReq.requiresDedicatedAllocation != VK_FALSE) ||
+                        (dedReq.prefersDedicatedAllocation != VK_FALSE);
 
-    /* 2. Create shrink-sealed memfd with WB cacheable MAP_SHARED CPU mapping. */
+    /* Checked size calculation: cover max(bytes, mr.size) rounded up to pageSz within off_t. */
+    uint64_t reqU64 = (mr.size > (VkDeviceSize)bytes) ? (uint64_t)mr.size : (uint64_t)bytes;
+    if (reqU64 > (uint64_t)SIZE_MAX - pageSz || reqU64 > (uint64_t)INT64_MAX - pageSz) {
+        fprintf(stderr, "[FAIL] Arena size overflow\n");
+        dmaArenaDestroy(ctx, out);
+        return -1;
+    }
+    size_t backingBytes = (size_t)(((reqU64 + pageSz - 1) / pageSz) * pageSz);
+
     int mfd = memfd_create("velaArena", MFD_ALLOW_SEALING | MFD_CLOEXEC);
     if (mfd < 0) {
         perror("[FAIL] memfd_create");
@@ -99,9 +135,8 @@ int dmaArenaInit(const VkCtx *ctx, size_t bytes, VkBufferUsageFlags usage, DmaAr
         return -1;
     }
     out->hostPtr = ptr;
-    out->bytes = backingBytes;
+    out->backingBytes = backingBytes;
 
-    /* 3. Export memfd pages as a kernel DMA-BUF via /dev/udmabuf. */
     int udev = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
     if (udev < 0) {
         perror("[FAIL] open /dev/udmabuf");
@@ -125,7 +160,6 @@ int dmaArenaInit(const VkCtx *ctx, size_t bytes, VkBufferUsageFlags usage, DmaAr
     }
     out->dmaBufFd = dmabuf;
 
-    /* 4. Intersect buffer memoryTypeBits with fd properties; keep CLOEXEC dup for sync ioctls. */
     PFN_vkGetMemoryFdPropertiesKHR pfnGetFdProps =
         (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(ctx->dev, "vkGetMemoryFdPropertiesKHR");
     if (!pfnGetFdProps) {
@@ -180,7 +214,7 @@ int dmaArenaInit(const VkCtx *ctx, size_t bytes, VkBufferUsageFlags usage, DmaAr
     };
     VkImportMemoryFdInfoKHR impFd = {
         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
-        .pNext = dedOnly ? (const void *)&dedAi : NULL,
+        .pNext = useDedicated ? (const void *)&dedAi : NULL,
         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
         .fd = importFd
     };
@@ -206,28 +240,33 @@ int dmaArenaInit(const VkCtx *ctx, size_t bytes, VkBufferUsageFlags usage, DmaAr
 
     out->memTypeIdx = (uint32_t)mt;
     out->memFlags   = ctx->memProps.memoryTypes[mt].propertyFlags;
-    out->dedicated  = dedOnly;
+    out->dedicated  = useDedicated;
     return 0;
 }
 
 int dmaArenaSync(const DmaArena *arena, uint64_t syncFlags) {
-    if (!arena || arena->dmaBufFd < 0) return -1;
+    if (!arena || !arena->initialized || arena->dmaBufFd < 0) return -1;
+    if ((syncFlags & ~DMA_BUF_SYNC_VALID_FLAGS_MASK) != 0) return -1;
+    if ((syncFlags & DMA_BUF_SYNC_RW) == 0) return -1;
+
     struct dma_buf_sync s = { .flags = syncFlags };
     return xioctl(arena->dmaBufFd, DMA_BUF_IOCTL_SYNC, &s);
 }
 
 void dmaArenaDestroy(const VkCtx *ctx, DmaArena *arena) {
     if (!arena) return;
+    if (!arena->initialized) {
+        resetArenaStruct(arena);
+        return;
+    }
     if (ctx && ctx->dev) {
         if (arena->buf) vkDestroyBuffer(ctx->dev, arena->buf, NULL);
         if (arena->mem) vkFreeMemory(ctx->dev, arena->mem, NULL);
     }
-    if (arena->hostPtr && arena->hostPtr != MAP_FAILED && arena->bytes > 0) {
-        munmap(arena->hostPtr, arena->bytes);
+    if (arena->hostPtr && arena->hostPtr != MAP_FAILED && arena->backingBytes > 0) {
+        munmap(arena->hostPtr, arena->backingBytes);
     }
     if (arena->dmaBufFd >= 0) close(arena->dmaBufFd);
     if (arena->memFd >= 0)    close(arena->memFd);
-    memset(arena, 0, sizeof(*arena));
-    arena->memFd = -1;
-    arena->dmaBufFd = -1;
+    resetArenaStruct(arena);
 }
