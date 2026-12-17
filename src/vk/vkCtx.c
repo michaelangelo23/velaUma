@@ -43,7 +43,8 @@ static int pickQueueFam(VkPhysicalDevice physDev, uint32_t *outFam, uint32_t *ou
     return -1;
 }
 
-int vkCtxInit(VkCtx *ctx, const char **devExts, uint32_t extCnt) {
+int vkCtxInitWithFeatures(VkCtx *ctx, const char **devExts, uint32_t extCnt,
+                          const void *pNextFeatures) {
     if (!ctx) return -1;
     memset(ctx, 0, sizeof(*ctx));
 
@@ -83,6 +84,7 @@ int vkCtxInit(VkCtx *ctx, const char **devExts, uint32_t extCnt) {
     };
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = pNextFeatures,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
         .enabledExtensionCount = extCnt,
@@ -106,6 +108,10 @@ int vkCtxInit(VkCtx *ctx, const char **devExts, uint32_t extCnt) {
         return -1;
     }
     return 0;
+}
+
+int vkCtxInit(VkCtx *ctx, const char **devExts, uint32_t extCnt) {
+    return vkCtxInitWithFeatures(ctx, devExts, extCnt, NULL);
 }
 
 void vkCtxDestroy(VkCtx *ctx) {

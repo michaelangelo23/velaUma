@@ -82,3 +82,17 @@
   - Clean GPU-only (`N=30` balanced): `udmabuf = 34.17` (`mean 34.30`, `CI [34.18, 34.42]`), `hostPtr = 33.97`, `GTT_WC = 34.79`, `DEV_LOCAL = 36.34 GB/s`; paired clean ratio **`98.2%` med (`CI [98.2%, 98.9%]`, `GO`)**.
   - Dirty-line GPU read (`N=15`): `udmabuf = 19.24`, `hostPtr = 24.30`, `GTT_WC = 34.62 GB/s` (paired dirty ratio **`55.5%` med, `CI [52.9%, 64.0%]`**).
   - Scalar CPU read-back: `udmabuf WB = 14.97 GB/s` vs `GTT_WC USWC = 0.04 GB/s` (`413.8x` cliff).
+
+## Gate G4 ? Exact Shader Math, ACO `v_pk_fma_f16` ISA & Throughput (`[PASS]`, `2026-12-18`)
+- **Hypothesis:** Verify 0 bit-error INT32 parity across `INT8->FP32` (`v_fma_f32`), `INT8->4x FP16x2` (`v_pk_fma_f16`), and native `INT4->1x FP16x2` (`v_pk_fma_f16`), audit ACO ISA (`VK_KHR_pipeline_executable_properties`), and measure `Q=1` stream vs `Q=8` LDS-tiled batch `128-d` throughput (AoS layout on `udmabuf`).
+- **Live Result (`results/gateG4Shader.json`, `N=20` balanced trials, `dpm=high`, `gov=performance`):**
+  - **Exactness (`0` errors):** `262,144` exhaustive `INT8` checks (`65,536` pairs x 2 lanes x 2 kernels) `[PASS]`, `INT8` `K=31,32,33,128` extrema+random `[PASS]`, `INT4` exhaustive `256` pairs x 8 lanes + `K=31,32,33,128` extrema `[PASS]`, `24,576` `128-d Q=8` batch dots `[PASS]`.
+  - **ACO ISA & Spills:**
+    - `INT8_FP32`: `VGPRs=18`, `SGPRs=10`, `LDS=4096 B`, `spills=0 B`, `v_fma_f32=1`
+    - `INT8_FP16x2`: `VGPRs=110`, `SGPRs=12`, `LDS=4096 B`, `spills=0 B`, `v_pk_fma_f16=1`, `v_fma_mix=0`
+    - `INT4_FP16x2`: `VGPRs=34`, `SGPRs=12`, `LDS=2048 B`, `spills=0 B`, `v_pk_fma_f16=1`, `v_fma_mix=0`
+  - **Throughput (`128-d` AoS on `udmabuf`):**
+    - `INT8_FP32`: Stream Q=1 **`9.20 GMAC/s`** | Batch Q=8 **`40.47 GMAC/s`** (`CI [40.45, 40.53]`)
+    - `INT8_FP16x2`: Stream Q=1 **`8.36 GMAC/s`** | Batch Q=8 **`27.37 GMAC/s`** (`CI [27.30, 27.42]`)
+    - `INT4_FP16x2`: Stream Q=1 **`15.83 GMAC/s`** | Batch Q=8 **`79.20 GMAC/s`** (`CI [78.95, 79.58]`, **`1.96x`** over `INT8_FP32`, **`2.89x`** over `INT8_FP16x2`)
+- **Lesson:** Empirical silicon confirms `claude`'s audit: for `INT8` reranking, exact `INT8_FP32` beats 4-way `INT8_FP16x2` (`40.47` vs `27.37 GMAC/s`, `18` vs `110` VGPRs), while native `INT4_FP16x2` with `v_pk_fma_f16` wins decisively (`79.20 GMAC/s`, `34` VGPRs, `2x` less DDR4 traffic).

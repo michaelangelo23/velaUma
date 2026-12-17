@@ -1,0 +1,114 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer DbBuf {
+    uint words[];
+} dbBuf;
+
+layout(std430, set = 0, binding = 1) readonly buffer QBuf {
+    uint words[];
+} qBuf;
+
+layout(std430, set = 0, binding = 2) writeonly buffer OutScores {
+    int scores[];
+} outScores;
+
+layout(push_constant) uniform Push {
+    uint nVecs;
+    uint kWords;   /* ceil(dim / 4), up to 32 (128-d) */
+    uint nQueries; /* 1..8 */
+} pc;
+
+shared f16vec2 qHi[8][64];
+shared f16vec2 qLo[8][64];
+
+void splitBal4(int x, out float16_t hOut, out float16_t lOut) {
+    /* x in [-128, 127]: x + 136 >= 8, so >> 4 is exact floor((x + 8)/16). */
+    int h = ((x + 136) >> 4) - 8;
+    int l = x - (h << 4);
+    hOut = float16_t(h);
+    lOut = float16_t(l);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint vid = gl_GlobalInvocationID.x;
+
+    for (uint i = lid; i < pc.nQueries * pc.kWords; i += 64u) {
+        uint q = i / pc.kWords;
+        uint w = i - q * pc.kWords;
+        uint qw = qBuf.words[q * pc.kWords + w];
+        float16_t h0, l0, h1, l1, h2, l2, h3, l3;
+        splitBal4(bitfieldExtract(int(qw), 0, 8), h0, l0);
+        splitBal4(bitfieldExtract(int(qw), 8, 8), h1, l1);
+        splitBal4(bitfieldExtract(int(qw), 16, 8), h2, l2);
+        splitBal4(bitfieldExtract(int(qw), 24, 8), h3, l3);
+        qHi[q][w * 2u + 0u] = f16vec2(h0, h1);
+        qLo[q][w * 2u + 0u] = f16vec2(l0, l1);
+        qHi[q][w * 2u + 1u] = f16vec2(h2, h3);
+        qLo[q][w * 2u + 1u] = f16vec2(l2, l3);
+    }
+    barrier();
+
+    if (vid >= pc.nVecs) return;
+
+    int accHH[8], accHL[8], accLH[8], accLL[8];
+    f16vec2 pHH[8], pHL[8], pLH[8], pLL[8];
+    for (uint q = 0u; q < pc.nQueries; q++) {
+        accHH[q] = 0; accHL[q] = 0; accLH[q] = 0; accLL[q] = 0;
+        pHH[q] = f16vec2(0.0hf);
+        pHL[q] = f16vec2(0.0hf);
+        pLH[q] = f16vec2(0.0hf);
+        pLL[q] = f16vec2(0.0hf);
+    }
+
+    uint base = vid * pc.kWords;
+    /* Chunk every 8 u32 words (= 16 f16vec2 steps = 32 elements -> |lane| <= 1024 << 2048). */
+    for (uint w0 = 0u; w0 < pc.kWords; w0 += 8u) {
+        uint wEnd = min(w0 + 8u, pc.kWords);
+        for (uint w = w0; w < wEnd; w++) {
+            uint dw = dbBuf.words[base + w];
+            float16_t h0, l0, h1, l1, h2, l2, h3, l3;
+            splitBal4(bitfieldExtract(int(dw), 0, 8), h0, l0);
+            splitBal4(bitfieldExtract(int(dw), 8, 8), h1, l1);
+            splitBal4(bitfieldExtract(int(dw), 16, 8), h2, l2);
+            splitBal4(bitfieldExtract(int(dw), 24, 8), h3, l3);
+
+            f16vec2 dHi0 = f16vec2(h0, h1);
+            f16vec2 dLo0 = f16vec2(l0, l1);
+            f16vec2 dHi1 = f16vec2(h2, h3);
+            f16vec2 dLo1 = f16vec2(l2, l3);
+            uint k0 = w * 2u;
+
+            for (uint q = 0u; q < pc.nQueries; q++) {
+                f16vec2 qH0 = qHi[q][k0 + 0u];
+                f16vec2 qL0 = qLo[q][k0 + 0u];
+                f16vec2 qH1 = qHi[q][k0 + 1u];
+                f16vec2 qL1 = qLo[q][k0 + 1u];
+
+                pHH[q] = fma(dHi0, qH0, pHH[q]);
+                pHL[q] = fma(dHi0, qL0, pHL[q]);
+                pLH[q] = fma(dLo0, qH0, pLH[q]);
+                pLL[q] = fma(dLo0, qL0, pLL[q]);
+
+                pHH[q] = fma(dHi1, qH1, pHH[q]);
+                pHL[q] = fma(dHi1, qL1, pHL[q]);
+                pLH[q] = fma(dLo1, qH1, pLH[q]);
+                pLL[q] = fma(dLo1, qL1, pLL[q]);
+            }
+        }
+        /* Flush exact integer partials into INT32 every <=16 f16vec2 steps. */
+        for (uint q = 0u; q < pc.nQueries; q++) {
+            ivec2 iHH = ivec2(pHH[q]); accHH[q] += iHH.x + iHH.y; pHH[q] = f16vec2(0.0hf);
+            ivec2 iHL = ivec2(pHL[q]); accHL[q] += iHL.x + iHL.y; pHL[q] = f16vec2(0.0hf);
+            ivec2 iLH = ivec2(pLH[q]); accLH[q] += iLH.x + iLH.y; pLH[q] = f16vec2(0.0hf);
+            ivec2 iLL = ivec2(pLL[q]); accLL[q] += iLL.x + iLL.y; pLL[q] = f16vec2(0.0hf);
+        }
+    }
+
+    for (uint q = 0u; q < pc.nQueries; q++) {
+        outScores.scores[q * pc.nVecs + vid] =
+            256 * accHH[q] + 16 * (accHL[q] + accLH[q]) + accLL[q];
+    }
+}
