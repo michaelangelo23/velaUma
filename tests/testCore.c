@@ -168,12 +168,19 @@ static int testDmaArenaGuardsAndLoop(void) {
     int fdsEnd = countOpenFds();
     printf("[NOTE] dmaArena 10x 16MiB loop: RSS %ld->%ld KiB (%+ld), openFds %d->%d (%+d)\n",
            rssWarm, rssEnd, rssEnd - rssWarm, fdsWarm, fdsEnd, fdsEnd - fdsWarm);
-    if (rssEnd - rssWarm > 4096 || fdsEnd != fdsWarm) {
+    if (fdsWarm <= 0 || fdsEnd <= 0 || rssEnd - rssWarm > 4096 || fdsEnd != fdsWarm) {
         vkCtxDestroy(&ctx);
         return -1;
     }
 
     if (dmaArenaInit(&ctx, 2 * VELA_SLAB_BYTES, usage, &a) != 0) {
+        vkCtxDestroy(&ctx);
+        return -1;
+    }
+    /* Verify START-only (missing READ/WRITE) and unknown flag bits fail on LIVE arena. */
+    if (dmaArenaSync(&a, DMA_BUF_SYNC_START) == 0 ||
+        dmaArenaSync(&a, 0x8000ULL) == 0) {
+        dmaArenaDestroy(&ctx, &a);
         vkCtxDestroy(&ctx);
         return -1;
     }

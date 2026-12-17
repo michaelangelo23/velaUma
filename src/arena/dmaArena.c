@@ -21,7 +21,7 @@ static int xioctl(int fd, unsigned long req, void *arg) {
     int rc;
     for (int i = 0; i < DMA_IOCTL_MAX_RETRIES; i++) {
         rc = ioctl(fd, req, arg);
-        if (rc == 0 || (errno != EINTR && errno != EAGAIN)) {
+        if (rc >= 0 || (errno != EINTR && errno != EAGAIN)) {
             return rc;
         }
     }
