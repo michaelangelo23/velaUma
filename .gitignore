@@ -1,0 +1,12 @@
+build/
+*.o
+*.a
+*.so
+*.spv
+*.skel.h
+*.vshard
+*.vmeta
+*.vprf
+*.bin
+*.tmp
+.cache/
