@@ -20,3 +20,13 @@
 - [NOTE] G3 tightened: benchmark & label all 4 RADV 25.0.7 paths (`udmabuf ttm_cached`, `external_memory_host`, native `GTT_WC` USWC, native `DEVICE_LOCAL` UMA carve-out) plus full fill+read pipeline.
 - [NOTE] G4 tightened: benchmark all 3 exact kernels (`INT8->FP32`, `INT8->4x FP16x2`, `INT4->1x FP16x2`), 4 separate accumulators, `INT32` combine/reduction, all 65,536 pairs + lengths 31/32/33/128 + extrema, `VK_KHR_pipeline_executable_properties` + `RADV_DEBUG=nocache,shaders`.
 - [NOTE] G5 tightened: companion `tp_btf/sched_switch` + `PERF_EVENT_ARRAY` (`BPF_F_CURRENT_CPU`) -> `BPF_MAP_TYPE_TASK_STORAGE` (since Linux 6.14 SCX lacks `bpf_perf_event_read_value`); tracing-only first, then full SCX switching (keeping `sshd`/`PF_WQ_WORKER` fast-pathed) or explicitly enrolled worker TIDs.
+
+## Gate G1 ? DDR4 UMA Bus Interference Proof (`[PASS]`, `2026-12-18`)
+- **Hypothesis:** Concurrent Zen 1 CPU memory streaming (`2T` pinned to physical cores `cpu0,cpu2`; `4T` across `cpu0..3`) drops Vega 3 `GTT_WC` copy bandwidth (`2 x 128 MiB = 256 MiB` DDR4 traffic/copy) by `>= 20%` (95% CI lower bound).
+- **Live Result (`results/gateG1Bus.json`, `N=30` interleaved trials, `dpm=high`, `gov=performance`, `tsPeriod=40.00 ns`):**
+  - GPU Solo: **`32.00 GB/s`** median (`95% CI [30.98, 32.32]`, no-load drift `0.05%`)
+  - GPU + 2T STREAM: **`17.46 GB/s`** median -> **`-45.4%` drop** (`95% CI [42.7%, 46.0%]`)
+  - GPU + 4T STREAM: **`16.47 GB/s`** median -> **`-48.5%` drop** (`95% CI [46.1%, 49.3%]`)
+  - CPU 2T STREAM: `30.17 -> 25.68 GB/s` (`-14.9%`); CPU 4T STREAM: `31.86 -> 34.73 GB/s` *(short ~25 ms conc window vs 200 ms solo)*
+- **Unit Tests:** `testCore` (`4/4` `[PASS]`) + GPU `0x5A` copy integrity `[PASS]`.
+- **Lesson:** Real DDR4 bus contention on `zero` cuts Vega 3 bandwidth nearly in half (`-45.4%` to `-48.5%`), strongly validating the need for bus-aware scheduling (`G5`).
