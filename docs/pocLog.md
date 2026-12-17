@@ -60,3 +60,17 @@
   - Full CPU-fill/checksum + GPU-read pipeline: `udmabuf = 3.91 GB/s`, `hostPtr = 4.34 GB/s` vs `GTT_WC = 0.04 GB/s`
   - CPU read-back (`SHA-NI` proxy): `udmabuf WB = 15.06 GB/s` vs `GTT_WC USWC = 0.04 GB/s` (**`422.6x` USWC read cliff**)
 - **Lesson:** `udmabuf` gives `98.1%` of `GTT_WC` GPU read speed with zero `USERPTR` HMM storms AND avoids the `422.6x` USWC CPU-read cliff for `SHA-NI`.
+
+## Gate G3 Hardening & Dirty-Line Snoop Measurement (`[PASS]`, `2026-12-18`)
+- **Fixes Applied After 5-Bot Audit:**
+  - Added `VK_BUFFER_USAGE_TRANSFER_SRC_BIT` to `wcBuf` (VUID 00118) + `TRANSFER_WRITE -> COMPUTE_SHADER/SHADER_READ` barrier after copy to `devBuf`.
+  - Enforced `minImportedHostPointerAlignment`, `mr.alignment`, `vkGetPhysicalDeviceExternalBufferProperties`, `vkGetBufferMemoryRequirements2` dedicated reqs, and `mlock` status logging in `initHostPtrBuf`.
+  - Added `VK_QUEUE_FAMILY_FOREIGN_EXT` acquire/release for Path 0 (`udmabuf`), explicit `outSum` clearing + distinct per-path & per-trial seeds, end timestamp before visibility barrier, rotated trial order `(t+k)&3`, paired per-trial ratio CI, and decision-derived verdict.
+  - Replaced mixed fill+read with pure write-only `fillWriteOnly` (register checksum) and added separate **dirty-line (`CPU write -> GPU read`)** measurements alongside clean GPU-only and scalar CPU read-back.
+- **Live Result (`results/gateG3SnoopBw.json`, `N=30` balanced GPU / `N=15` dirty-line & pipeline):**
+  - Clean GPU-only (`64 MiB`): `udmabuf = 34.14` (`mean 34.28`, `CI [34.16, 34.40]`), `hostPtr = 33.93`, `GTT_WC = 34.78`, `DEV_LOCAL = 36.37 GB/s`; paired `udmabuf/GTT_WC` ratio **`98.2%` med (`95% CI [98.2%, 98.9%]`, `[PASS] GO`)**.
+  - Write-only CPU fill: `udmabuf = 8.05`, `hostPtr = 7.91`, `GTT_WC = 11.64 GB/s`.
+  - Dirty-line GPU read (`CPU write -> GPU read`): `udmabuf = 19.47`, `hostPtr = 22.11`, `GTT_WC = 34.78 GB/s`.
+  - End-to-end fill+GPU: `udmabuf = 4.78`, `hostPtr = 5.23`, `GTT_WC = 8.42 GB/s`.
+  - Scalar CPU read-back: `udmabuf WB = 14.93 GB/s` vs `GTT_WC USWC = 0.04 GB/s` (**`412.7x` USWC read cliff**).
+- **Lesson:** For `velaUma`'s NVMe `O_DIRECT` -> `SHA-NI` read -> GPU read path, CPU `SHA-NI` only reads clean NVMe-filled lines (avoiding both the `412.7x` USWC CPU-read cliff AND the dirty-line snoop penalty), keeping GPU reads near `34.14 GB/s` (`98.2%`).
