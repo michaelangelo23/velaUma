@@ -74,3 +74,7 @@
   - End-to-end fill+GPU: `udmabuf = 4.78`, `hostPtr = 5.23`, `GTT_WC = 8.42 GB/s`.
   - Scalar CPU read-back: `udmabuf WB = 14.93 GB/s` vs `GTT_WC USWC = 0.04 GB/s` (**`412.7x` USWC read cliff**).
 - **Lesson:** For `velaUma`'s NVMe `O_DIRECT` -> `SHA-NI` read -> GPU read path, CPU `SHA-NI` only reads clean NVMe-filled lines (avoiding both the `412.7x` USWC CPU-read cliff AND the dirty-line snoop penalty), keeping GPU reads near `34.14 GB/s` (`98.2%`).
+- **Final G3 Verification Patch (`VUID 02806` + collision-free hash + dirty-line CI):**
+  - Removed `VkMemoryDedicatedAllocateInfo` from `HOST_ALLOCATION_BIT_EXT` (`VUID 02806` compliant), replaced fill hash with collision-free odd multiplier mix, and added paired dirty-line ratio CI (`55.1%` med, `CI [52.2%, 63.5%]`).
+  - Clean GPU-only (`N=30`): `udmabuf = 34.10` (`CI [34.14, 34.40]`), `hostPtr = 33.99`, `GTT_WC = 34.76`, `DEV_LOCAL = 36.36 GB/s`; paired clean ratio CI **`[98.2%, 98.9%]` (`GO`)**.
+  - Scalar CPU read-back: `udmabuf WB = 14.77 GB/s` vs `GTT_WC USWC = 0.04 GB/s` (`414.3x` cliff).
