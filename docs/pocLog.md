@@ -48,3 +48,15 @@
   - `gateG2DmaBuf`: `mincore()` before any `fadvise` on both Gen-1 & Gen-2 (`0/8192` cached), `VmFlags` `pf/io` check on PFNMAP VMAs, `DMA_BUF_SYNC_WRITE` bracketing around `READ_FIXED`, CPU verify before GPU read, `VK_QUEUE_FAMILY_FOREIGN_EXT` acquire/release + `SHADER_WRITE|TRANSFER_WRITE -> HOST_READ` barriers, sub-L2 (`256 KiB` x 4 reps) `shaders/g2ReadSum.comp` compute shader coherency test (`glslangValidator` + `spirv-val` clean), unified `goto cleanup`, strict `memcpy` aliasing.
 - **Live Result (`results/gateG2DmaBuf.json`):** `Linux 6.14.0-37-generic`, `Mesa 25.0.7`, `Gen-1 (cpu=1, copy32MiB=1, compute256KiB=1)` `[PASS]`, `Gen-2 reuse (mincore=1, cpu=1, copy32MiB=1, compute256KiB_L2=1)` `[PASS]`.
 - **Unit/Leak Tests (`testCore` `6/6` `[PASS]`):** `RSS 69188->69188 KiB (+0)`, `openFds 12->12 (+0)`.
+
+## Gate G3 ? Snooped `udmabuf` (`ttm_cached`) vs `external_memory_host` vs `GTT_WC` vs `DEV_LOCAL` (`[PASS]`, `2026-12-18`)
+- **Hypothesis:** Measure Vega 3 coalesced compute-read bandwidth (`64 MiB`, `shaders/g3ReadBw.comp`, `N=30` interleaved trials) + full fill/read pipeline across all 4 RADV `25.0.7` memory types (`dpm=high`, `gov=performance`); `[GO]` if `udmabuf / GTT_WC >= 80%`.
+- **Live Result (`results/gateG3SnoopBw.json`, `Linux 6.14.0-37-generic`, `Mesa 25.0.7`):**
+  - Path 0 `udmabuf` (`ttm_cached`, `memType=5`, `0xe`): **`34.06 GB/s`** (`95% CI [34.01, 34.07]`)
+  - Path 1 `hostPtr` (`external_memory_host`, `memType=5`, `0xe`): **`33.86 GB/s`** (`95% CI [33.81, 33.90]`)
+  - Path 2 `GTT_WC` (`USWC`, `memType=2`, `0x6`): **`34.73 GB/s`** (`95% CI [34.71, 34.73]`)
+  - Path 3 `DEV_LOCAL` (`UMA`, `memType=0`, `0x1`): **`36.33 GB/s`** (`95% CI [36.30, 36.33]`)
+  - Ratio `udmabuf / GTT_WC`: **`98.1%`** (`[PASS] GO`, zero `llama.cpp#30552` collapse)
+  - Full CPU-fill/checksum + GPU-read pipeline: `udmabuf = 3.91 GB/s`, `hostPtr = 4.34 GB/s` vs `GTT_WC = 0.04 GB/s`
+  - CPU read-back (`SHA-NI` proxy): `udmabuf WB = 15.06 GB/s` vs `GTT_WC USWC = 0.04 GB/s` (**`422.6x` USWC read cliff**)
+- **Lesson:** `udmabuf` gives `98.1%` of `GTT_WC` GPU read speed with zero `USERPTR` HMM storms AND avoids the `422.6x` USWC CPU-read cliff for `SHA-NI`.
