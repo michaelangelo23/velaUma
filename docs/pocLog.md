@@ -96,3 +96,7 @@
     - `INT8_FP16x2`: Stream Q=1 **`8.36 GMAC/s`** | Batch Q=8 **`27.37 GMAC/s`** (`CI [27.30, 27.42]`)
     - `INT4_FP16x2`: Stream Q=1 **`15.83 GMAC/s`** | Batch Q=8 **`79.20 GMAC/s`** (`CI [78.95, 79.58]`, **`1.96x`** over `INT8_FP32`, **`2.89x`** over `INT8_FP16x2`)
 - **Lesson:** Empirical silicon confirms `claude`'s audit: for `INT8` reranking, exact `INT8_FP32` beats 4-way `INT8_FP16x2` (`40.47` vs `27.37 GMAC/s`, `18` vs `110` VGPRs), while native `INT4_FP16x2` with `v_pk_fma_f16` wins decisively (`79.20 GMAC/s`, `34` VGPRs, `2x` less DDR4 traffic).
+- **Final G4 Verification Run (`N=24` counterbalanced, `FOREIGN_EXT` + `dmaArenaSync` + exact stat parsing + 4-lane INT8 + stream/batch tail oracle):**
+  - ACO ISA (`0` spills): `INT8_FP32` (`VGPRs=20`, `SGPRs=16`, `subgrp/SIMD=4`, `v_fma_f32`), `INT8_FP16x2` (`VGPRs=84`, `SGPRs=16`, `subgrp/SIMD=3`, `v_pk_fma_f16`), `INT4_FP16x2` (`VGPRs=36`, `SGPRs=16`, `subgrp/SIMD=7`, `v_pk_fma_f16`).
+  - Exactness (`0` errors): `524,288` exhaustive INT8 checks (`65,536` pairs x 4 lanes x 2 kernels), `K=31,32,33,128` extrema+random, INT4 `256` pairs x 8 lanes, poisoned Stream Q=1 & Batch Q=8 sampled+tail oracle.
+  - Throughput (`128-d` AoS on `udmabuf`): `INT8_FP32` **`9.05`** / **`41.28 GMAC/s`** (`CI [41.19, 41.48]`), `INT8_FP16x2` **`7.63`** / **`26.78 GMAC/s`** (`CI [26.69, 26.98]`), `INT4_FP16x2` **`17.18`** / **`82.98 GMAC/s`** (`CI [82.20, 83.49]`, **`2.01x`** over `INT8_FP32`, **`3.10x`** over `INT8_FP16x2`).

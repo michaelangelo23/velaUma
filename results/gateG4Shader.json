@@ -3,12 +3,13 @@
   "kernel": "6.14.0-37-generic",
   "device": "AMD Radeon Vega 3 Graphics (RADV RAVEN)",
   "driverInfo": "Mesa 25.0.7-0ubuntu0.24.04.2",
-  "trials": 20,
+  "layout": "AoS",
+  "trials": 24,
   "exactInt8": true,
   "exactInt4": true,
   "isaVerified": true,
-  "int8Fp32":   { "vgprs": 18, "sgprs": 10, "lds": 4096, "spills": 0, "fma32": true, "streamGmacMed": 9.196, "batchGmacMed": 40.473, "batchCiLo": 40.452, "batchCiHi": 40.534 },
-  "int8Fp16x2": { "vgprs": 110, "sgprs": 12, "lds": 4096, "spills": 0, "pkFma16": true, "streamGmacMed": 8.361, "batchGmacMed": 27.367, "batchCiLo": 27.302, "batchCiHi": 27.416 },
-  "int4Fp16x2": { "vgprs": 34, "sgprs": 12, "lds": 2048, "spills": 0, "pkFma16": true, "streamGmacMed": 15.834, "batchGmacMed": 79.201, "batchCiLo": 78.955, "batchCiHi": 79.577 },
+  "int8Fp32":   { "vgprs": 20, "sgprs": 16, "lds": 4096, "subgroupsPerSimd": 4, "spilledVgprs": 0, "spilledSgprs": 0, "scratch": 0, "fma32": true, "streamGmacMed": 9.053, "streamCiLo": 8.965, "streamCiHi": 9.103, "batchGmacMed": 41.280, "batchCiLo": 41.191, "batchCiHi": 41.483 },
+  "int8Fp16x2": { "vgprs": 84, "sgprs": 16, "lds": 4096, "subgroupsPerSimd": 3, "spilledVgprs": 0, "spilledSgprs": 0, "scratch": 0, "pkFma16": true, "streamGmacMed": 7.635, "streamCiLo": 7.561, "streamCiHi": 7.733, "batchGmacMed": 26.781, "batchCiLo": 26.692, "batchCiHi": 26.980 },
+  "int4Fp16x2": { "vgprs": 36, "sgprs": 16, "lds": 2048, "subgroupsPerSimd": 7, "spilledVgprs": 0, "spilledSgprs": 0, "scratch": 0, "pkFma16": true, "streamGmacMed": 17.182, "streamCiLo": 16.936, "streamCiHi": 17.532, "batchGmacMed": 82.977, "batchCiLo": 82.195, "batchCiHi": 83.494 },
   "verdict": "PASS"
 }

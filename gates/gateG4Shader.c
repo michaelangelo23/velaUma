@@ -14,8 +14,9 @@ enum {
     G4_BATCH_VECS   = 131072, /* x 8 queries = 1,048,576 dot products (134.2M MACs) */
     G4_BATCH_Q      = 8,
     G4_DIM_128      = 128,
+    G4_MAX_KWORDS   = 32,
     G4_WARMUP       = 3,
-    G4_TRIALS       = 20
+    G4_TRIALS       = 24      /* Exact multiple of 6 kernel permutations x 2 stream/batch orders */
 };
 
 typedef struct {
@@ -27,10 +28,16 @@ typedef struct {
     VkPipeline            pipe;
     VkDescriptorPool      dPool;
     VkDescriptorSet       dSet;
+    VkBuffer              dbBuf;
+    VkDeviceSize          dbBytes;
     uint32_t              vgprs;
     uint32_t              sgprs;
+    uint32_t              spilledVgprs;
+    uint32_t              spilledSgprs;
     uint32_t              ldsBytes;
-    uint32_t              spillBytes;
+    uint32_t              scratchBytes;
+    uint32_t              subgroupsPerSimd;
+    bool                  statsSeen;
     bool                  hasPkFmaF16;
     bool                  hasFp32Fma;
     bool                  hasVecCvt;
@@ -65,12 +72,13 @@ static void inspectPipeIsa(const VkCtx *ctx, G4Pipe *p) {
     if (!pfnProps || !pfnStats || !pfnIr) return;
 
     uint32_t exeCnt = 0;
-    if (pfnProps(ctx->dev, &(VkPipelineInfoKHR){ .sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR, .pipeline = p->pipe }, &exeCnt, NULL) != VK_SUCCESS || exeCnt == 0) {
-        return;
-    }
+    VkPipelineInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR, .pipeline = p->pipe };
+    if (pfnProps(ctx->dev, &pi, &exeCnt, NULL) != VK_SUCCESS || exeCnt == 0) return;
+
     VkPipelineExecutablePropertiesKHR *exes = calloc(exeCnt, sizeof(*exes));
+    if (!exes) return;
     for (uint32_t i = 0; i < exeCnt; i++) exes[i].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
-    pfnProps(ctx->dev, &(VkPipelineInfoKHR){ .sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR, .pipeline = p->pipe }, &exeCnt, exes);
+    if (pfnProps(ctx->dev, &pi, &exeCnt, exes) != VK_SUCCESS) { free(exes); return; }
 
     VkPipelineExecutableInfoKHR ei = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR,
@@ -81,46 +89,55 @@ static void inspectPipeIsa(const VkCtx *ctx, G4Pipe *p) {
     uint32_t statCnt = 0;
     if (pfnStats(ctx->dev, &ei, &statCnt, NULL) == VK_SUCCESS && statCnt > 0) {
         VkPipelineExecutableStatisticKHR *stats = calloc(statCnt, sizeof(*stats));
-        for (uint32_t i = 0; i < statCnt; i++) stats[i].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
-        if (pfnStats(ctx->dev, &ei, &statCnt, stats) == VK_SUCCESS) {
-            for (uint32_t i = 0; i < statCnt; i++) {
-                const char *n = stats[i].name;
-                uint64_t val = (stats[i].format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR) ? stats[i].value.u64 :
-                               (stats[i].format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR) ? (uint64_t)stats[i].value.i64 : 0;
-                if (strstr(n, "VGPRs")) p->vgprs = (uint32_t)val;
-                else if (strstr(n, "SGPRs")) p->sgprs = (uint32_t)val;
-                else if (strstr(n, "LDS")) p->ldsBytes = (uint32_t)val;
-                else if (strstr(n, "Scratch")) p->spillBytes = (uint32_t)val;
+        if (stats) {
+            for (uint32_t i = 0; i < statCnt; i++) stats[i].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+            if (pfnStats(ctx->dev, &ei, &statCnt, stats) == VK_SUCCESS) {
+                p->statsSeen = true;
+                for (uint32_t i = 0; i < statCnt; i++) {
+                    const char *n = stats[i].name;
+                    uint64_t val = (stats[i].format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR) ? stats[i].value.u64 :
+                                   (stats[i].format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR) ? (uint64_t)stats[i].value.i64 : 0;
+                    if (strcmp(n, "VGPRs") == 0)               p->vgprs = (uint32_t)val;
+                    else if (strcmp(n, "SGPRs") == 0)          p->sgprs = (uint32_t)val;
+                    else if (strcmp(n, "Spilled VGPRs") == 0)  p->spilledVgprs = (uint32_t)val;
+                    else if (strcmp(n, "Spilled SGPRs") == 0)  p->spilledSgprs = (uint32_t)val;
+                    else if (strcmp(n, "LDS size") == 0)       p->ldsBytes = (uint32_t)val;
+                    else if (strcmp(n, "Scratch size") == 0)   p->scratchBytes = (uint32_t)val;
+                    else if (strcmp(n, "Subgroups per SIMD") == 0) p->subgroupsPerSimd = (uint32_t)val;
+                }
             }
+            free(stats);
         }
-        free(stats);
     }
 
     uint32_t irCnt = 0;
     if (pfnIr(ctx->dev, &ei, &irCnt, NULL) == VK_SUCCESS && irCnt > 0) {
-        VkPipelineExecutableInternalRepresentationKHR *irs = calloc(irCnt, sizeof(*irs));
-        for (uint32_t i = 0; i < irCnt; i++) irs[i].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR;
-        if (pfnIr(ctx->dev, &ei, &irCnt, irs) == VK_SUCCESS) {
-            for (uint32_t i = 0; i < irCnt; i++) {
-                if (irs[i].dataSize > 0 && irs[i].isText) {
-                    irs[i].pData = malloc(irs[i].dataSize);
-                }
-            }
+        uint32_t allocCnt = irCnt;
+        VkPipelineExecutableInternalRepresentationKHR *irs = calloc(allocCnt, sizeof(*irs));
+        if (irs) {
+            for (uint32_t i = 0; i < allocCnt; i++) irs[i].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR;
             if (pfnIr(ctx->dev, &ei, &irCnt, irs) == VK_SUCCESS) {
-                for (uint32_t i = 0; i < irCnt; i++) {
-                    if (irs[i].pData && irs[i].isText) {
-                        const char *txt = (const char *)irs[i].pData;
-                        if (strstr(txt, "v_pk_fma_f16")) p->hasPkFmaF16 = true;
-                        if (strstr(txt, "v_fma_f32") || strstr(txt, "v_mac_f32") || strstr(txt, "v_fmac_f32")) p->hasFp32Fma = true;
-                        if (strstr(txt, "v_fma_mix")) p->hasVecCvt = true;
+                uint32_t nUse = (irCnt < allocCnt) ? irCnt : allocCnt;
+                for (uint32_t i = 0; i < nUse; i++) {
+                    if (irs[i].dataSize > 0 && irs[i].isText) {
+                        irs[i].pData = malloc(irs[i].dataSize);
                     }
-                    free(irs[i].pData);
                 }
-            } else {
-                for (uint32_t i = 0; i < irCnt; i++) free(irs[i].pData);
+                if (pfnIr(ctx->dev, &ei, &irCnt, irs) == VK_SUCCESS) {
+                    uint32_t nDone = (irCnt < allocCnt) ? irCnt : allocCnt;
+                    for (uint32_t i = 0; i < nDone; i++) {
+                        if (irs[i].pData && irs[i].isText) {
+                            const char *txt = (const char *)irs[i].pData;
+                            if (strstr(txt, "v_pk_fma_f16")) p->hasPkFmaF16 = true;
+                            if (strstr(txt, "v_fma_f32") || strstr(txt, "v_mac_f32") || strstr(txt, "v_fmac_f32")) p->hasFp32Fma = true;
+                            if (strstr(txt, "v_fma_mix")) p->hasVecCvt = true;
+                        }
+                    }
+                }
             }
+            for (uint32_t i = 0; i < allocCnt; i++) free(irs[i].pData);
+            free(irs);
         }
-        free(irs);
     }
     free(exes);
 }
@@ -132,6 +149,8 @@ static int initG4Pipe(const VkCtx *ctx, const char *name, const char *spvPath,
     memset(p, 0, sizeof(*p));
     p->name = name;
     p->spvPath = spvPath;
+    p->dbBuf = dbBuf;
+    p->dbBytes = dbBytes;
 
     uint32_t *spv = NULL;
     size_t spvBytes = 0;
@@ -196,11 +215,12 @@ static int initG4Pipe(const VkCtx *ctx, const char *name, const char *spvPath,
     };
     if (vkCreateDescriptorPool(ctx->dev, &dpci, NULL, &p->dPool) != VK_SUCCESS) return -1;
 
+    VkDescriptorSetLayout lay = p->dsl;
     VkDescriptorSetAllocateInfo dsai = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = p->dPool,
         .descriptorSetCount = 1,
-        .pSetLayouts = &p->dsl
+        .pSetLayouts = &lay
     };
     if (vkAllocateDescriptorSets(ctx->dev, &dsai, &p->dSet) != VK_SUCCESS) return -1;
 
@@ -228,22 +248,16 @@ static void destroyG4Pipe(const VkCtx *ctx, G4Pipe *p) {
     memset(p, 0, sizeof(*p));
 }
 
-static int mapAndInval(const VkCtx *ctx, VkDeviceMemory mem, VkDeviceSize bytes, void **outPtr) {
-    if (vkMapMemory(ctx->dev, mem, 0, bytes, 0, outPtr) != VK_SUCCESS) return -1;
-    VkMappedMemoryRange rng = {
-        .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-        .memory = mem, .offset = 0, .size = VK_WHOLE_SIZE
-    };
-    if (vkInvalidateMappedMemoryRanges(ctx->dev, 1, &rng) != VK_SUCCESS) {
-        vkUnmapMemory(ctx->dev, mem);
-        return -1;
-    }
-    return 0;
-}
-
 static int dispatchG4(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPool qPool, VkFence fence,
                       const G4Pipe *p, uint32_t nVecs, uint32_t kWords, uint32_t nQueries,
                       double *outSec) {
+    if (!p || nVecs == 0 || kWords == 0 || kWords > G4_MAX_KWORDS ||
+        nQueries == 0 || nQueries > G4_BATCH_Q) {
+        fprintf(stderr, "[FAIL] Invalid G4 dispatch bounds (nVecs=%u kWords=%u nQueries=%u)\n",
+                nVecs, kWords, nQueries);
+        return -1;
+    }
+
     if (vkResetFences(ctx->dev, 1, &fence) != VK_SUCCESS) return -1;
     if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS) return -1;
 
@@ -252,6 +266,20 @@ static int dispatchG4(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPool qPool, 
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
     };
     if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return -1;
+
+    VkBufferMemoryBarrier acq = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcAccessMask = 0,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+        .dstQueueFamilyIndex = ctx->qFam,
+        .buffer = p->dbBuf,
+        .offset = 0,
+        .size = p->dbBytes
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 0, NULL, 1, &acq, 0, NULL);
 
     vkCmdResetQueryPool(cmd, qPool, 0, 2);
     vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qPool, 0);
@@ -265,13 +293,24 @@ static int dispatchG4(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPool qPool, 
 
     vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qPool, 1);
 
+    VkBufferMemoryBarrier rel = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+        .dstAccessMask = 0,
+        .srcQueueFamilyIndex = ctx->qFam,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+        .buffer = p->dbBuf,
+        .offset = 0,
+        .size = p->dbBytes
+    };
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_HOST_READ_BIT
     };
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                         0, 1, &mb, 0, NULL, 0, NULL);
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                         0, 1, &mb, 1, &rel, 0, NULL);
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return -1;
 
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd };
@@ -287,6 +326,14 @@ static int dispatchG4(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPool qPool, 
     return 0;
 }
 
+static int32_t decodeSigned8(uint8_t b) {
+    return (b < 128u) ? (int32_t)b : ((int32_t)b - 256);
+}
+
+static int32_t decodeSigned4(uint32_t nibble) {
+    return (int32_t)((nibble & 0xFu) ^ 8u) - 8;
+}
+
 static uint32_t pack4Int8(int8_t b0, int8_t b1, int8_t b2, int8_t b3) {
     return ((uint32_t)(uint8_t)b0) |
            ((uint32_t)(uint8_t)b1 << 8) |
@@ -297,12 +344,11 @@ static uint32_t pack4Int8(int8_t b0, int8_t b1, int8_t b2, int8_t b3) {
 static uint32_t pack8Int4(const int8_t v[8]) {
     uint32_t w = 0;
     for (int i = 0; i < 8; i++) {
-        w |= ((uint32_t)(v[i] & 0xF)) << (i * 4);
+        w |= ((uint32_t)v[i] & 0xFu) << (i * 4);
     }
     return w;
 }
 
-/* C11 exact branchless balanced-4-bit oracle verifying algebraic identity too. */
 static int32_t cpuBal4DotInt8(const int8_t *a, const int8_t *b, int k) {
     int32_t hh = 0, hl = 0, lh = 0, ll = 0;
     for (int i = 0; i < k; i++) {
@@ -317,29 +363,45 @@ static int32_t cpuBal4DotInt8(const int8_t *a, const int8_t *b, int k) {
     return 256 * hh + 16 * (hl + lh) + ll;
 }
 
+static int poisonOutBuf(const VkCtx *ctx, const VkBufObj *outBuf, size_t nInts) {
+    void *pOut = NULL;
+    if (vkMapMemory(ctx->dev, outBuf->mem, 0, nInts * sizeof(int32_t), 0, &pOut) != VK_SUCCESS) return -1;
+    int32_t *dst = (int32_t *)pOut;
+    for (size_t i = 0; i < nInts; i++) dst[i] = 0x7FFFFFFF;
+    vkUnmapMemory(ctx->dev, outBuf->mem);
+    return 0;
+}
+
 static int verifyInt8Exactness(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPool qPool, VkFence fence,
                                const G4Pipe *pFp32, const G4Pipe *pFp16,
-                               void *pDb, void *pQ, const VkBufObj *outBuf) {
-    uint32_t *dbW = (uint32_t *)pDb;
+                               const DmaArena *arena8, void *pQ, const VkBufObj *outBuf) {
+    uint32_t *dbW = (uint32_t *)arena8->hostPtr;
     uint32_t *qW  = (uint32_t *)pQ;
     const G4Pipe *pipes[2] = { pFp32, pFp16 };
 
-    /* 1. Exhaustive 65,536 signed byte pairs across BOTH lanes (lane 0 and lane 1). */
-    for (int lane = 0; lane < 2; lane++) {
-        /* Test 256 values of b in q (batched 8 at a time) x 256 values of a in db = 65,536 pairs. */
+    /* 1. Exhaustive 65,536 signed byte pairs across all 4 byte lanes in a u32 word. */
+    for (int lane = 0; lane < 4; lane++) {
         for (int bBase = 0; bBase < 256; bBase += 8) {
             for (int q = 0; q < 8; q++) {
                 int8_t bv = (int8_t)(bBase + q - 128);
-                qW[q] = (lane == 0) ? pack4Int8(bv, 0, 0, 0) : pack4Int8(0, bv, 0, 0);
+                int8_t arr[4] = {0, 0, 0, 0};
+                arr[lane] = bv;
+                qW[q] = pack4Int8(arr[0], arr[1], arr[2], arr[3]);
             }
+            if (dmaArenaSync(arena8, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) != 0) return -1;
             for (int aIdx = 0; aIdx < 256; aIdx++) {
                 int8_t av = (int8_t)(aIdx - 128);
-                dbW[aIdx] = (lane == 0) ? pack4Int8(av, 0, 0, 0) : pack4Int8(0, av, 0, 0);
+                int8_t arr[4] = {0, 0, 0, 0};
+                arr[lane] = av;
+                dbW[aIdx] = pack4Int8(arr[0], arr[1], arr[2], arr[3]);
             }
+            if (dmaArenaSync(arena8, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) != 0) return -1;
+
             for (int pi = 0; pi < 2; pi++) {
+                if (poisonOutBuf(ctx, outBuf, 256 * 8) != 0) return -1;
                 if (dispatchG4(ctx, cmd, qPool, fence, pipes[pi], 256, 1, 8, NULL) != 0) return -1;
                 void *pOut = NULL;
-                if (mapAndInval(ctx, outBuf->mem, 256 * 8 * sizeof(int32_t), &pOut) != 0) return -1;
+                if (vkMapMemory(ctx->dev, outBuf->mem, 0, 256 * 8 * sizeof(int32_t), 0, &pOut) != VK_SUCCESS) return -1;
                 const int32_t *got = (const int32_t *)pOut;
                 for (int q = 0; q < 8; q++) {
                     int8_t bv = (int8_t)(bBase + q - 128);
@@ -360,11 +422,11 @@ static int verifyInt8Exactness(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPoo
             }
         }
     }
-    printf("[PASS] INT8 exhaustive 65,536 pairs x 2 lanes x 2 kernels (262,144 checks, 0 errors)\n");
+    printf("[PASS] INT8 exhaustive 65,536 pairs x 4 lanes x 2 kernels (524,288 checks, 0 errors)\n");
 
     /* 2. Boundary lengths K=31, 32, 33, 128 across extreme corners + random vectors. */
     const int lengths[4] = { 31, 32, 33, 128 };
-    const uint32_t nTestVecs = 70; /* 6 extreme corners + 64 random */
+    const uint32_t nTestVecs = 70;
     uint32_t rng = 0x13572468u;
     for (int li = 0; li < 4; li++) {
         int K = lengths[li];
@@ -385,22 +447,27 @@ static int verifyInt8Exactness(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPoo
         for (uint32_t v = 6; v < nTestVecs; v++) {
             for (int k = 0; k < K; k++) {
                 rng = rng * 1664525u + 1013904223u;
-                dbRaw[v][k] = (int8_t)(rng >> 24);
+                dbRaw[v][k] = (int8_t)decodeSigned8((uint8_t)(rng >> 24));
             }
         }
 
         for (uint32_t w = 0; w < kWords; w++) {
             qW[w] = pack4Int8(qRaw[w*4+0], qRaw[w*4+1], qRaw[w*4+2], qRaw[w*4+3]);
-            for (uint32_t v = 0; v < nTestVecs; v++) {
+        }
+        if (dmaArenaSync(arena8, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) != 0) return -1;
+        for (uint32_t v = 0; v < nTestVecs; v++) {
+            for (uint32_t w = 0; w < kWords; w++) {
                 dbW[v * kWords + w] = pack4Int8(dbRaw[v][w*4+0], dbRaw[v][w*4+1],
                                                 dbRaw[v][w*4+2], dbRaw[v][w*4+3]);
             }
         }
+        if (dmaArenaSync(arena8, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) != 0) return -1;
 
         for (int pi = 0; pi < 2; pi++) {
+            if (poisonOutBuf(ctx, outBuf, nTestVecs) != 0) return -1;
             if (dispatchG4(ctx, cmd, qPool, fence, pipes[pi], nTestVecs, kWords, 1, NULL) != 0) return -1;
             void *pOut = NULL;
-            if (mapAndInval(ctx, outBuf->mem, nTestVecs * sizeof(int32_t), &pOut) != 0) return -1;
+            if (vkMapMemory(ctx->dev, outBuf->mem, 0, nTestVecs * sizeof(int32_t), 0, &pOut) != VK_SUCCESS) return -1;
             const int32_t *got = (const int32_t *)pOut;
             for (uint32_t v = 0; v < nTestVecs; v++) {
                 int32_t ref = 0;
@@ -420,11 +487,10 @@ static int verifyInt8Exactness(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPoo
 }
 
 static int verifyInt4Exactness(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPool qPool, VkFence fence,
-                               const G4Pipe *pInt4, void *pDb, void *pQ, const VkBufObj *outBuf) {
-    uint32_t *dbW = (uint32_t *)pDb;
+                               const G4Pipe *pInt4, const DmaArena *arena4, void *pQ, const VkBufObj *outBuf) {
+    uint32_t *dbW = (uint32_t *)arena4->hostPtr;
     uint32_t *qW  = (uint32_t *)pQ;
 
-    /* 1. Exhaustive 256 signed int4 pairs ([-8..7] x [-8..7]) across all 8 nibble lanes. */
     for (int lane = 0; lane < 8; lane++) {
         for (int bBase = 0; bBase < 16; bBase += 8) {
             for (int q = 0; q < 8; q++) {
@@ -432,14 +498,18 @@ static int verifyInt4Exactness(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPoo
                 nibs[lane] = (int8_t)(bBase + q - 8);
                 qW[q] = pack8Int4(nibs);
             }
+            if (dmaArenaSync(arena4, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) != 0) return -1;
             for (int aIdx = 0; aIdx < 16; aIdx++) {
                 int8_t nibs[8] = {0};
                 nibs[lane] = (int8_t)(aIdx - 8);
                 dbW[aIdx] = pack8Int4(nibs);
             }
+            if (dmaArenaSync(arena4, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) != 0) return -1;
+
+            if (poisonOutBuf(ctx, outBuf, 16 * 8) != 0) return -1;
             if (dispatchG4(ctx, cmd, qPool, fence, pInt4, 16, 1, 8, NULL) != 0) return -1;
             void *pOut = NULL;
-            if (mapAndInval(ctx, outBuf->mem, 16 * 8 * sizeof(int32_t), &pOut) != 0) return -1;
+            if (vkMapMemory(ctx->dev, outBuf->mem, 0, 16 * 8 * sizeof(int32_t), 0, &pOut) != VK_SUCCESS) return -1;
             const int32_t *got = (const int32_t *)pOut;
             for (int q = 0; q < 8; q++) {
                 int8_t bv = (int8_t)(bBase + q - 8);
@@ -458,7 +528,6 @@ static int verifyInt4Exactness(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPoo
         }
     }
 
-    /* 2. K=31, 32, 33, 128 extreme corners (-8, +7) + random vectors. */
     const int lengths[4] = { 31, 32, 33, 128 };
     const uint32_t nVecs = 68;
     uint32_t rng = 0x24681357u;
@@ -478,18 +547,22 @@ static int verifyInt4Exactness(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPoo
         for (uint32_t v = 4; v < nVecs; v++) {
             for (int k = 0; k < K; k++) {
                 rng = rng * 1664525u + 1013904223u;
-                dbRaw[v][k] = (int8_t)((int)((rng >> 28) & 0xF) - 8);
+                dbRaw[v][k] = (int8_t)decodeSigned4(rng >> 28);
             }
         }
-        for (uint32_t w = 0; w < kWords; w++) {
-            qW[w] = pack8Int4(&qRaw[w * 8]);
-            for (uint32_t v = 0; v < nVecs; v++) {
+        for (uint32_t w = 0; w < kWords; w++) qW[w] = pack8Int4(&qRaw[w * 8]);
+        if (dmaArenaSync(arena4, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) != 0) return -1;
+        for (uint32_t v = 0; v < nVecs; v++) {
+            for (uint32_t w = 0; w < kWords; w++) {
                 dbW[v * kWords + w] = pack8Int4(&dbRaw[v][w * 8]);
             }
         }
+        if (dmaArenaSync(arena4, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) != 0) return -1;
+
+        if (poisonOutBuf(ctx, outBuf, nVecs) != 0) return -1;
         if (dispatchG4(ctx, cmd, qPool, fence, pInt4, nVecs, kWords, 1, NULL) != 0) return -1;
         void *pOut = NULL;
-        if (mapAndInval(ctx, outBuf->mem, nVecs * sizeof(int32_t), &pOut) != 0) return -1;
+        if (vkMapMemory(ctx->dev, outBuf->mem, 0, nVecs * sizeof(int32_t), 0, &pOut) != VK_SUCCESS) return -1;
         const int32_t *got = (const int32_t *)pOut;
         for (uint32_t v = 0; v < nVecs; v++) {
             int32_t ref = 0;
@@ -506,6 +579,32 @@ static int verifyInt4Exactness(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPoo
     return 0;
 }
 
+static int32_t cpuDot128(int pipeIdx, const uint32_t *dbW, const uint32_t *qW, uint32_t v, uint32_t q) {
+    int32_t ref = 0;
+    if (pipeIdx < 2) {
+        const uint32_t *dw = dbW + (size_t)v * 32u;
+        const uint32_t *qw = qW  + (size_t)q * 32u;
+        for (uint32_t w = 0; w < 32u; w++) {
+            for (int b = 0; b < 4; b++) {
+                int32_t da = decodeSigned8((uint8_t)((dw[w] >> (b * 8)) & 0xFFu));
+                int32_t qa = decodeSigned8((uint8_t)((qw[w] >> (b * 8)) & 0xFFu));
+                ref += da * qa;
+            }
+        }
+    } else {
+        const uint32_t *dw = dbW + (size_t)v * 16u;
+        const uint32_t *qw = qW  + (size_t)q * 16u;
+        for (uint32_t w = 0; w < 16u; w++) {
+            for (int b = 0; b < 8; b++) {
+                int32_t da = decodeSigned4(dw[w] >> (b * 4));
+                int32_t qa = decodeSigned4(qw[w] >> (b * 4));
+                ref += da * qa;
+            }
+        }
+    }
+    return ref;
+}
+
 int main(void) {
     int rcExit = 1;
     char gov[32], dpm[32];
@@ -517,6 +616,7 @@ int main(void) {
     const char *exts[] = {
         VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
         VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+        VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
         VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME
     };
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pipeFeat = {
@@ -536,20 +636,22 @@ int main(void) {
     VkQueryPool qPool = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
+    void *pQ8 = NULL, *pQ4 = NULL;
+    bool q8Mapped = false, q4Mapped = false;
 
     struct utsname uts;
     uname(&uts);
-    if (vkCtxInitWithFeatures(&ctx, exts, 3, &vk12Feat) != 0) goto cleanup;
+    if (vkCtxInitWithFeatures(&ctx, exts, 4, &vk12Feat) != 0) goto cleanup;
 
     VkPhysicalDeviceVulkan12Properties vk12Props = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
     VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &vk12Props };
     vkGetPhysicalDeviceProperties2(ctx.physDev, &p2);
     printf("[NOTE] Host: Linux %s | %s (%s)\n", uts.release, ctx.devProps.deviceName, vk12Props.driverInfo);
 
-    const VkDeviceSize db8Bytes = (VkDeviceSize)G4_STREAM_VECS * G4_DIM_128;      /* 32 MiB */
-    const VkDeviceSize db4Bytes = (VkDeviceSize)G4_STREAM_VECS * (G4_DIM_128 / 2); /* 16 MiB */
-    const VkDeviceSize qBytes   = (VkDeviceSize)G4_BATCH_Q * G4_DIM_128;           /* 1 KiB */
-    const VkDeviceSize outBytes = (VkDeviceSize)G4_BATCH_VECS * G4_BATCH_Q * sizeof(int32_t); /* 4 MiB */
+    const VkDeviceSize db8Bytes = (VkDeviceSize)G4_STREAM_VECS * G4_DIM_128;
+    const VkDeviceSize db4Bytes = (VkDeviceSize)G4_STREAM_VECS * (G4_DIM_128 / 2);
+    const VkDeviceSize qBytes   = (VkDeviceSize)G4_BATCH_Q * G4_DIM_128;
+    const VkDeviceSize outBytes = (VkDeviceSize)G4_BATCH_VECS * G4_BATCH_Q * sizeof(int32_t);
 
     const VkBufferUsageFlags arenaUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (dmaArenaInit(&ctx, db8Bytes, arenaUsage, &arena8) != 0) goto cleanup;
@@ -573,10 +675,13 @@ int main(void) {
     const G4Pipe *allP[3] = { &pFp32, &pFp16, &pInt4 };
     int isaOk = 1;
     for (int i = 0; i < 3; i++) {
-        printf("  %-12s: VGPRs=%2u | SGPRs=%2u | LDS=%4u B | spills=%u B | v_pk_fma_f16=%d | fp32_fma=%d | fma_mix=%d\n",
-               allP[i]->name, allP[i]->vgprs, allP[i]->sgprs, allP[i]->ldsBytes, allP[i]->spillBytes,
+        printf("  %-12s: VGPRs=%2u | SGPRs=%2u | LDS=%4u B | subgrp/SIMD=%u | spilledV=%u | spilledS=%u | scratch=%u B | v_pk_fma_f16=%d | fp32_fma=%d | fma_mix=%d\n",
+               allP[i]->name, allP[i]->vgprs, allP[i]->sgprs, allP[i]->ldsBytes, allP[i]->subgroupsPerSimd,
+               allP[i]->spilledVgprs, allP[i]->spilledSgprs, allP[i]->scratchBytes,
                allP[i]->hasPkFmaF16 ? 1 : 0, allP[i]->hasFp32Fma ? 1 : 0, allP[i]->hasVecCvt ? 1 : 0);
-        if (allP[i]->spillBytes != 0) isaOk = 0;
+        if (!allP[i]->statsSeen || allP[i]->spilledVgprs != 0 || allP[i]->spilledSgprs != 0 || allP[i]->scratchBytes != 0) {
+            isaOk = 0;
+        }
     }
     if (!pFp16.hasPkFmaF16 || !pInt4.hasPkFmaF16 || !pFp32.hasFp32Fma) isaOk = 0;
     printf("[%s] ACO ISA check: 0 spills, native v_pk_fma_f16 on FP16x2 pipelines\n\n", isaOk ? "PASS" : "FAIL");
@@ -591,16 +696,16 @@ int main(void) {
         vkCreateQueryPool(ctx.dev, &qpci, NULL, &qPool) != VK_SUCCESS ||
         vkCreateFence(ctx.dev, &fci, NULL, &fence) != VK_SUCCESS) goto cleanup;
 
-    /* Part A: Exhaustive Exactness Verification */
-    void *pQ8 = NULL, *pQ4 = NULL;
-    if (vkMapMemory(ctx.dev, qBuf8.mem, 0, qBytes, 0, &pQ8) != VK_SUCCESS ||
-        vkMapMemory(ctx.dev, qBuf4.mem, 0, qBytes, 0, &pQ4) != VK_SUCCESS) goto cleanup;
+    if (vkMapMemory(ctx.dev, qBuf8.mem, 0, qBytes, 0, &pQ8) != VK_SUCCESS) goto cleanup;
+    q8Mapped = true;
+    if (vkMapMemory(ctx.dev, qBuf4.mem, 0, qBytes, 0, &pQ4) != VK_SUCCESS) goto cleanup;
+    q4Mapped = true;
 
-    int exact8 = (verifyInt8Exactness(&ctx, cmd, qPool, fence, &pFp32, &pFp16, arena8.hostPtr, pQ8, &outBuf) == 0);
-    int exact4 = (verifyInt4Exactness(&ctx, cmd, qPool, fence, &pInt4, arena4.hostPtr, pQ4, &outBuf) == 0);
+    int exact8 = (verifyInt8Exactness(&ctx, cmd, qPool, fence, &pFp32, &pFp16, &arena8, pQ8, &outBuf) == 0);
+    int exact4 = (verifyInt4Exactness(&ctx, cmd, qPool, fence, &pInt4, &arena4, pQ4, &outBuf) == 0);
     if (!exact8 || !exact4) goto cleanup;
 
-    /* Part C: Benchmark C1 (Q=1 streaming) & C2 (Q=8 tiled compute) across all 3 kernels */
+    /* Fill 128-d benchmark arenas under WRITE sync brackets. */
     uint32_t *db8W = (uint32_t *)arena8.hostPtr;
     uint32_t *db4W = (uint32_t *)arena4.hostPtr;
     uint32_t *q8W  = (uint32_t *)pQ8;
@@ -610,14 +715,9 @@ int main(void) {
         dmaArenaSync(&arena4, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) != 0) goto cleanup;
 
     uint32_t rng = 0xCAFEBABEu;
-    for (size_t i = 0; i < db8Bytes / 4; i++) {
-        rng = rng * 1664525u + 1013904223u;
-        db8W[i] = rng;
-    }
-    for (size_t i = 0; i < db4Bytes / 4; i++) {
-        rng = rng * 1664525u + 1013904223u;
-        db4W[i] = rng;
-    }
+    for (size_t i = 0; i < db8Bytes / 4; i++) { rng = rng * 1664525u + 1013904223u; db8W[i] = rng; }
+    for (size_t i = 0; i < db4Bytes / 4; i++) { rng = rng * 1664525u + 1013904223u; db4W[i] = rng; }
+
     if (dmaArenaSync(&arena8, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) != 0 ||
         dmaArenaSync(&arena4, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) != 0) goto cleanup;
 
@@ -627,40 +727,37 @@ int main(void) {
         q4W[i] = rng ^ 0xA5A5A5A5u;
     }
 
-    /* Verify 128-d Q=8 batch output vs CPU reference on first 1,024 vectors (24,576 dot checks). */
+    /* Verify BOTH Stream Q=1 (262k) and Batch Q=8 (131k x 8) outputs across start, middle, and final tail group. */
+    if (dmaArenaSync(&arena8, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) != 0 ||
+        dmaArenaSync(&arena4, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) != 0) goto cleanup;
+
     for (int i = 0; i < 3; i++) {
         uint32_t kWords = (i == 2) ? 16u : 32u;
-        if (dispatchG4(&ctx, cmd, qPool, fence, allP[i], G4_BATCH_VECS, kWords, G4_BATCH_Q, NULL) != 0) goto cleanup;
+        const uint32_t *dbRef = (i < 2) ? db8W : db4W;
+        const uint32_t *qRef  = (i < 2) ? q8W  : q4W;
+
+        if (poisonOutBuf(ctx.dev ? &ctx : NULL, &outBuf, G4_STREAM_VECS) != 0 ||
+            dispatchG4(&ctx, cmd, qPool, fence, allP[i], G4_STREAM_VECS, kWords, 1, NULL) != 0) goto cleanup;
         void *pOut = NULL;
-        if (mapAndInval(&ctx, outBuf.mem, outBytes, &pOut) != 0) goto cleanup;
+        if (vkMapMemory(ctx.dev, outBuf.mem, 0, G4_STREAM_VECS * sizeof(int32_t), 0, &pOut) != VK_SUCCESS) goto cleanup;
         const int32_t *got = (const int32_t *)pOut;
+        for (uint32_t v = 0; v < G4_STREAM_VECS; v += (v < 512 || v >= G4_STREAM_VECS - 128) ? 1u : 257u) {
+            if (got[v] != cpuDot128(i, dbRef, qRef, v, 0)) {
+                fprintf(stderr, "[FAIL] Stream Q=1 oracle mismatch pipe=%s v=%u\n", allP[i]->name, v);
+                vkUnmapMemory(ctx.dev, outBuf.mem);
+                goto cleanup;
+            }
+        }
+        vkUnmapMemory(ctx.dev, outBuf.mem);
+
+        if (poisonOutBuf(&ctx, &outBuf, G4_BATCH_VECS * G4_BATCH_Q) != 0 ||
+            dispatchG4(&ctx, cmd, qPool, fence, allP[i], G4_BATCH_VECS, kWords, G4_BATCH_Q, NULL) != 0) goto cleanup;
+        if (vkMapMemory(ctx.dev, outBuf.mem, 0, outBytes, 0, &pOut) != VK_SUCCESS) goto cleanup;
+        got = (const int32_t *)pOut;
         for (uint32_t q = 0; q < G4_BATCH_Q; q++) {
-            for (uint32_t v = 0; v < 1024u; v++) {
-                int32_t ref = 0;
-                if (i < 2) {
-                    const uint32_t *dw = db8W + v * 32u;
-                    const uint32_t *qw = q8W  + q * 32u;
-                    for (uint32_t w = 0; w < 32u; w++) {
-                        for (int b = 0; b < 4; b++) {
-                            int8_t da = (int8_t)((dw[w] >> (b * 8)) & 0xFFu);
-                            int8_t qa = (int8_t)((qw[w] >> (b * 8)) & 0xFFu);
-                            ref += (int32_t)da * (int32_t)qa;
-                        }
-                    }
-                } else {
-                    const uint32_t *dw = db4W + v * 16u;
-                    const uint32_t *qw = q4W  + q * 16u;
-                    for (uint32_t w = 0; w < 16u; w++) {
-                        for (int b = 0; b < 8; b++) {
-                            int32_t da = ((int32_t)((dw[w] >> (b * 4)) & 0xFu) << 28) >> 28;
-                            int32_t qa = ((int32_t)((qw[w] >> (b * 4)) & 0xFu) << 28) >> 28;
-                            ref += da * qa;
-                        }
-                    }
-                }
-                if (got[q * G4_BATCH_VECS + v] != ref) {
-                    fprintf(stderr, "[FAIL] Batch Q=8 mismatch pipe=%s q=%u v=%u got=%d ref=%d\n",
-                            allP[i]->name, q, v, got[q * G4_BATCH_VECS + v], ref);
+            for (uint32_t v = 0; v < G4_BATCH_VECS; v += (v < 512 || v >= G4_BATCH_VECS - 128) ? 1u : 257u) {
+                if (got[q * G4_BATCH_VECS + v] != cpuDot128(i, dbRef, qRef, v, q)) {
+                    fprintf(stderr, "[FAIL] Batch Q=8 oracle mismatch pipe=%s q=%u v=%u\n", allP[i]->name, q, v);
                     vkUnmapMemory(ctx.dev, outBuf.mem);
                     goto cleanup;
                 }
@@ -668,11 +765,14 @@ int main(void) {
         }
         vkUnmapMemory(ctx.dev, outBuf.mem);
     }
-    printf("[PASS] 128-d Q=8 batch oracle verified (24,576 dots across 3 kernels, 0 errors)\n");
-    vkUnmapMemory(ctx.dev, qBuf8.mem);
-    vkUnmapMemory(ctx.dev, qBuf4.mem);
 
-    /* Warmup */
+    if (dmaArenaSync(&arena8, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ) != 0 ||
+        dmaArenaSync(&arena4, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ) != 0) goto cleanup;
+    printf("[PASS] 128-d Stream Q=1 & Batch Q=8 sampled+tail oracle verified (0 errors)\n");
+
+    vkUnmapMemory(ctx.dev, qBuf8.mem); q8Mapped = false;
+    vkUnmapMemory(ctx.dev, qBuf4.mem); q4Mapped = false;
+
     for (int w = 0; w < G4_WARMUP; w++) {
         for (int i = 0; i < 3; i++) {
             uint32_t kw = (i == 2) ? 16u : 32u;
@@ -682,17 +782,27 @@ int main(void) {
         }
     }
 
+    static const int perms[6][3] = {
+        {0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}
+    };
     double gmacStream[3][G4_TRIALS], gmacBatch[3][G4_TRIALS];
     const double streamMacs = (double)G4_STREAM_VECS * (double)G4_DIM_128;
     const double batchMacs  = (double)G4_BATCH_VECS * (double)G4_BATCH_Q * (double)G4_DIM_128;
 
     for (int t = 0; t < G4_TRIALS; t++) {
+        const int *ord = perms[t % 6];
+        int batchFirst = (t & 1);
         for (int k = 0; k < 3; k++) {
-            int i = (t + k) % 3;
+            int i = ord[k];
             uint32_t kw = (i == 2) ? 16u : 32u;
             double secS = 0.0, secB = 0.0;
-            if (dispatchG4(&ctx, cmd, qPool, fence, allP[i], G4_STREAM_VECS, kw, 1, &secS) != 0 ||
-                dispatchG4(&ctx, cmd, qPool, fence, allP[i], G4_BATCH_VECS,  kw, G4_BATCH_Q, &secB) != 0) goto cleanup;
+            if (batchFirst) {
+                if (dispatchG4(&ctx, cmd, qPool, fence, allP[i], G4_BATCH_VECS,  kw, G4_BATCH_Q, &secB) != 0 ||
+                    dispatchG4(&ctx, cmd, qPool, fence, allP[i], G4_STREAM_VECS, kw, 1, &secS) != 0) goto cleanup;
+            } else {
+                if (dispatchG4(&ctx, cmd, qPool, fence, allP[i], G4_STREAM_VECS, kw, 1, &secS) != 0 ||
+                    dispatchG4(&ctx, cmd, qPool, fence, allP[i], G4_BATCH_VECS,  kw, G4_BATCH_Q, &secB) != 0) goto cleanup;
+            }
             gmacStream[i][t] = streamMacs / 1e9 / secS;
             gmacBatch[i][t]  = batchMacs / 1e9 / secB;
         }
@@ -704,53 +814,56 @@ int main(void) {
         calcStats(gmacBatch[i],  G4_TRIALS, &stB[i]);
     }
 
-    printf("\n=== Part C: 128-d Throughput (N=%d balanced trials, 262k stream / 131k x 8 batch) ===\n", G4_TRIALS);
+    printf("\n=== Part C: 128-d Throughput (N=%d counterbalanced AoS trials) ===\n", G4_TRIALS);
     for (int i = 0; i < 3; i++) {
-        double gbS = (i == 2 ? 16.0 : 32.0) * (stS[i].median / (streamMacs / 1e9 / 1.0));
-        (void)gbS;
-        printf("  %-12s | Stream Q=1: %6.2f GMAC/s (CI [%.2f, %.2f]) | Batch Q=8: %6.2f GMAC/s (CI [%.2f, %.2f])\n",
-               allP[i]->name, stS[i].median, stS[i].ciLo, stS[i].ciHi,
-               stB[i].median, stB[i].ciLo, stB[i].ciHi);
+        printf("  %-12s | Stream Q=1: med=%6.2f mean=%6.2f (mean CI [%.2f, %.2f]) | Batch Q=8: med=%6.2f mean=%6.2f (mean CI [%.2f, %.2f]) GMAC/s\n",
+               allP[i]->name,
+               stS[i].median, stS[i].mean, stS[i].ciLo, stS[i].ciHi,
+               stB[i].median, stB[i].mean, stB[i].ciLo, stB[i].ciHi);
     }
 
     int allPass = (isaOk && exact8 && exact4);
-    printf("\n[%s] Gate G4: %s\n", allPass ? "PASS" : "FAIL",
-           allPass ? "Exactness (0 bit-errors), 0-spill ACO v_pk_fma_f16 ISA, and throughput comparison verified"
-                   : "Gate G4 failed");
-
     FILE *jf = fopen("results/gateG4Shader.json", "w");
-    if (!jf) { perror("[FAIL] fopen results/gateG4Shader.json"); goto cleanup; }
-    {
-        fprintf(jf,
-            "{\n"
-            "  \"gate\": \"G4\",\n"
-            "  \"kernel\": \"%s\",\n"
-            "  \"device\": \"%s\",\n"
-            "  \"driverInfo\": \"%s\",\n"
-            "  \"trials\": %d,\n"
-            "  \"exactInt8\": %s,\n"
-            "  \"exactInt4\": %s,\n"
-            "  \"isaVerified\": %s,\n"
-            "  \"int8Fp32\":   { \"vgprs\": %u, \"sgprs\": %u, \"lds\": %u, \"spills\": %u, \"fma32\": %s, \"streamGmacMed\": %.3f, \"batchGmacMed\": %.3f, \"batchCiLo\": %.3f, \"batchCiHi\": %.3f },\n"
-            "  \"int8Fp16x2\": { \"vgprs\": %u, \"sgprs\": %u, \"lds\": %u, \"spills\": %u, \"pkFma16\": %s, \"streamGmacMed\": %.3f, \"batchGmacMed\": %.3f, \"batchCiLo\": %.3f, \"batchCiHi\": %.3f },\n"
-            "  \"int4Fp16x2\": { \"vgprs\": %u, \"sgprs\": %u, \"lds\": %u, \"spills\": %u, \"pkFma16\": %s, \"streamGmacMed\": %.3f, \"batchGmacMed\": %.3f, \"batchCiLo\": %.3f, \"batchCiHi\": %.3f },\n"
-            "  \"verdict\": \"%s\"\n"
-            "}\n",
-            uts.release, ctx.devProps.deviceName, vk12Props.driverInfo, G4_TRIALS,
-            exact8 ? "true" : "false", exact4 ? "true" : "false", isaOk ? "true" : "false",
-            pFp32.vgprs, pFp32.sgprs, pFp32.ldsBytes, pFp32.spillBytes, pFp32.hasFp32Fma ? "true" : "false",
-            stS[0].median, stB[0].median, stB[0].ciLo, stB[0].ciHi,
-            pFp16.vgprs, pFp16.sgprs, pFp16.ldsBytes, pFp16.spillBytes, pFp16.hasPkFmaF16 ? "true" : "false",
-            stS[1].median, stB[1].median, stB[1].ciLo, stB[1].ciHi,
-            pInt4.vgprs, pInt4.sgprs, pInt4.ldsBytes, pInt4.spillBytes, pInt4.hasPkFmaF16 ? "true" : "false",
-            stS[2].median, stB[2].median, stB[2].ciLo, stB[2].ciHi,
-            allPass ? "PASS" : "FAIL");
-        fclose(jf);
+    if (!jf) {
+        perror("[FAIL] fopen results/gateG4Shader.json");
+        goto cleanup;
     }
+    fprintf(jf,
+        "{\n"
+        "  \"gate\": \"G4\",\n"
+        "  \"kernel\": \"%s\",\n"
+        "  \"device\": \"%s\",\n"
+        "  \"driverInfo\": \"%s\",\n"
+        "  \"layout\": \"AoS\",\n"
+        "  \"trials\": %d,\n"
+        "  \"exactInt8\": %s,\n"
+        "  \"exactInt4\": %s,\n"
+        "  \"isaVerified\": %s,\n"
+        "  \"int8Fp32\":   { \"vgprs\": %u, \"sgprs\": %u, \"lds\": %u, \"subgroupsPerSimd\": %u, \"spilledVgprs\": %u, \"spilledSgprs\": %u, \"scratch\": %u, \"fma32\": %s, \"streamGmacMed\": %.3f, \"streamCiLo\": %.3f, \"streamCiHi\": %.3f, \"batchGmacMed\": %.3f, \"batchCiLo\": %.3f, \"batchCiHi\": %.3f },\n"
+        "  \"int8Fp16x2\": { \"vgprs\": %u, \"sgprs\": %u, \"lds\": %u, \"subgroupsPerSimd\": %u, \"spilledVgprs\": %u, \"spilledSgprs\": %u, \"scratch\": %u, \"pkFma16\": %s, \"streamGmacMed\": %.3f, \"streamCiLo\": %.3f, \"streamCiHi\": %.3f, \"batchGmacMed\": %.3f, \"batchCiLo\": %.3f, \"batchCiHi\": %.3f },\n"
+        "  \"int4Fp16x2\": { \"vgprs\": %u, \"sgprs\": %u, \"lds\": %u, \"subgroupsPerSimd\": %u, \"spilledVgprs\": %u, \"spilledSgprs\": %u, \"scratch\": %u, \"pkFma16\": %s, \"streamGmacMed\": %.3f, \"streamCiLo\": %.3f, \"streamCiHi\": %.3f, \"batchGmacMed\": %.3f, \"batchCiLo\": %.3f, \"batchCiHi\": %.3f },\n"
+        "  \"verdict\": \"%s\"\n"
+        "}\n",
+        uts.release, ctx.devProps.deviceName, vk12Props.driverInfo, G4_TRIALS,
+        exact8 ? "true" : "false", exact4 ? "true" : "false", isaOk ? "true" : "false",
+        pFp32.vgprs, pFp32.sgprs, pFp32.ldsBytes, pFp32.subgroupsPerSimd, pFp32.spilledVgprs, pFp32.spilledSgprs, pFp32.scratchBytes, pFp32.hasFp32Fma ? "true" : "false",
+        stS[0].median, stS[0].ciLo, stS[0].ciHi, stB[0].median, stB[0].ciLo, stB[0].ciHi,
+        pFp16.vgprs, pFp16.sgprs, pFp16.ldsBytes, pFp16.subgroupsPerSimd, pFp16.spilledVgprs, pFp16.spilledSgprs, pFp16.scratchBytes, pFp16.hasPkFmaF16 ? "true" : "false",
+        stS[1].median, stS[1].ciLo, stS[1].ciHi, stB[1].median, stB[1].ciLo, stB[1].ciHi,
+        pInt4.vgprs, pInt4.sgprs, pInt4.ldsBytes, pInt4.subgroupsPerSimd, pInt4.spilledVgprs, pInt4.spilledSgprs, pInt4.scratchBytes, pInt4.hasPkFmaF16 ? "true" : "false",
+        stS[2].median, stS[2].ciLo, stS[2].ciHi, stB[2].median, stB[2].ciLo, stB[2].ciHi,
+        allPass ? "PASS" : "FAIL");
+    fclose(jf);
+
     rcExit = allPass ? 0 : 1;
+    printf("\n[%s] Gate G4: %s\n", allPass ? "PASS" : "FAIL",
+           allPass ? "Exactness (0 bit-errors), 0-spill ACO v_pk_fma_f16 ISA, and throughput verified"
+                   : "Gate G4 failed");
 
 cleanup:
     if (ctx.dev) vkDeviceWaitIdle(ctx.dev);
+    if (q8Mapped) vkUnmapMemory(ctx.dev, qBuf8.mem);
+    if (q4Mapped) vkUnmapMemory(ctx.dev, qBuf4.mem);
     if (fence) vkDestroyFence(ctx.dev, fence, NULL);
     if (qPool) vkDestroyQueryPool(ctx.dev, qPool, NULL);
     destroyG4Pipe(&ctx, &pInt4);
