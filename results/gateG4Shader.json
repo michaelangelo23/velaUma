@@ -8,8 +8,8 @@
   "exactInt8": true,
   "exactInt4": true,
   "isaVerified": true,
-  "int8Fp32":   { "vgprs": 20, "sgprs": 16, "lds": 4096, "subgroupsPerSimd": 4, "spilledVgprs": 0, "spilledSgprs": 0, "scratch": 0, "fma32": true, "streamGmacMed": 9.053, "streamCiLo": 8.965, "streamCiHi": 9.103, "batchGmacMed": 41.280, "batchCiLo": 41.191, "batchCiHi": 41.483 },
-  "int8Fp16x2": { "vgprs": 84, "sgprs": 16, "lds": 4096, "subgroupsPerSimd": 3, "spilledVgprs": 0, "spilledSgprs": 0, "scratch": 0, "pkFma16": true, "streamGmacMed": 7.635, "streamCiLo": 7.561, "streamCiHi": 7.733, "batchGmacMed": 26.781, "batchCiLo": 26.692, "batchCiHi": 26.980 },
-  "int4Fp16x2": { "vgprs": 36, "sgprs": 16, "lds": 2048, "subgroupsPerSimd": 7, "spilledVgprs": 0, "spilledSgprs": 0, "scratch": 0, "pkFma16": true, "streamGmacMed": 17.182, "streamCiLo": 16.936, "streamCiHi": 17.532, "batchGmacMed": 82.977, "batchCiLo": 82.195, "batchCiHi": 83.494 },
+  "int8Fp32":   { "vgprs": 20, "sgprs": 16, "lds": 4096, "subgroupsPerSimd": 4, "spilledVgprs": 0, "spilledSgprs": 0, "scratch": 0, "fma32": true, "streamGmacMed": 9.472, "streamCiLo": 9.401, "streamCiHi": 9.545, "batchGmacMed": 40.268, "batchCiLo": 40.260, "batchCiHi": 40.555 },
+  "int8Fp16x2": { "vgprs": 84, "sgprs": 16, "lds": 4096, "subgroupsPerSimd": 3, "spilledVgprs": 0, "spilledSgprs": 0, "scratch": 0, "pkFma16": true, "streamGmacMed": 8.108, "streamCiLo": 7.942, "streamCiHi": 8.192, "batchGmacMed": 27.398, "batchCiLo": 27.234, "batchCiHi": 27.409 },
+  "int4Fp16x2": { "vgprs": 36, "sgprs": 16, "lds": 2048, "subgroupsPerSimd": 7, "spilledVgprs": 0, "spilledSgprs": 0, "scratch": 0, "pkFma16": true, "streamGmacMed": 17.244, "streamCiLo": 17.002, "streamCiHi": 17.438, "batchGmacMed": 81.054, "batchCiLo": 80.231, "batchCiHi": 81.920 },
   "verdict": "PASS"
 }

@@ -38,6 +38,7 @@ typedef struct {
     uint32_t              scratchBytes;
     uint32_t              subgroupsPerSimd;
     bool                  statsSeen;
+    uint32_t              statMask;
     bool                  hasPkFmaF16;
     bool                  hasFp32Fma;
     bool                  hasVecCvt;
@@ -97,12 +98,12 @@ static void inspectPipeIsa(const VkCtx *ctx, G4Pipe *p) {
                     const char *n = stats[i].name;
                     uint64_t val = (stats[i].format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR) ? stats[i].value.u64 :
                                    (stats[i].format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR) ? (uint64_t)stats[i].value.i64 : 0;
-                    if (strcmp(n, "VGPRs") == 0)               p->vgprs = (uint32_t)val;
-                    else if (strcmp(n, "SGPRs") == 0)          p->sgprs = (uint32_t)val;
-                    else if (strcmp(n, "Spilled VGPRs") == 0)  p->spilledVgprs = (uint32_t)val;
-                    else if (strcmp(n, "Spilled SGPRs") == 0)  p->spilledSgprs = (uint32_t)val;
+                    if (strcmp(n, "VGPRs") == 0)               { p->vgprs = (uint32_t)val; p->statMask |= 1u; }
+                    else if (strcmp(n, "SGPRs") == 0)          { p->sgprs = (uint32_t)val; p->statMask |= 2u; }
+                    else if (strcmp(n, "Spilled VGPRs") == 0)  { p->spilledVgprs = (uint32_t)val; p->statMask |= 4u; }
+                    else if (strcmp(n, "Spilled SGPRs") == 0)  { p->spilledSgprs = (uint32_t)val; p->statMask |= 8u; }
                     else if (strcmp(n, "LDS size") == 0)       p->ldsBytes = (uint32_t)val;
-                    else if (strcmp(n, "Scratch size") == 0)   p->scratchBytes = (uint32_t)val;
+                    else if (strcmp(n, "Scratch size") == 0)   { p->scratchBytes = (uint32_t)val; p->statMask |= 16u; }
                     else if (strcmp(n, "Subgroups per SIMD") == 0) p->subgroupsPerSimd = (uint32_t)val;
                 }
             }
@@ -252,7 +253,8 @@ static int dispatchG4(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPool qPool, 
                       const G4Pipe *p, uint32_t nVecs, uint32_t kWords, uint32_t nQueries,
                       double *outSec) {
     if (!p || nVecs == 0 || kWords == 0 || kWords > G4_MAX_KWORDS ||
-        nQueries == 0 || nQueries > G4_BATCH_Q) {
+        nQueries == 0 || nQueries > G4_BATCH_Q ||
+        (VkDeviceSize)nVecs * (VkDeviceSize)kWords * sizeof(uint32_t) > p->dbBytes) {
         fprintf(stderr, "[FAIL] Invalid G4 dispatch bounds (nVecs=%u kWords=%u nQueries=%u)\n",
                 nVecs, kWords, nQueries);
         return -1;
@@ -679,7 +681,7 @@ int main(void) {
                allP[i]->name, allP[i]->vgprs, allP[i]->sgprs, allP[i]->ldsBytes, allP[i]->subgroupsPerSimd,
                allP[i]->spilledVgprs, allP[i]->spilledSgprs, allP[i]->scratchBytes,
                allP[i]->hasPkFmaF16 ? 1 : 0, allP[i]->hasFp32Fma ? 1 : 0, allP[i]->hasVecCvt ? 1 : 0);
-        if (!allP[i]->statsSeen || allP[i]->spilledVgprs != 0 || allP[i]->spilledSgprs != 0 || allP[i]->scratchBytes != 0) {
+        if (!allP[i]->statsSeen || allP[i]->statMask != 0x1Fu || allP[i]->vgprs == 0 || allP[i]->sgprs == 0 || allP[i]->spilledVgprs != 0 || allP[i]->spilledSgprs != 0 || allP[i]->scratchBytes != 0) {
             isaOk = 0;
         }
     }
@@ -727,47 +729,54 @@ int main(void) {
         q4W[i] = rng ^ 0xA5A5A5A5u;
     }
 
-    /* Verify BOTH Stream Q=1 (262k) and Batch Q=8 (131k x 8) outputs across start, middle, and final tail group. */
-    if (dmaArenaSync(&arena8, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) != 0 ||
-        dmaArenaSync(&arena4, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) != 0) goto cleanup;
-
+    /* Verify BOTH Stream Q=1 (262k) and Batch Q=8 (131k x 8): first 512, strided middle, and ALL last 128 tail vectors. */
     for (int i = 0; i < 3; i++) {
         uint32_t kWords = (i == 2) ? 16u : 32u;
+        const DmaArena *ar    = (i < 2) ? &arena8 : &arena4;
         const uint32_t *dbRef = (i < 2) ? db8W : db4W;
         const uint32_t *qRef  = (i < 2) ? q8W  : q4W;
 
-        if (poisonOutBuf(ctx.dev ? &ctx : NULL, &outBuf, G4_STREAM_VECS) != 0 ||
+        if (poisonOutBuf(&ctx, &outBuf, G4_STREAM_VECS) != 0 ||
             dispatchG4(&ctx, cmd, qPool, fence, allP[i], G4_STREAM_VECS, kWords, 1, NULL) != 0) goto cleanup;
         void *pOut = NULL;
         if (vkMapMemory(ctx.dev, outBuf.mem, 0, G4_STREAM_VECS * sizeof(int32_t), 0, &pOut) != VK_SUCCESS) goto cleanup;
         const int32_t *got = (const int32_t *)pOut;
-        for (uint32_t v = 0; v < G4_STREAM_VECS; v += (v < 512 || v >= G4_STREAM_VECS - 128) ? 1u : 257u) {
+        if (dmaArenaSync(ar, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) != 0) { vkUnmapMemory(ctx.dev, outBuf.mem); goto cleanup; }
+        int sBad = 0;
+        for (uint32_t v = 0; v < G4_STREAM_VECS; ) {
             if (got[v] != cpuDot128(i, dbRef, qRef, v, 0)) {
                 fprintf(stderr, "[FAIL] Stream Q=1 oracle mismatch pipe=%s v=%u\n", allP[i]->name, v);
-                vkUnmapMemory(ctx.dev, outBuf.mem);
-                goto cleanup;
+                sBad = 1;
+                break;
             }
+            if (v < 511u || v >= G4_STREAM_VECS - 128u) v++;
+            else v = (v + 257u > G4_STREAM_VECS - 128u) ? (G4_STREAM_VECS - 128u) : (v + 257u);
         }
+        int sEnd = dmaArenaSync(ar, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
         vkUnmapMemory(ctx.dev, outBuf.mem);
+        if (sBad || sEnd != 0) goto cleanup;
 
         if (poisonOutBuf(&ctx, &outBuf, G4_BATCH_VECS * G4_BATCH_Q) != 0 ||
             dispatchG4(&ctx, cmd, qPool, fence, allP[i], G4_BATCH_VECS, kWords, G4_BATCH_Q, NULL) != 0) goto cleanup;
         if (vkMapMemory(ctx.dev, outBuf.mem, 0, outBytes, 0, &pOut) != VK_SUCCESS) goto cleanup;
         got = (const int32_t *)pOut;
-        for (uint32_t q = 0; q < G4_BATCH_Q; q++) {
-            for (uint32_t v = 0; v < G4_BATCH_VECS; v += (v < 512 || v >= G4_BATCH_VECS - 128) ? 1u : 257u) {
+        if (dmaArenaSync(ar, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) != 0) { vkUnmapMemory(ctx.dev, outBuf.mem); goto cleanup; }
+        int bBad = 0;
+        for (uint32_t q = 0; q < G4_BATCH_Q && !bBad; q++) {
+            for (uint32_t v = 0; v < G4_BATCH_VECS; ) {
                 if (got[q * G4_BATCH_VECS + v] != cpuDot128(i, dbRef, qRef, v, q)) {
                     fprintf(stderr, "[FAIL] Batch Q=8 oracle mismatch pipe=%s q=%u v=%u\n", allP[i]->name, q, v);
-                    vkUnmapMemory(ctx.dev, outBuf.mem);
-                    goto cleanup;
+                    bBad = 1;
+                    break;
                 }
+                if (v < 511u || v >= G4_BATCH_VECS - 128u) v++;
+                else v = (v + 257u > G4_BATCH_VECS - 128u) ? (G4_BATCH_VECS - 128u) : (v + 257u);
             }
         }
+        int bEnd = dmaArenaSync(ar, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
         vkUnmapMemory(ctx.dev, outBuf.mem);
+        if (bBad || bEnd != 0) goto cleanup;
     }
-
-    if (dmaArenaSync(&arena8, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ) != 0 ||
-        dmaArenaSync(&arena4, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ) != 0) goto cleanup;
     printf("[PASS] 128-d Stream Q=1 & Batch Q=8 sampled+tail oracle verified (0 errors)\n");
 
     vkUnmapMemory(ctx.dev, qBuf8.mem); q8Mapped = false;
@@ -791,7 +800,7 @@ int main(void) {
 
     for (int t = 0; t < G4_TRIALS; t++) {
         const int *ord = perms[t % 6];
-        int batchFirst = (t & 1);
+        int batchFirst = (t / 6) & 1;
         for (int k = 0; k < 3; k++) {
             int i = ord[k];
             uint32_t kw = (i == 2) ? 16u : 32u;
