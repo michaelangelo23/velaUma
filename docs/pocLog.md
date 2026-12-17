@@ -41,3 +41,10 @@
   - Gen-1 zero-copy integrity (`NVMe -> memfd/udmabuf -> DMA_BUF_SYNC -> RADV copy -> verify`): **`8,192 / 8,192` pages exact** `[PASS]`
   - Gen-2 stale-GPU-cache reuse (same arena slots overwritten on NVMe + `READ_FIXED` -> same GPU buffer re-read): **`8,192 / 8,192` pages Gen-2 exact (`0` stale bytes)** `[PASS]`
 - **Unit & Leak Tests:** `testCore` (`6/6` `[PASS]`, including 10x `16 MiB` `dmaArena` loop `delta=+0 KiB` + `128 MiB` slab init).
+
+## Gate G2 Hardening & Compute-Shader L2 Coherence Re-Verification (`[PASS]`, `2026-12-18`)
+- **Fixes Applied After 5-Bot Audit:**
+  - `dmaArena`: added `DMA_ARENA_INIT` + `initialized` flag (safe `{0}` destroy), checked `mr.size` overflow & `vkGetBufferMemoryRequirements2` dedicated query, bounded `xioctl` `EAGAIN` retries, `DMA_BUF_SYNC_VALID_FLAGS_MASK` validation.
+  - `gateG2DmaBuf`: `mincore()` before any `fadvise` on both Gen-1 & Gen-2 (`0/8192` cached), `VmFlags` `pf/io` check on PFNMAP VMAs, `DMA_BUF_SYNC_WRITE` bracketing around `READ_FIXED`, CPU verify before GPU read, `VK_QUEUE_FAMILY_FOREIGN_EXT` acquire/release + `SHADER_WRITE|TRANSFER_WRITE -> HOST_READ` barriers, sub-L2 (`256 KiB` x 4 reps) `shaders/g2ReadSum.comp` compute shader coherency test (`glslangValidator` + `spirv-val` clean), unified `goto cleanup`, strict `memcpy` aliasing.
+- **Live Result (`results/gateG2DmaBuf.json`):** `Linux 6.14.0-37-generic`, `Mesa 25.0.7`, `Gen-1 (cpu=1, copy32MiB=1, compute256KiB=1)` `[PASS]`, `Gen-2 reuse (mincore=1, cpu=1, copy32MiB=1, compute256KiB_L2=1)` `[PASS]`.
+- **Unit/Leak Tests (`testCore` `6/6` `[PASS]`):** `RSS 69188->69188 KiB (+0)`, `openFds 12->12 (+0)`.

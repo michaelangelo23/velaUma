@@ -2,6 +2,7 @@
 #include "gateStats.h"
 #include "velaTypes.h"
 #include "vkCtx.h"
+#include <dirent.h>
 #include <linux/dma-buf.h>
 #include <math.h>
 #include <stdio.h>
@@ -26,6 +27,18 @@ static long readVmRssKb(void) {
     }
     fclose(fp);
     return rss;
+}
+
+static int countOpenFds(void) {
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) return -1;
+    int cnt = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] != '.') cnt++;
+    }
+    closedir(d);
+    return cnt;
 }
 
 static int testStatsBasic(void) {
@@ -85,7 +98,6 @@ static int testMemTypePicker(void) {
 
 static int testVkGuardAndAllocLoop(void) {
     if (vkCtxInit(NULL, NULL, 0) == 0) return -1;
-
     VkCtx ctx;
     if (vkCtxInit(&ctx, NULL, 0) != 0) return -1;
 
@@ -107,10 +119,7 @@ static int testVkGuardAndAllocLoop(void) {
         if (i == 2) rssWarm = readVmRssKb();
     }
     long rssEnd = readVmRssKb();
-    if (rssEnd - rssWarm > 4096) {
-        vkCtxDestroy(&ctx);
-        return -1;
-    }
+    if (rssEnd - rssWarm > 4096) { vkCtxDestroy(&ctx); return -1; }
 
     vkCtxDestroy(&ctx);
     vkCtxDestroy(&ctx);
@@ -118,6 +127,9 @@ static int testVkGuardAndAllocLoop(void) {
 }
 
 static int testDmaArenaGuardsAndLoop(void) {
+    DmaArena zeroed = {0};
+    dmaArenaDestroy(NULL, &zeroed);
+
     const char *exts[] = {
         VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
         VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME
@@ -127,40 +139,40 @@ static int testDmaArenaGuardsAndLoop(void) {
 
     const VkBufferUsageFlags usage =
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    DmaArena a = {0};
+    DmaArena a = DMA_ARENA_INIT;
 
-    /* Guard checks: null ctx, zero bytes, unaligned bytes */
     if (dmaArenaInit(NULL, VELA_PAGE_BYTES, usage, &a) == 0) { vkCtxDestroy(&ctx); return -1; }
     if (dmaArenaInit(&ctx, 0, usage, &a) == 0)               { vkCtxDestroy(&ctx); return -1; }
     if (dmaArenaInit(&ctx, 4100, usage, &a) == 0)            { vkCtxDestroy(&ctx); return -1; }
-    if (dmaArenaSync(NULL, DMA_BUF_SYNC_START) == 0)         { vkCtxDestroy(&ctx); return -1; }
+    if (dmaArenaSync(NULL, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) == 0) { vkCtxDestroy(&ctx); return -1; }
+    if (dmaArenaSync(&a, DMA_BUF_SYNC_START) == 0)           { vkCtxDestroy(&ctx); return -1; }
 
-    /* 10x alloc/sync/free 16 MiB loop + 128 MiB full-arena init check */
     long rssWarm = 0;
+    int fdsWarm = 0;
     for (int i = 0; i < 10; i++) {
         if (dmaArenaInit(&ctx, 16 * 1024 * 1024, usage, &a) != 0) {
             vkCtxDestroy(&ctx);
             return -1;
         }
-        if (dmaArenaSync(&a, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) != 0 ||
-            dmaArenaSync(&a, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ) != 0) {
+        if (dmaArenaSync(&a, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) != 0 ||
+            dmaArenaSync(&a, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) != 0) {
             dmaArenaDestroy(&ctx, &a);
             vkCtxDestroy(&ctx);
             return -1;
         }
         dmaArenaDestroy(&ctx, &a);
-        dmaArenaDestroy(&ctx, &a); /* Double-destroy check */
-        if (i == 2) rssWarm = readVmRssKb();
+        dmaArenaDestroy(&ctx, &a);
+        if (i == 2) { rssWarm = readVmRssKb(); fdsWarm = countOpenFds(); }
     }
     long rssEnd = readVmRssKb();
-    printf("[NOTE] dmaArena 10x 16MiB loop RSS: warm=%ld KiB -> end=%ld KiB (delta=%+ld KiB)\n",
-           rssWarm, rssEnd, rssEnd - rssWarm);
-    if (rssEnd - rssWarm > 4096) {
+    int fdsEnd = countOpenFds();
+    printf("[NOTE] dmaArena 10x 16MiB loop: RSS %ld->%ld KiB (%+ld), openFds %d->%d (%+d)\n",
+           rssWarm, rssEnd, rssEnd - rssWarm, fdsWarm, fdsEnd, fdsEnd - fdsWarm);
+    if (rssEnd - rssWarm > 4096 || fdsEnd != fdsWarm) {
         vkCtxDestroy(&ctx);
         return -1;
     }
 
-    /* Verify full 128 MiB default arena size works cleanly within udmabuf_size_limit_mb=256 */
     if (dmaArenaInit(&ctx, 2 * VELA_SLAB_BYTES, usage, &a) != 0) {
         vkCtxDestroy(&ctx);
         return -1;
@@ -171,12 +183,12 @@ static int testDmaArenaGuardsAndLoop(void) {
 }
 
 int main(void) {
-    if (testStatsBasic() != 0)          { fprintf(stderr, "[FAIL] testStatsBasic\n"); return 1; }
-    if (testStatsEdges() != 0)          { fprintf(stderr, "[FAIL] testStatsEdges\n"); return 1; }
-    if (testTsWrap() != 0)              { fprintf(stderr, "[FAIL] testTsWrap\n"); return 1; }
-    if (testMemTypePicker() != 0)       { fprintf(stderr, "[FAIL] testMemTypePicker\n"); return 1; }
-    if (testVkGuardAndAllocLoop() != 0) { fprintf(stderr, "[FAIL] testVkGuardAndAllocLoop\n"); return 1; }
+    if (testStatsBasic() != 0)            { fprintf(stderr, "[FAIL] testStatsBasic\n"); return 1; }
+    if (testStatsEdges() != 0)            { fprintf(stderr, "[FAIL] testStatsEdges\n"); return 1; }
+    if (testTsWrap() != 0)                { fprintf(stderr, "[FAIL] testTsWrap\n"); return 1; }
+    if (testMemTypePicker() != 0)         { fprintf(stderr, "[FAIL] testMemTypePicker\n"); return 1; }
+    if (testVkGuardAndAllocLoop() != 0)   { fprintf(stderr, "[FAIL] testVkGuardAndAllocLoop\n"); return 1; }
     if (testDmaArenaGuardsAndLoop() != 0) { fprintf(stderr, "[FAIL] testDmaArenaGuardsAndLoop\n"); return 1; }
-    printf("[PASS] testCore: 6/6 unit + live Vulkan/udmabuf leak tests passed\n");
+    printf("[PASS] testCore: 6/6 unit + live Vulkan/udmabuf/FD leak tests passed\n");
     return 0;
 }
