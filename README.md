@@ -1,22 +1,25 @@
 # velaUma
 
-Standalone verified storage-to-iGPU compute runtime for `zero` (AMD Athlon 200GE Zen 1 + Radeon Vega 3 `gfx902`, Linux `6.14`, Mesa `25.0.7` RADV).
+simple c11 + vulkan 1.4 + linux 6.14 storage-to-igpu compute runtime built for a shared-memory amd apu.
 
-## Layout
-- `include/` ? shared ABI and cache-line-aligned structs (`velaTypes.h`)
-- `src/` ? modular C23 subsystems (`vk/`, `arena/`, `io/`, `crypto/`, `index/`, `verify/`)
-- `shaders/` ? GLSL/SPIR-V Wave64 `v_pk_fma_f16` compute kernels
-- `bpf/` ? Linux `6.14` `sched_ext` + `tp_btf` eBPF bus arbiter
-- `gates/` ? Phase 0 Go/No-Go hardware proof micro-benchmarks (`G1`?`G5`)
-- `docs/` ? `pocLog.md` and `problems.md`
-- `results/` ? raw measured JSON artifacts
+- share pinned `memfd` + `udmabuf` pages directly across nvme `io_uring` (`O_DIRECT`), cpu `sha-ni`, and mesa radv vulkan with zero staging copies.
+- verify every 4 kb page inline using hardware `sha-ni` before the gpu reads it, and keep dot-product rankings bit-identical.
+- use a lightweight linux 6.14 `sched_ext` ebpf arbiter so background ddr4 streaming does not starve the igpu or hash workers.
+- built around clean version-controlled milestones and raw benchmark logs tied directly to the target hardware (`zero`).
 
-## Coding Conventions
-- Short `camelCase` identifiers and filenames, modular single-responsibility files
-- Short, concrete comments explaining hardware contracts and invariants
-- No emojis; use `[PASS]`, `[FAIL]`, `[NOTE]`, `[WARNING]`
-- Build parallelism capped at `-j2` (`2C/4T` host)
+## reference host (`zero`)
+- gigabyte ga-a320m-s2h rev 1.1 (linux mint 22.3, kernel 6.14.0-37-generic)
+- amd athlon 200ge (2c/4t zen 1, avx2, sha-ni `5.68 gb/s`) + radeon vega 3 (`gfx902`, 3 cus, radv vulkan 1.4, `768 gflops` fp16)
+- 8 gb dual-channel ddr4-2400 + kingston 256 gb nvme (`183k` 4k iops) + `hd1` 1 tb / `hd2` 500 gb
 
-## Git Workflow (Credential-Free on `zero`)
-- Commit locally on `zero` and mirror off-NVMe to `/mnt/hd2/velaArchive/velaUma.git` (`git push hd2 main --tags`).
-- Push to GitHub from Windows laptop via `git pull ssh://zero/home/zero/velaUma main`.
+## measured gates (phase 0)
+- gate g1 (`256 mib` ddr4 copy, 30 interleaved trials): vega 3 solo `32.00 gb/s` (`0.02%` drift) -> `-44.2%` with 2t stream (`17.46 gb/s`), `-48.6%` with 4t stream (`16.47 gb/s`) `[PASS]`
+- gates g2-g5 (`udmabuf` zero-copy, snoop vs uswc bw, exact shader math, `sched_ext` probe): pending
+
+## quick start
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang
+cmake --build build -j2
+ctest --test-dir build --output-on-failure
+./build/gateG1Bus
+```
