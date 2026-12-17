@@ -1,0 +1,40 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InData {
+    uvec4 elems[];
+} inData;
+
+layout(std430, set = 0, binding = 1) writeonly buffer OutSum {
+    uint wgSums[];
+} outSum;
+
+layout(push_constant) uniform Push {
+    uint nVec4;
+} pc;
+
+shared uint sSum[64];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * 64u;
+
+    uint acc = 0u;
+    for (uint i = gid; i < pc.nVec4; i += stride) {
+        uvec4 v = inData.elems[i];
+        acc += (v.x ^ v.y) + (v.z ^ v.w);
+    }
+
+    sSum[lid] = acc;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            sSum[lid] += sSum[lid + s];
+        }
+        barrier();
+    }
+    if (lid == 0u) {
+        outSum.wgSums[gl_WorkGroupID.x] = sSum[0];
+    }
+}
