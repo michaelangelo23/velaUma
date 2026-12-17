@@ -375,7 +375,7 @@ static int verifyMappedBuf(const VkCtx *ctx, const VkBufObj *buf, size_t bytes,
         .offset = 0,
         .size = VK_WHOLE_SIZE
     };
-    vkInvalidateMappedMemoryRanges(ctx->dev, 1, &rng);
+    if (vkInvalidateMappedMemoryRanges(ctx->dev, 1, &rng) != VK_SUCCESS) { vkUnmapMemory(ctx->dev, buf->mem); return -1; }
     int rc = verifyBufferGen((const uint8_t *)p, bytes, pageSz, gen, badP, badB);
     vkUnmapMemory(ctx->dev, buf->mem);
     return rc;
@@ -494,43 +494,48 @@ int main(void) {
     if (vkAllocateCommandBuffers(ctx.dev, &cbai, &cmd) != VK_SUCCESS ||
         vkCreateFence(ctx.dev, &fci, NULL, &fence) != VK_SUCCESS) goto cleanup;
 
-    /* Gen-1: WRITE sync bracket around io_uring O_DIRECT -> READ bracket CPU check -> GPU compute+copy -> verify. */
-    size_t bp1 = 0, bb1 = 0, bp1Hot = 0, bb1Hot = 0, bp1Cpu = 0, bb1Cpu = 0;
+    /* Gen-1: WRITE sync bracket around io_uring O_DIRECT -> post-read mincore -> READ bracket CPU check -> GPU. */
+    size_t bp1 = 0, bb1 = 0, bp1Hot = 0, bb1Hot = 0, bp1Cpu = 0, bb1Cpu = 0, postReadCached1 = 999999;
     int gen1CpuOk = 0, gen1CopyOk = 0, gen1HotOk = 0;
-    if (dmaArenaSync(&arena, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) == 0 &&
-        runUringReadFixed(&ring, fileFd, G2_ARENA_BYTES, arena.hostPtr) == 0 &&
-        dmaArenaSync(&arena, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) == 0) {
-        if (dmaArenaSync(&arena, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) == 0) {
-            gen1CpuOk = (verifyBufferGen((const uint8_t *)arena.hostPtr, G2_ARENA_BYTES, pageSz, 1, &bp1Cpu, &bb1Cpu) == 0);
-            dmaArenaSync(&arena, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
-        }
-        if (gen1CpuOk && runHotComputeAndFullCopy(&ctx, cmd, fence, &pipe, arena.buf, dstCopy.buf, G2_ARENA_BYTES, G2_HOT_L2_BYTES) == 0) {
-            gen1CopyOk = (verifyMappedBuf(&ctx, &dstCopy, G2_ARENA_BYTES, pageSz, 1, &bp1, &bb1) == 0);
-            gen1HotOk  = (verifyMappedBuf(&ctx, &dstHot, G2_HOT_L2_BYTES, pageSz, 1, &bp1Hot, &bb1Hot) == 0);
+    if (dmaArenaSync(&arena, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) == 0) {
+        int ioRc = runUringReadFixed(&ring, fileFd, G2_ARENA_BYTES, arena.hostPtr);
+        int endWr = dmaArenaSync(&arena, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+        if (ioRc == 0 && endWr == 0 && checkZeroPageCache(fileFd, G2_ARENA_BYTES, pageSz, &postReadCached1) == 0) {
+            if (dmaArenaSync(&arena, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) == 0) {
+                int cmpOk = (verifyBufferGen((const uint8_t *)arena.hostPtr, G2_ARENA_BYTES, pageSz, 1, &bp1Cpu, &bb1Cpu) == 0);
+                int endRd = dmaArenaSync(&arena, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+                gen1CpuOk = (cmpOk && endRd == 0);
+            }
+            if (gen1CpuOk && runHotComputeAndFullCopy(&ctx, cmd, fence, &pipe, arena.buf, dstCopy.buf, G2_ARENA_BYTES, G2_HOT_L2_BYTES) == 0) {
+                gen1CopyOk = (verifyMappedBuf(&ctx, &dstCopy, G2_ARENA_BYTES, pageSz, 1, &bp1, &bb1) == 0);
+                gen1HotOk  = (verifyMappedBuf(&ctx, &dstHot, G2_HOT_L2_BYTES, pageSz, 1, &bp1Hot, &bb1Hot) == 0);
+            }
         }
     }
+    mincoreOk = (mincoreOk && postReadCached1 == 0);
     printf("[%s] Gen-1: cpu=%d copy32MiB=%d compute256KiB=%d\n",
            (gen1CpuOk && gen1CopyOk && gen1HotOk) ? "PASS" : "FAIL", gen1CpuOk, gen1CopyOk, gen1HotOk);
 
-    /* Gen-2: In-place overwrite on NVMe -> same physical arena -> verify CPU BEFORE GPU -> re-run sub-L2 compute + copy. */
+    /* Gen-2: In-place overwrite on NVMe -> same physical arena -> post-read mincore -> CPU check -> sub-L2 compute + copy. */
     size_t bp2 = 0, bb2 = 0, bp2Hot = 0, bb2Hot = 0, bp2Cpu = 0, bb2Cpu = 0;
-    size_t cachedPages2 = 999999;
+    size_t cachedPages2 = 999999, postReadCached2 = 999999;
     int mincore2Ok = 0, gen2CpuOk = 0, gen2CopyOk = 0, gen2HotOk = 0;
     if (writeDirectFileGen(fileFd, G2_ARENA_BYTES, pageSz, 2) == 0 &&
-        checkZeroPageCache(fileFd, G2_ARENA_BYTES, pageSz, &cachedPages2) == 0) {
-        mincore2Ok = 1;
-    }
-    if (mincore2Ok &&
-        dmaArenaSync(&arena, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) == 0 &&
-        runUringReadFixed(&ring, fileFd, G2_ARENA_BYTES, arena.hostPtr) == 0 &&
-        dmaArenaSync(&arena, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) == 0) {
-        if (dmaArenaSync(&arena, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) == 0) {
-            gen2CpuOk = (verifyBufferGen((const uint8_t *)arena.hostPtr, G2_ARENA_BYTES, pageSz, 2, &bp2Cpu, &bb2Cpu) == 0);
-            dmaArenaSync(&arena, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
-        }
-        if (gen2CpuOk && runHotComputeAndFullCopy(&ctx, cmd, fence, &pipe, arena.buf, dstCopy.buf, G2_ARENA_BYTES, G2_HOT_L2_BYTES) == 0) {
-            gen2CopyOk = (verifyMappedBuf(&ctx, &dstCopy, G2_ARENA_BYTES, pageSz, 2, &bp2, &bb2) == 0);
-            gen2HotOk  = (verifyMappedBuf(&ctx, &dstHot, G2_HOT_L2_BYTES, pageSz, 2, &bp2Hot, &bb2Hot) == 0);
+        checkZeroPageCache(fileFd, G2_ARENA_BYTES, pageSz, &cachedPages2) == 0 &&
+        dmaArenaSync(&arena, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) == 0) {
+        int ioRc = runUringReadFixed(&ring, fileFd, G2_ARENA_BYTES, arena.hostPtr);
+        int endWr = dmaArenaSync(&arena, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+        if (ioRc == 0 && endWr == 0 && checkZeroPageCache(fileFd, G2_ARENA_BYTES, pageSz, &postReadCached2) == 0) {
+            mincore2Ok = 1;
+            if (dmaArenaSync(&arena, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) == 0) {
+                int cmpOk = (verifyBufferGen((const uint8_t *)arena.hostPtr, G2_ARENA_BYTES, pageSz, 2, &bp2Cpu, &bb2Cpu) == 0);
+                int endRd = dmaArenaSync(&arena, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+                gen2CpuOk = (cmpOk && endRd == 0);
+            }
+            if (gen2CpuOk && runHotComputeAndFullCopy(&ctx, cmd, fence, &pipe, arena.buf, dstCopy.buf, G2_ARENA_BYTES, G2_HOT_L2_BYTES) == 0) {
+                gen2CopyOk = (verifyMappedBuf(&ctx, &dstCopy, G2_ARENA_BYTES, pageSz, 2, &bp2, &bb2) == 0);
+                gen2HotOk  = (verifyMappedBuf(&ctx, &dstHot, G2_HOT_L2_BYTES, pageSz, 2, &bp2Hot, &bb2Hot) == 0);
+            }
         }
     }
     printf("[%s] Gen-2 reuse: mincore=%d cpu=%d copy32MiB=%d compute256KiB_L2=%d\n",
