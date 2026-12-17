@@ -1,0 +1,68 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer DbBuf {
+    uint words[];
+} dbBuf;
+
+layout(std430, set = 0, binding = 1) readonly buffer QBuf {
+    uint words[];
+} qBuf;
+
+layout(std430, set = 0, binding = 2) writeonly buffer OutScores {
+    int scores[];
+} outScores;
+
+layout(push_constant) uniform Push {
+    uint nVecs;
+    uint kWords; /* ceil(dim / 4), up to 32 (128-d) */
+    uint nQueries; /* 1..8 */
+} pc;
+
+shared float qTile[8][128];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint vid = gl_GlobalInvocationID.x;
+
+    /* Load up to 8 queries into LDS cooperatively (up to 8 * 32 = 256 words). */
+    for (uint i = lid; i < pc.nQueries * pc.kWords; i += 64u) {
+        uint q = i / pc.kWords;
+        uint w = i - q * pc.kWords;
+        uint qw = qBuf.words[q * pc.kWords + w];
+        qTile[q][w * 4u + 0u] = float(bitfieldExtract(int(qw), 0, 8));
+        qTile[q][w * 4u + 1u] = float(bitfieldExtract(int(qw), 8, 8));
+        qTile[q][w * 4u + 2u] = float(bitfieldExtract(int(qw), 16, 8));
+        qTile[q][w * 4u + 3u] = float(bitfieldExtract(int(qw), 24, 8));
+    }
+    barrier();
+
+    if (vid >= pc.nVecs) return;
+
+    float acc[8];
+    for (uint q = 0u; q < pc.nQueries; q++) {
+        acc[q] = 0.0;
+    }
+
+    uint base = vid * pc.kWords;
+    for (uint w = 0u; w < pc.kWords; w++) {
+        uint dw = dbBuf.words[base + w];
+        float d0 = float(bitfieldExtract(int(dw), 0, 8));
+        float d1 = float(bitfieldExtract(int(dw), 8, 8));
+        float d2 = float(bitfieldExtract(int(dw), 16, 8));
+        float d3 = float(bitfieldExtract(int(dw), 24, 8));
+        uint k0 = w * 4u;
+        for (uint q = 0u; q < pc.nQueries; q++) {
+            float s = acc[q];
+            s = fma(d0, qTile[q][k0 + 0u], s);
+            s = fma(d1, qTile[q][k0 + 1u], s);
+            s = fma(d2, qTile[q][k0 + 2u], s);
+            s = fma(d3, qTile[q][k0 + 3u], s);
+            acc[q] = s;
+        }
+    }
+
+    for (uint q = 0u; q < pc.nQueries; q++) {
+        outScores.scores[q * pc.nVecs + vid] = int(acc[q]);
+    }
+}

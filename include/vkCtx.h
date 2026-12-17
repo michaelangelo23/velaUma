@@ -25,6 +25,10 @@ typedef struct {
     uint32_t       memTypeIdx;
 } VkBufObj;
 
+/* Init headless RADV Vulkan 1.3+ context with optional device pNext feature chain. */
+int vkCtxInitWithFeatures(VkCtx *ctx, const char **devExts, uint32_t extCnt,
+                          const void *pNextFeatures);
+
 /* Init headless RADV Vulkan 1.3+ context with compute+transfer queue & timestamps. */
 int vkCtxInit(VkCtx *ctx, const char **devExts, uint32_t extCnt);
 
