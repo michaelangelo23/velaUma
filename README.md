@@ -5,6 +5,7 @@ simple c11 + vulkan 1.4 + linux 6.14 storage-to-igpu compute runtime built for a
 - share pinned `memfd` + `udmabuf` pages directly across nvme `io_uring` (`O_DIRECT`), cpu `sha-ni`, and mesa radv vulkan with zero staging copies.
 - verify every 4 kb page inline using hardware `sha-ni` before the gpu reads it, and keep dot-product rankings bit-identical.
 - use a lightweight linux 6.14 `sched_ext` ebpf arbiter so background ddr4 streaming does not starve the igpu or hash workers.
+- built around clean version-controlled milestones and raw benchmark logs tied directly to the target hardware (`zero`).
 
 ## reference host (`zero`)
 - gigabyte ga-a320m-s2h rev 1.1 (linux mint 22.3, kernel 6.14.0-37-generic)
@@ -22,6 +23,3 @@ cmake --build build -j2
 ctest --test-dir build --output-on-failure
 ./build/gateG1Bus
 ```
-
-## version control
-commits are made locally on `zero` (mirrored to `/mnt/hd2/velaArchive/velaUma.git`) and pushed to github from my laptop so `zero` stays offline with no cloud credentials.
