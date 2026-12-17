@@ -1,5 +1,8 @@
+#include "dmaArena.h"
 #include "gateStats.h"
+#include "velaTypes.h"
 #include "vkCtx.h"
+#include <linux/dma-buf.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -81,7 +84,6 @@ static int testMemTypePicker(void) {
 }
 
 static int testVkGuardAndAllocLoop(void) {
-    /* Null / zero-size fail-fast guards */
     if (vkCtxInit(NULL, NULL, 0) == 0) return -1;
 
     VkCtx ctx;
@@ -93,20 +95,6 @@ static int testVkGuardAndAllocLoop(void) {
         return -1;
     }
 
-    /* Audit all live RADV memory types for Gates G2/G3 */
-    printf("[NOTE] Live RADV memory types (%u total):\n", ctx.memProps.memoryTypeCount);
-    for (uint32_t i = 0; i < ctx.memProps.memoryTypeCount; i++) {
-        VkMemoryType mt = ctx.memProps.memoryTypes[i];
-        VkDeviceSize heapMb = ctx.memProps.memoryHeaps[mt.heapIndex].size / (1024 * 1024);
-        printf("  type[%2u] heap=%u (%4llu MiB) flags=0x%02x [%s%s%s%s]\n",
-               i, mt.heapIndex, (unsigned long long)heapMb, mt.propertyFlags,
-               (mt.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)  ? "DEV "  : "",
-               (mt.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)  ? "HVIS " : "",
-               (mt.propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ? "HCOH " : "",
-               (mt.propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)   ? "HCAC " : "");
-    }
-
-    /* 20x allocate/free 16 MiB loop to verify no VRAM/GTT/RSS leak */
     const VkMemoryPropertyFlags req = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     long rssWarm = 0;
     for (int i = 0; i < 20; i++) {
@@ -115,19 +103,70 @@ static int testVkGuardAndAllocLoop(void) {
             return -1;
         }
         vkCtxFreeBuf(&ctx, &b);
-        vkCtxFreeBuf(&ctx, &b); /* Double-free safety check */
+        vkCtxFreeBuf(&ctx, &b);
         if (i == 2) rssWarm = readVmRssKb();
     }
     long rssEnd = readVmRssKb();
-    printf("[NOTE] 20x 16MiB alloc/free loop RSS: warm=%ld KiB -> end=%ld KiB (delta=%+ld KiB)\n",
-           rssWarm, rssEnd, rssEnd - rssWarm);
     if (rssEnd - rssWarm > 4096) {
         vkCtxDestroy(&ctx);
         return -1;
     }
 
     vkCtxDestroy(&ctx);
-    vkCtxDestroy(&ctx); /* Double-destroy safety check */
+    vkCtxDestroy(&ctx);
+    return 0;
+}
+
+static int testDmaArenaGuardsAndLoop(void) {
+    const char *exts[] = {
+        VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+        VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME
+    };
+    VkCtx ctx;
+    if (vkCtxInit(&ctx, exts, 2) != 0) return -1;
+
+    const VkBufferUsageFlags usage =
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    DmaArena a = {0};
+
+    /* Guard checks: null ctx, zero bytes, unaligned bytes */
+    if (dmaArenaInit(NULL, VELA_PAGE_BYTES, usage, &a) == 0) { vkCtxDestroy(&ctx); return -1; }
+    if (dmaArenaInit(&ctx, 0, usage, &a) == 0)               { vkCtxDestroy(&ctx); return -1; }
+    if (dmaArenaInit(&ctx, 4100, usage, &a) == 0)            { vkCtxDestroy(&ctx); return -1; }
+    if (dmaArenaSync(NULL, DMA_BUF_SYNC_START) == 0)         { vkCtxDestroy(&ctx); return -1; }
+
+    /* 10x alloc/sync/free 16 MiB loop + 128 MiB full-arena init check */
+    long rssWarm = 0;
+    for (int i = 0; i < 10; i++) {
+        if (dmaArenaInit(&ctx, 16 * 1024 * 1024, usage, &a) != 0) {
+            vkCtxDestroy(&ctx);
+            return -1;
+        }
+        if (dmaArenaSync(&a, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) != 0 ||
+            dmaArenaSync(&a, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ) != 0) {
+            dmaArenaDestroy(&ctx, &a);
+            vkCtxDestroy(&ctx);
+            return -1;
+        }
+        dmaArenaDestroy(&ctx, &a);
+        dmaArenaDestroy(&ctx, &a); /* Double-destroy check */
+        if (i == 2) rssWarm = readVmRssKb();
+    }
+    long rssEnd = readVmRssKb();
+    printf("[NOTE] dmaArena 10x 16MiB loop RSS: warm=%ld KiB -> end=%ld KiB (delta=%+ld KiB)\n",
+           rssWarm, rssEnd, rssEnd - rssWarm);
+    if (rssEnd - rssWarm > 4096) {
+        vkCtxDestroy(&ctx);
+        return -1;
+    }
+
+    /* Verify full 128 MiB default arena size works cleanly within udmabuf_size_limit_mb=256 */
+    if (dmaArenaInit(&ctx, 2 * VELA_SLAB_BYTES, usage, &a) != 0) {
+        vkCtxDestroy(&ctx);
+        return -1;
+    }
+    dmaArenaDestroy(&ctx, &a);
+    vkCtxDestroy(&ctx);
     return 0;
 }
 
@@ -137,6 +176,7 @@ int main(void) {
     if (testTsWrap() != 0)              { fprintf(stderr, "[FAIL] testTsWrap\n"); return 1; }
     if (testMemTypePicker() != 0)       { fprintf(stderr, "[FAIL] testMemTypePicker\n"); return 1; }
     if (testVkGuardAndAllocLoop() != 0) { fprintf(stderr, "[FAIL] testVkGuardAndAllocLoop\n"); return 1; }
-    printf("[PASS] testCore: 5/5 unit + live Vulkan integration/leak tests passed\n");
+    if (testDmaArenaGuardsAndLoop() != 0) { fprintf(stderr, "[FAIL] testDmaArenaGuardsAndLoop\n"); return 1; }
+    printf("[PASS] testCore: 6/6 unit + live Vulkan/udmabuf leak tests passed\n");
     return 0;
 }
