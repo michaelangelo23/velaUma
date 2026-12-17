@@ -1,0 +1,17 @@
+{
+  "gate": "G2",
+  "arenaMiB": 32,
+  "memTypeIdx": 5,
+  "memFlags": "0xe",
+  "hostCached": true,
+  "dedicated": false,
+  "dioMemAlign": 4,
+  "dioOffAlign": 512,
+  "mincoreCachedPages": 0,
+  "vkMapRegisterRc": -14,
+  "udmabufMmapRegisterRc": -14,
+  "memfdRegisterRc": 0,
+  "gen1Integrity": true,
+  "gen2ReuseCoherence": true,
+  "verdict": "PASS"
+}

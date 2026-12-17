@@ -30,3 +30,14 @@
   - CPU 2T STREAM: `30.17 -> 25.68 GB/s` (`-14.9%`); CPU 4T STREAM: `31.86 -> 34.73 GB/s` *(short ~25 ms conc window vs 200 ms solo)*
 - **Unit Tests:** `testCore` (`4/4` `[PASS]`) + GPU `0x5A` copy integrity `[PASS]`.
 - **Lesson:** Real DDR4 bus contention on `zero` cuts Vega 3 bandwidth nearly in half (`-45.4%` to `-48.5%`), strongly validating the need for bus-aware scheduling (`G5`).
+
+## Gate G2 ? `memfd` + `io_uring` `O_DIRECT` + `/dev/udmabuf` -> RADV DMA-BUF (`[PASS]`, `2026-12-18`)
+- **Hypothesis:** Sealed `memfd` (`F_SEAL_SHRINK`, `MAP_SHARED`) can be registered with `io_uring` `O_DIRECT` and exported via `/dev/udmabuf` into RADV (`VK_EXT_external_memory_dma_buf`), while PFNMAP VMAs fail GUP (`-EFAULT`), and overwritten arena slots stay GPU-coherent with zero stale bytes.
+- **Live Result (`results/gateG2DmaBuf.json`, `32 MiB` = `8,192` x `4 KiB` pages, `memType=5`, `flags=0xe`, `HOST_CACHED=YES`, `dedicated=false`):**
+  - `STATX_DIOALIGN`: `mem_align=4`, `offset_align=512` `[PASS]`
+  - `O_DIRECT` bypass (`mincore`): **`0 / 8,192`** cached pages `[PASS]`
+  - Negative GUP controls: `io_uring_register_buffers(vkMapMemory)` = **`-14 (-EFAULT)`**, `io_uring_register_buffers(udmabuf_mmap)` = **`-14 (-EFAULT)`** `[PASS]`
+  - Positive GUP control: `io_uring_register_buffers(memfd)` = **`0`** `[PASS]`
+  - Gen-1 zero-copy integrity (`NVMe -> memfd/udmabuf -> DMA_BUF_SYNC -> RADV copy -> verify`): **`8,192 / 8,192` pages exact** `[PASS]`
+  - Gen-2 stale-GPU-cache reuse (same arena slots overwritten on NVMe + `READ_FIXED` -> same GPU buffer re-read): **`8,192 / 8,192` pages Gen-2 exact (`0` stale bytes)** `[PASS]`
+- **Unit & Leak Tests:** `testCore` (`6/6` `[PASS]`, including 10x `16 MiB` `dmaArena` loop `delta=+0 KiB` + `128 MiB` slab init).

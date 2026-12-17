@@ -7,18 +7,24 @@ set(CMAKE_C_EXTENSIONS ON)
 
 find_package(Vulkan REQUIRED)
 find_package(Threads REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LIBURING REQUIRED liburing)
 
 add_compile_options(-O2 -Wall -Wextra -Werror)
 
 add_library(velaCore STATIC
     src/vk/vkCtx.c
     src/vk/gateStats.c
+    src/arena/dmaArena.c
 )
-target_include_directories(velaCore PUBLIC include)
-target_link_libraries(velaCore PUBLIC Vulkan::Vulkan m Threads::Threads)
+target_include_directories(velaCore PUBLIC include ${LIBURING_INCLUDE_DIRS})
+target_link_libraries(velaCore PUBLIC Vulkan::Vulkan m Threads::Threads ${LIBURING_LIBRARIES})
 
 add_executable(gateG1Bus gates/gateG1Bus.c)
 target_link_libraries(gateG1Bus PRIVATE velaCore)
+
+add_executable(gateG2DmaBuf gates/gateG2DmaBuf.c)
+target_link_libraries(gateG2DmaBuf PRIVATE velaCore)
 
 enable_testing()
 add_executable(testCore tests/testCore.c)
