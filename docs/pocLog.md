@@ -12,3 +12,11 @@
 - [PASS] BTF verified: `vmlinux`, `gpu_sched`, `amdgpu`
 - [PASS] Vulkan 1.4 extensions verified: `external_memory_dma_buf`, `external_memory_fd`, `external_memory_host`, `shader_float16_int8`, `pipeline_executable_properties`, `timeline_semaphore`, `buffer_device_address`
 - [NOTE] Gates `G1`?`G5` pending execution.
+
+## 5-Bot Pre-Build Audit Reconciliation (`2026-12-18`)
+- [PASS] Reconciled across 5 brains (`claude sonnet`, `codex gpt-6.2-sol`, `nvidia super-vl-120b`, `opencode gemini-4-hydrogen`, primary `gemini-4-neon`).
+- [NOTE] G1 tightened: 30 interleaved solo/concurrent trials, >=256 MiB prefaulted/mlocked separate src/dst buffers, `vkCmdWriteTimestamp`, pinned 2T (`cpu0`,`cpu2`) & 4T STREAM, median + 95% CI + CPU slowdown.
+- [NOTE] G2 tightened: `-EFAULT` tested on `io_uring_register_buffers()` against `vkMapMemory`/`udmabuf` PFNMAP VMA (positive control: writable `memfd`), `CLOEXEC` dup FD for `DMA_BUF_IOCTL_SYNC`, `STATX_DIOALIGN` + `mincore` page-cache bypass, stale-GPU-cache overwrite/re-read test.
+- [NOTE] G3 tightened: benchmark & label all 4 RADV 25.0.7 paths (`udmabuf ttm_cached`, `external_memory_host`, native `GTT_WC` USWC, native `DEVICE_LOCAL` UMA carve-out) plus full fill+read pipeline.
+- [NOTE] G4 tightened: benchmark all 3 exact kernels (`INT8->FP32`, `INT8->4x FP16x2`, `INT4->1x FP16x2`), 4 separate accumulators, `INT32` combine/reduction, all 65,536 pairs + lengths 31/32/33/128 + extrema, `VK_KHR_pipeline_executable_properties` + `RADV_DEBUG=nocache,shaders`.
+- [NOTE] G5 tightened: companion `tp_btf/sched_switch` + `PERF_EVENT_ARRAY` (`BPF_F_CURRENT_CPU`) -> `BPF_MAP_TYPE_TASK_STORAGE` (since Linux 6.14 SCX lacks `bpf_perf_event_read_value`); tracing-only first, then full SCX switching (keeping `sshd`/`PF_WQ_WORKER` fast-pathed) or explicitly enrolled worker TIDs.
