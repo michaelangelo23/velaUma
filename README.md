@@ -15,7 +15,7 @@ simple c11 + vulkan 1.4 + linux 6.14 storage-to-igpu compute runtime built for a
 ## measured gates (phase 0)
 - gate g1 (`256 mib` ddr4 copy, 30 interleaved trials): vega 3 solo `32.00 gb/s` (`0.02%` drift) -> `-44.2%` with 2t stream (`17.46 gb/s`), `-48.6%` with 4t stream (`16.47 gb/s`) `[PASS]`
 - gate g2 (`32 mib` zero-copy + `256 kib` sub-l2 compute reuse): `memfd` -> `udmabuf` -> radv (`memType=5`, `HOST_CACHED`), `0/8192` page-cache pages, `-EFAULT` on pfnmap gup, gen-1 + gen-2 compute & copy `0` stale bytes `[PASS]`
-- gate g3 (`64 mib` coalesced compute read, 30 interleaved trials): `udmabuf` `34.06 gb/s` vs `GTT_WC` `34.73 gb/s` (`98.1%` parity, `[PASS]` go); cpu read-back `15.06 gb/s` wb vs `0.04 gb/s` uswc (`422.6x` cliff)
+- gate g3 (`64 mib` coalesced compute read, 30 balanced trials): clean gpu `udmabuf` `34.14 gb/s` vs `GTT_WC` `34.78 gb/s` (`98.2%` parity, `[PASS]` go); dirty-line gpu `19.47 gb/s`; scalar cpu read-back `14.93 gb/s` wb vs `0.04 gb/s` uswc (`412.7x` cliff)
 - gates g4-g5 (exact shader math & throughput, `sched_ext` probe): pending
 
 ## quick start
