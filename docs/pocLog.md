@@ -78,3 +78,7 @@
   - Removed `VkMemoryDedicatedAllocateInfo` from `HOST_ALLOCATION_BIT_EXT` (`VUID 02806` compliant), replaced fill hash with collision-free odd multiplier mix, and added paired dirty-line ratio CI (`55.1%` med, `CI [52.2%, 63.5%]`).
   - Clean GPU-only (`N=30`): `udmabuf = 34.10` (`CI [34.14, 34.40]`), `hostPtr = 33.99`, `GTT_WC = 34.76`, `DEV_LOCAL = 36.36 GB/s`; paired clean ratio CI **`[98.2%, 98.9%]` (`GO`)**.
   - Scalar CPU read-back: `udmabuf WB = 14.77 GB/s` vs `GTT_WC USWC = 0.04 GB/s` (`414.3x` cliff).
+- **Final G3 Verification Run (`49/49` distinct checksums + `"criterion": "clean-snoop"`):**
+  - Clean GPU-only (`N=30` balanced): `udmabuf = 34.17` (`mean 34.30`, `CI [34.18, 34.42]`), `hostPtr = 33.97`, `GTT_WC = 34.79`, `DEV_LOCAL = 36.34 GB/s`; paired clean ratio **`98.2%` med (`CI [98.2%, 98.9%]`, `GO`)**.
+  - Dirty-line GPU read (`N=15`): `udmabuf = 19.24`, `hostPtr = 24.30`, `GTT_WC = 34.62 GB/s` (paired dirty ratio **`55.5%` med, `CI [52.9%, 64.0%]`**).
+  - Scalar CPU read-back: `udmabuf WB = 14.97 GB/s` vs `GTT_WC USWC = 0.04 GB/s` (`413.8x` cliff).

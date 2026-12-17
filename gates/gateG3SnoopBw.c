@@ -287,17 +287,18 @@ static int initHostPtrBuf(const VkCtx *ctx, size_t bytes, size_t minHostAlign,
     return 0;
 }
 
-/* Pure write-only fill: computes expected checksum in CPU registers (zero USWC reads!). */
+/* Pure write-only fill: 49/49 distinct checksums across all G3 seeds (zero USWC reads). */
 static uint32_t fillWriteOnly(void *dst, size_t bytes, uint32_t seed) {
     uint32_t *w = (uint32_t *)dst;
     size_t n = bytes / sizeof(uint32_t);
     uint32_t sum = 0;
-    uint32_t mult = (2654435761u ^ (seed * 0x9E3779B1u)) | 1u;
+    uint32_t mult = ((seed * 0x9E3779B1u) ^ 0x85EBCA6Bu) | 1u;
     for (size_t i = 0; i < n; i += 4) {
-        uint32_t v0 = (uint32_t)((i + 0u) * mult + seed * 0x85EBCA6Bu);
-        uint32_t v1 = (uint32_t)((i + 1u) * mult + seed * 0xC2B2AE35u);
-        uint32_t v2 = (uint32_t)((i + 2u) * mult + seed * 0x27D4EB2Fu);
-        uint32_t v3 = (uint32_t)((i + 3u) * mult + seed * 0x165667B1u);
+        uint32_t x  = (uint32_t)(i + 1u) * mult;
+        uint32_t v0 = x ^ (x >> 13);
+        uint32_t v1 = (x + seed) * 0xC2B2AE35u;
+        uint32_t v2 = (v0 ^ v1) ^ (v1 >> 11);
+        uint32_t v3 = (v2 + seed) * 0x27D4EB2Fu;
         w[i + 0] = v0;
         w[i + 1] = v1;
         w[i + 2] = v2;
@@ -713,6 +714,7 @@ int main(void) {
         "  \"dirtyGpuUdmabufGbS\": %.3f, \"dirtyGpuHostPtrGbS\": %.3f, \"dirtyGpuGttWcGbS\": %.3f, \"dirtyRatioMed\": %.4f, \"dirtyRatioCiLo\": %.4f, \"dirtyRatioCiHi\": %.4f,\n"
         "  \"endToEndUdmabufGbS\": %.3f, \"endToEndHostPtrGbS\": %.3f, \"endToEndGttWcGbS\": %.3f,\n"
         "  \"scalarCpuReadUdmabufGbS\": %.3f, \"scalarCpuReadGttWcGbS\": %.3f,\n"
+        "  \"criterion\": \"clean-snoop\",\n"
         "  \"decision\": \"%s\",\n"
         "  \"verdict\": \"%s\"\n"
         "}\n",
