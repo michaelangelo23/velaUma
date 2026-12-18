@@ -17,7 +17,7 @@ simple c11 + vulkan 1.4 + linux 6.14 storage-to-igpu compute runtime built for a
 - gate g2 (`32 mib` zero-copy + `256 kib` sub-l2 compute reuse): `memfd` -> `udmabuf` -> radv (`memType=5`, `HOST_CACHED`), `0/8192` page-cache pages, `-EFAULT` on pfnmap gup, gen-1 + gen-2 compute & copy `0` stale bytes `[PASS]`
 - gate g3 (`64 mib` coalesced compute read, 30 balanced trials): clean gpu `udmabuf` `34.17 gb/s` vs `GTT_WC` `34.79 gb/s` (`98.2%` clean-snoop parity, `[PASS]` go); dirty-line gpu `19.24 gb/s` (`55.5%`); scalar cpu read-back `14.97 gb/s` wb vs `0.036 gb/s` uswc (`~415.9x` from rounded JSON, `413.8x` unrounded)
 - gate g4 (`128-d` exact dot products + aco isa, 24 crossed trials): `0` bit-errors (`524k+` exhaustive + full tail checks), `0` spills, native `v_pk_fma_f16`; batch q=8 `int4_fp16x2` **`81.05 gmac/s`** (`36` vgprs, `7` subgrp/simd) vs `int8_fp32` **`40.27 gmac/s`** (`20` vgprs) vs `int8_fp16x2` `27.40 gmac/s` (`84` vgprs) `[PASS]`
-- gate g5 (`sched_ext` + `tp_btf` probe): pending
+- gate g5 (`sched_ext` + `tp_btf` + pmu probe, abba `n=30` trials): `tp_btf` + `perf_event` overhead `+17.3 us` (`0` ring/mux drops); `sched_idle` control `18.32 gb/s`, `eevdf` `18.20 gb/s` (`18.34` med) -> `scxVela` **`27.22 gb/s`** (`27.37` med, **`+49.55%`** mean gpu gain), `64 kib` cache-hot retained `103.31%`, clean `SCX_EXIT_UNREG` (`64`) `[PASS]`
 
 ## quick start
 ```bash
@@ -27,5 +27,6 @@ ctest --test-dir build --output-on-failure
 ./build/gateG1Bus
 ./build/gateG2DmaBuf
 ./build/gateG3SnoopBw
-./build/gateG4Shader
+./build/gateG4Shade
+sudo ./build/gateG5Scx
 ```

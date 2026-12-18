@@ -1,14 +1,20 @@
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
+#include <bpf/bpf_core_read.h>
 #include "velaBpfShared.h"
 
+#define PF_IO_WORKER_BIT   0x00000010u
 #define PF_WQ_WORKER_BIT   0x00000020u
 #define PF_KTHREAD_BIT     0x00200000u
+#define PF_EXEMPT_MASK     (PF_IO_WORKER_BIT | PF_WQ_WORKER_BIT | PF_KTHREAD_BIT)
+
 #define VELA_SLICE_FAST_NS SCX_SLICE_DFL
 #define VELA_SLICE_HOG_NS   250000ULL
 #define VELA_HOG_PAUSE_NS  2000000ULL
-#define VELA_PMU_PERIOD    100000ULL
+#define VELA_INFLIGHT_TTL  50000000ULL
+#define READ_ONCE(x)       (*(volatile typeof(x) *)&(x))
+#define WRITE_ONCE(x, v)   (*(volatile typeof(x) *)&(x) = (v))
 
 char LICENSE[] SEC("license") = "GPL";
 
@@ -24,6 +30,7 @@ extern s32 scx_bpf_select_cpu_dfl(struct task_struct *p, s32 prev_cpu,
 extern void scx_bpf_dsq_insert(struct task_struct *p, u64 dsq_id,
                                u64 slice, u64 enq_flags) __ksym;
 extern bool scx_bpf_dsq_move_to_local(u64 dsq_id) __ksym;
+extern s32 scx_bpf_dsq_nr_queued(u64 dsq_id) __ksym;
 extern void scx_bpf_kick_cpu(s32 cpu, u64 flags) __ksym;
 
 struct {
@@ -85,8 +92,9 @@ struct CpuPmuPrev {
     u64 running;
     u64 switchNs;
     u64 lastOvfNs;
+    u32 lastOvfPid;
     u8  valid;
-    u8  pad[7];
+    u8  pad[3];
 };
 
 struct {
@@ -101,27 +109,43 @@ static __always_inline VelaStats *getStats(void) {
     return bpf_map_lookup_elem(&statsMap, &zero);
 }
 
+static __always_inline VelaConfig *getCfg(void) {
+    u32 zero = 0;
+    return bpf_map_lookup_elem(&cfgMap, &zero);
+}
+
 static __always_inline struct HogGate *getGate(void) {
     u32 zero = 0;
     return bpf_map_lookup_elem(&hogGateMap, &zero);
 }
 
+static __always_inline void kickAllCpus(u64 flags) {
+    VelaConfig *cfg = getCfg();
+    u32 nCpus = cfg ? cfg->nrCpus : 4;
+    if (nCpus == 0 || nCpus > VELA_MAX_CPUS) nCpus = VELA_MAX_CPUS;
+    for (u32 i = 0; i < VELA_MAX_CPUS; i++) {
+        if (i < nCpus) scx_bpf_kick_cpu((s32)i, flags);
+    }
+}
+
 static int hogTimerCb(void *map, int *key, struct HogGate *gate) {
     u64 now = bpf_ktime_get_ns();
-    gate->allowUntilNs = now + VELA_SLICE_HOG_NS;
-    __sync_lock_test_and_set(&gate->timerArmed, 0);
+    WRITE_ONCE(gate->allowUntilNs, now + VELA_SLICE_HOG_NS);
+    WRITE_ONCE(gate->timerArmed, 0);
     VelaStats *st = getStats();
     if (st) __sync_fetch_and_add(&st->timerFireCnt, 1);
-    for (s32 cpu = 0; cpu < 4; cpu++) {
-        scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
-    }
+    kickAllCpus(SCX_KICK_IDLE);
     return 0;
 }
 
 static __always_inline void armHogTimer(struct HogGate *gate) {
     if (!gate) return;
     if (__sync_val_compare_and_swap(&gate->timerArmed, 0, 1) == 0) {
-        bpf_timer_start(&gate->timer, VELA_HOG_PAUSE_NS, 0);
+        if (bpf_timer_start(&gate->timer, VELA_HOG_PAUSE_NS, 0) != 0) {
+            WRITE_ONCE(gate->timerArmed, 0);
+            VelaStats *st = getStats();
+            if (st) __sync_fetch_and_add(&st->timerFailCnt, 1);
+        }
     }
 }
 
@@ -147,7 +171,7 @@ int BPF_PROG(onDrmRunJob, struct drm_sched_job *job, struct drm_sched_entity *en
     struct HogGate *gate = getGate();
     if (st) {
         __sync_fetch_and_add(&st->drmRunCnt, 1);
-        __sync_val_compare_and_swap(&st->tsRunNs, st->tsRunNs, now);
+        WRITE_ONCE(st->tsRunNs, now);
     }
     if (gate) {
         __sync_fetch_and_add(&gate->gpuInflight, 1);
@@ -163,15 +187,21 @@ int BPF_PROG(onDrmProcJob, struct drm_sched_fence *fence) {
     struct HogGate *gate = getGate();
     if (st) {
         __sync_fetch_and_add(&st->drmProcCnt, 1);
-        __sync_val_compare_and_swap(&st->tsDoneNs, st->tsDoneNs, now);
+        WRITE_ONCE(st->tsDoneNs, now);
     }
     if (gate) {
-        u64 cur = gate->gpuInflight;
-        if (cur > 0) __sync_fetch_and_sub(&gate->gpuInflight, 1);
-        if (cur <= 1) {
-            for (s32 cpu = 0; cpu < 4; cpu++) {
-                scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
+        u64 old = 0;
+        for (int i = 0; i < 8; i++) {
+            u64 cur = READ_ONCE(gate->gpuInflight);
+            if (cur == 0) break;
+            u64 prev = __sync_val_compare_and_swap(&gate->gpuInflight, cur, cur - 1);
+            if (prev == cur) {
+                old = cur;
+                break;
             }
+        }
+        if (old == 1) {
+            kickAllCpus(SCX_KICK_IDLE);
         }
     }
     emitEvt(st, VELA_EVT_DRM_PROC, now, (u64)fence);
@@ -182,45 +212,50 @@ SEC("tp_btf/io_uring_complete")
 int BPF_PROG(onUringDone, struct io_ring_ctx *ringCtx, void *req, struct io_uring_cqe *cqe) {
     u64 now = bpf_ktime_get_ns();
     VelaStats *st = getStats();
+    VelaConfig *cfg = getCfg();
+    u32 tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
     if (st) {
         __sync_fetch_and_add(&st->uringDoneCnt, 1);
-        __sync_val_compare_and_swap(&st->tsIoNs, st->tsIoNs, now);
+        if (!cfg || cfg->targetTgid == 0 || tgid == cfg->targetTgid) {
+            WRITE_ONCE(st->tsIoNs, now);
+        }
     }
     emitEvt(st, VELA_EVT_URING_DONE, now, (u64)req);
     return 0;
 }
 
-/* PMU overflow handler: catches never-yielding CPU-bound STREAM hogs in ~1 ms. */
+/* PMU overflow handler: catches never-yielding CPU-bound STREAM hogs on consecutive same-task intervals. */
 SEC("perf_event")
 int onPmuOverflow(struct bpf_perf_event_data *ctx) {
     u64 now = bpf_ktime_get_ns();
     u32 zero = 0;
     struct CpuPmuPrev *pv = bpf_map_lookup_elem(&cpuPmuPrevMap, &zero);
-    VelaConfig *cfg = bpf_map_lookup_elem(&cfgMap, &zero);
+    VelaConfig *cfg = getCfg();
     VelaStats *st = getStats();
-    if (!pv || !cfg || !st) return 0;
-
-    u64 prevNs = pv->lastOvfNs;
-    pv->lastOvfNs = now;
-    if (prevNs == 0 || now <= prevNs) return 0;
-
-    u64 dtNs = now - prevNs;
-    if (dtNs < 50000ULL) dtNs = 50000ULL;
-    u64 ratePerMs = (VELA_PMU_PERIOD * 1000000ULL) / dtNs;
+    if (!pv || !cfg || !st || cfg->pmuSamplePeriod == 0) return 0;
 
     struct task_struct *curr = (struct task_struct *)bpf_get_current_task_btf();
     if (!curr || curr->pid == 0) return 0;
+    u32 currTid = curr->pid;
+
+    u64 prevNs  = pv->lastOvfNs;
+    u32 prevTid = pv->lastOvfPid;
+    pv->lastOvfNs  = now;
+    pv->lastOvfPid = currTid;
+    if (prevNs == 0 || prevTid != currTid || now <= prevNs) return 0;
+
+    u64 dtNs = now - prevNs;
+    if (dtNs < 50000ULL) dtNs = 50000ULL;
+    u64 ratePerMs = (cfg->pmuSamplePeriod * 1000000ULL) / dtNs;
 
     VelaTaskMeta *tm = bpf_task_storage_get(&taskMetaMap, curr, 0,
                                             BPF_LOCAL_STORAGE_GET_F_CREATE);
     if (tm) {
-        if (tm->sampleCnt == 0) tm->missEwmaPerMs = ratePerMs;
-        else tm->missEwmaPerMs = (tm->missEwmaPerMs * 3ULL + ratePerMs) >> 2;
-        tm->lastSliceNs = dtNs;
-        tm->sampleCnt++;
-        tm->isHog = (cfg->hogMissPerMsThresh > 0 &&
-                     tm->missEwmaPerMs >= cfg->hogMissPerMsThresh) ? 1 : 0;
-        __sync_fetch_and_add(&st->pmuSampleCnt, 1);
+        WRITE_ONCE(tm->ovfRatePerMs, ratePerMs);
+        if (cfg->hogMissPerMsThresh > 0 && ratePerMs >= cfg->hogMissPerMsThresh) {
+            WRITE_ONCE(tm->isHog, 1);
+        }
+        __sync_fetch_and_add(&st->pmuOvfSampleCnt, 1);
     }
     return 0;
 }
@@ -231,18 +266,23 @@ int BPF_PROG(onSchedSwitch, bool preempt, struct task_struct *prev, struct task_
     u32 zero = 0;
     struct CpuPmuPrev *pv = bpf_map_lookup_elem(&cpuPmuPrevMap, &zero);
     VelaStats *st = getStats();
-    VelaConfig *cfg = bpf_map_lookup_elem(&cfgMap, &zero);
+    VelaConfig *cfg = getCfg();
     if (!pv || !st || !cfg) return 0;
+
+    /* Reset same-task overflow streak on CPU context switch to avoid cross-task attribution. */
+    pv->lastOvfNs  = 0;
+    pv->lastOvfPid = 0;
 
     struct bpf_perf_event_value ev = {};
     if (bpf_perf_event_read_value(&pmuArray, BPF_F_CURRENT_CPU, &ev, sizeof(ev)) != 0) {
+        __sync_fetch_and_add(&st->pmuMuxDropCnt, 1);
         return 0;
     }
 
-    if (pv->valid && ev.running > pv->running && ev.enabled >= pv->enabled) {
-        u64 dEn  = ev.enabled - pv->enabled;
-        u64 dRun = ev.running - pv->running;
-        if (dEn == dRun && ev.counter >= pv->counter && now > pv->switchNs) {
+    if (pv->valid) {
+        if (ev.running > pv->running && ev.enabled >= pv->enabled &&
+            ev.counter >= pv->counter && now > pv->switchNs &&
+            (ev.enabled - pv->enabled) == (ev.running - pv->running)) {
             u64 dMiss = ev.counter - pv->counter;
             u64 dtNs  = now - pv->switchNs;
             if (dtNs >= 200000ULL) {
@@ -250,24 +290,23 @@ int BPF_PROG(onSchedSwitch, bool preempt, struct task_struct *prev, struct task_
                                                         BPF_LOCAL_STORAGE_GET_F_CREATE);
                 if (tm) {
                     u64 ratePerMs = (dMiss * 1000000ULL) / dtNs;
-                    if (tm->sampleCnt == 0) {
-                        tm->missEwmaPerMs = ratePerMs;
-                    } else {
-                        tm->missEwmaPerMs = (tm->missEwmaPerMs * 3ULL + ratePerMs) >> 2;
-                    }
-                    tm->lastMissDelta = dMiss;
+                    u64 ewma = (tm->sampleCnt == 0)
+                        ? ratePerMs
+                        : ((tm->missEwmaPerMs * 3ULL + ratePerMs) >> 2);
+                    tm->missEwmaPerMs = ewma;
                     tm->lastSliceNs   = dtNs;
                     tm->sampleCnt++;
-                    tm->isHog = (cfg->hogMissPerMsThresh > 0 &&
-                                 tm->missEwmaPerMs >= cfg->hogMissPerMsThresh) ? 1 : 0;
+                    u8 hog = (cfg->hogMissPerMsThresh > 0 &&
+                              ewma >= cfg->hogMissPerMsThresh) ? 1 : 0;
+                    WRITE_ONCE(tm->isHog, hog);
                     __sync_fetch_and_add(&st->pmuSampleCnt, 1);
 
                     u32 pid = prev->pid;
                     if (cfg->calibHotTid && pid == cfg->calibHotTid) {
-                        st->calibHotEwma = tm->missEwmaPerMs;
+                        st->calibHotEwma = ewma;
                         __sync_fetch_and_add(&st->calibHotSamples, 1);
                     } else if (cfg->calibHogTid && pid == cfg->calibHogTid) {
-                        st->calibHogEwma = tm->missEwmaPerMs;
+                        st->calibHogEwma = ewma;
                         __sync_fetch_and_add(&st->calibHogSamples, 1);
                     }
                 }
@@ -285,29 +324,40 @@ int BPF_PROG(onSchedSwitch, bool preempt, struct task_struct *prev, struct task_
     return 0;
 }
 
+static __always_inline bool isSshdComm(struct task_struct *p) {
+    char c[5] = {};
+    BPF_CORE_READ_STR_INTO(&c, p, comm);
+    return (c[0] == 's' && c[1] == 's' && c[2] == 'h' && c[3] == 'd' && c[4] == '\0');
+}
+
 static __always_inline bool isFavoredTask(struct task_struct *p) {
+    if (isSshdComm(p)) return true;
     u32 tid = p->pid;
     u8 *v = bpf_map_lookup_elem(&favoredPidMap, &tid);
     return (v && *v);
 }
 
 static __always_inline bool isHogTask(struct task_struct *p) {
-    if ((p->flags & (PF_WQ_WORKER_BIT | PF_KTHREAD_BIT)) || isFavoredTask(p)) return false;
+    if ((p->flags & PF_EXEMPT_MASK) || isFavoredTask(p)) return false;
     VelaTaskMeta *tm = bpf_task_storage_get(&taskMetaMap, p, 0, 0);
-    return (tm && tm->isHog);
+    return (tm && READ_ONCE(tm->isHog));
 }
 
 static __always_inline bool gpuBurstActive(u64 now) {
-    u32 zero = 0;
-    VelaStats *st = bpf_map_lookup_elem(&statsMap, &zero);
-    VelaConfig *cfg = bpf_map_lookup_elem(&cfgMap, &zero);
-    struct HogGate *gate = bpf_map_lookup_elem(&hogGateMap, &zero);
-    if (!st || !cfg || !cfg->enableThrottle) return false;
-    if (gate && gate->gpuInflight > 0) return true;
+    VelaStats *st = getStats();
+    VelaConfig *cfg = getCfg();
+    struct HogGate *gate = getGate();
+    if (!st || !cfg || !READ_ONCE(cfg->enableThrottle)) return false;
+    u64 tsRun  = READ_ONCE(st->tsRunNs);
+    u64 tsDone = READ_ONCE(st->tsDoneNs);
+    u64 tsIo   = READ_ONCE(st->tsIoNs);
+    if (gate && READ_ONCE(gate->gpuInflight) > 0) {
+        if (tsRun && now >= tsRun && (now - tsRun) <= VELA_INFLIGHT_TTL) return true;
+    }
     u64 ttl = cfg->gpuTtlNs;
-    if (st->tsRunNs  && now >= st->tsRunNs  && (now - st->tsRunNs)  <= ttl) return true;
-    if (st->tsDoneNs && now >= st->tsDoneNs && (now - st->tsDoneNs) <= ttl) return true;
-    if (st->tsIoNs   && now >= st->tsIoNs   && (now - st->tsIoNs)   <= ttl) return true;
+    if (tsRun  && now >= tsRun  && (now - tsRun)  <= ttl) return true;
+    if (tsDone && now >= tsDone && (now - tsDone) <= ttl) return true;
+    if (tsIo   && now >= tsIo   && (now - tsIo)   <= ttl) return true;
     return false;
 }
 
@@ -319,6 +369,8 @@ s32 BPF_PROG(scxVela_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_f
 
     if (isIdle && (!isHogTask(p) || !gpuBurstActive(now))) {
         scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, VELA_SLICE_FAST_NS, 0);
+        VelaStats *st = getStats();
+        if (st) __sync_fetch_and_add(&st->fastEnqCnt, 1);
     }
     return cpu;
 }
@@ -329,7 +381,7 @@ void BPF_PROG(scxVela_enqueue, struct task_struct *p, u64 enq_flags) {
     VelaStats *st = getStats();
     struct HogGate *gate = getGate();
 
-    if ((p->flags & PF_WQ_WORKER_BIT) || isFavoredTask(p)) {
+    if ((p->flags & PF_EXEMPT_MASK) || isFavoredTask(p)) {
         scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, VELA_SLICE_FAST_NS, enq_flags);
         if (st) __sync_fetch_and_add(&st->fastEnqCnt, 1);
         return;
@@ -343,6 +395,7 @@ void BPF_PROG(scxVela_enqueue, struct task_struct *p, u64 enq_flags) {
     }
 
     scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, VELA_SLICE_FAST_NS, enq_flags);
+    if (st) __sync_fetch_and_add(&st->fastEnqCnt, 1);
 }
 
 SEC("struct_ops/scxVela_dispatch")
@@ -350,12 +403,18 @@ void BPF_PROG(scxVela_dispatch, s32 cpu, struct task_struct *prev) {
     u64 now = bpf_ktime_get_ns();
     struct HogGate *gate = getGate();
     VelaStats *st = getStats();
-    if (!gpuBurstActive(now) || (gate && now < gate->allowUntilNs)) {
-        if (scx_bpf_dsq_move_to_local(VELA_DSQ_HOG) && st) __sync_fetch_and_add(&st->dispMoveCnt, 1);
+    u64 allow = gate ? READ_ONCE(gate->allowUntilNs) : 0;
+
+    if (!gpuBurstActive(now) || now < allow) {
+        if (scx_bpf_dsq_move_to_local(VELA_DSQ_HOG) && st) {
+            __sync_fetch_and_add(&st->dispMoveCnt, 1);
+        }
         return;
     }
-    if (st) __sync_fetch_and_add(&st->dispParkCnt, 1);
-    armHogTimer(gate);
+    if (scx_bpf_dsq_nr_queued(VELA_DSQ_HOG) > 0) {
+        if (st) __sync_fetch_and_add(&st->dispParkCnt, 1);
+        armHogTimer(gate);
+    }
 }
 
 SEC("struct_ops/scxVela_tick")
@@ -363,7 +422,8 @@ void BPF_PROG(scxVela_tick, struct task_struct *p) {
     u64 now = bpf_ktime_get_ns();
     struct HogGate *gate = getGate();
     if (isHogTask(p) && gpuBurstActive(now)) {
-        if (!gate || now >= gate->allowUntilNs) {
+        u64 allow = gate ? READ_ONCE(gate->allowUntilNs) : 0;
+        if (now >= allow) {
             p->scx.slice = 0;
             VelaStats *st = getStats();
             if (st) __sync_fetch_and_add(&st->tickHogCnt, 1);
@@ -375,8 +435,13 @@ SEC("struct_ops.s/scxVela_init")
 s32 BPF_PROG(scxVela_init) {
     struct HogGate *gate = getGate();
     if (gate) {
-        bpf_timer_init(&gate->timer, &hogGateMap, 1);
-        bpf_timer_set_callback(&gate->timer, hogTimerCb);
+        WRITE_ONCE(gate->allowUntilNs, 0);
+        WRITE_ONCE(gate->gpuInflight, 0);
+        WRITE_ONCE(gate->timerArmed, 0);
+        int err = bpf_timer_init(&gate->timer, &hogGateMap, 1);
+        if (err) return err;
+        err = bpf_timer_set_callback(&gate->timer, hogTimerCb);
+        if (err) return err;
     }
     return scx_bpf_create_dsq(VELA_DSQ_HOG, -1);
 }
@@ -386,6 +451,14 @@ void BPF_PROG(scxVela_exit, struct scx_exit_info *ei) {
     struct HogGate *gate = getGate();
     if (gate) {
         bpf_timer_cancel(&gate->timer);
+        WRITE_ONCE(gate->timerArmed, 0);
+        WRITE_ONCE(gate->allowUntilNs, 0);
+        WRITE_ONCE(gate->gpuInflight, 0);
+    }
+    VelaStats *st = getStats();
+    if (st && ei) {
+        st->scxExitKind = (u32)ei->kind;
+        st->scxExitCode = (s64)ei->exit_code;
     }
 }
 

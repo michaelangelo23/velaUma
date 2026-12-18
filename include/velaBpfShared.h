@@ -5,11 +5,13 @@
 typedef __u8  u8;
 typedef __u32 u32;
 typedef __u64 u64;
+typedef __s64 s64;
 #else
 #include <stdint.h>
 typedef uint8_t  u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+typedef int64_t  s64;
 #endif
 
 enum {
@@ -34,7 +36,7 @@ typedef struct {
 
 typedef struct {
     u64 missEwmaPerMs;
-    u64 lastMissDelta;
+    u64 ovfRatePerMs;
     u64 lastSliceNs;
     u32 sampleCnt;
     u8  isHog;
@@ -47,6 +49,7 @@ typedef struct {
     u64 uringDoneCnt;
     u64 ringbufDropCnt;
     u64 pmuSampleCnt;
+    u64 pmuOvfSampleCnt;
     u64 pmuMuxDropCnt;
     u64 hogThrottleCnt;
     u64 fastEnqCnt;
@@ -55,19 +58,26 @@ typedef struct {
     u64 tsIoNs;
     u64 calibHotEwma;
     u64 calibHogEwma;
-    u32 calibHotSamples;
-    u32 calibHogSamples;
     u64 tickHogCnt;
     u64 dispParkCnt;
     u64 dispMoveCnt;
     u64 timerFireCnt;
+    u64 timerFailCnt;
+    s64 scxExitCode;
+    u32 calibHotSamples;
+    u32 calibHogSamples;
+    u32 scxExitKind;
+    u32 pad;
 } VelaStats;
 
 typedef struct {
     u64 gpuTtlNs;
     u64 hogMissPerMsThresh;
+    u64 pmuSamplePeriod;
     u32 calibHotTid;
     u32 calibHogTid;
+    u32 targetTgid;
+    u32 nrCpus;
     u32 enableThrottle;
     u32 pad;
 } VelaConfig;
