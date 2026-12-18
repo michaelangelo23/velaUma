@@ -147,7 +147,6 @@ typedef struct {
     atomic_int     *failCnt;
     atomic_uint_fast64_t *doneSlots;
     bool            doDmaSync;
-    bool            keepQuarantined;
 } VerifyWorkerArg;
 
 static void *verifyWorker(void *arg) {
@@ -220,7 +219,7 @@ static int runScanOnce(VelaRing *ring, int shardFd, const VelaMeta *meta,
     VerifyWorkerArg wa = {
         .ring = ring, .meta = meta, .q = &q,
         .failCnt = &failCnt, .doneSlots = &doneSlots,
-        .doDmaSync = doDmaSync, .keepQuarantined = !autoReclaim
+        .doDmaSync = doDmaSync
     };
 
     int started = 0;
@@ -242,12 +241,12 @@ static int runScanOnce(VelaRing *ring, int shardFd, const VelaMeta *meta,
     uint64_t t0 = nowMonoNs();
 
     uint64_t nextPage = 0;
-    uint32_t ioInflight = 0;
+    uint32_t submittedInflight = 0;
     uint32_t pendingSubmit = 0;
     int ioErr = 0;
 
-    while (nextPage < nPages || ioInflight > 0) {
-        while (nextPage < nPages && ioInflight < maxInflight) {
+    while (nextPage < nPages || submittedInflight > 0 || pendingSubmit > 0) {
+        while (nextPage < nPages && (submittedInflight + pendingSubmit) < maxInflight) {
             uint32_t slotIdx = 0;
             int ar = velaRingAcquireSlot(ring, &slotIdx);
             if (ar == -EAGAIN) break;
@@ -262,6 +261,7 @@ static int runScanOnce(VelaRing *ring, int shardFd, const VelaMeta *meta,
                     ioErr = 1;
                     break;
                 }
+                submittedInflight += pendingSubmit;
                 pendingSubmit = 0;
                 pr = velaRingPrepRead(ring, slotIdx, shardFd, nextPage, cnt);
             }
@@ -271,20 +271,23 @@ static int runScanOnce(VelaRing *ring, int shardFd, const VelaMeta *meta,
                 break;
             }
             nextPage += cnt;
-            ioInflight++;
             pendingSubmit++;
         }
 
-        if (pendingSubmit > 0) {
-            if (velaRingSubmitAll(ring, pendingSubmit) != 0) { ioErr = 1; break; }
+        if (pendingSubmit > 0 && !ioErr) {
+            if (velaRingSubmitAll(ring, pendingSubmit) != 0) {
+                ioErr = 1;
+                break;
+            }
+            submittedInflight += pendingSubmit;
             pendingSubmit = 0;
         }
 
-        if (ioInflight > 0) {
+        if (submittedInflight > 0) {
             uint32_t slotIdx = 0;
             int ok = 0;
             if (velaRingReapOne(ring, &slotIdx, &ok) != 0) { ioErr = 1; break; }
-            ioInflight--;
+            submittedInflight--;
             if (!ok) {
                 atomic_fetch_add_explicit(&failCnt, 1, memory_order_relaxed);
                 atomic_fetch_add_explicit(&doneSlots, 1, memory_order_release);
@@ -302,26 +305,28 @@ static int runScanOnce(VelaRing *ring, int shardFd, const VelaMeta *meta,
                 if (!sqPush(&q, slotIdx)) { ioErr = 1; break; }
             }
         } else if (nextPage < nPages) {
-            /* All slots busy: wait for a verifier or abort if all remaining slots are quarantined. */
-            if (!qInit || !sqWaitAnyProgress(&q)) {
-                ioErr = 1;
-                break;
+            /* Wait for verifier progress; if 0 inVerify, re-check once in case last verifier just freed a slot. */
+            if (!qInit) { ioErr = 1; break; }
+            if (!sqWaitAnyProgress(&q)) {
+                uint32_t probeSlot = 0;
+                if (velaRingAcquireSlot(ring, &probeSlot) == 0) {
+                    __atomic_store_n(&ring->meta[probeSlot].state, (uint32_t)slotFree, __ATOMIC_RELEASE);
+                } else {
+                    ioErr = 1;
+                    break;
+                }
             }
         }
         if (ioErr) break;
     }
 
-    /* Drain any in-flight CQEs before joining workers and tearing down. */
-    if (pendingSubmit > 0) {
-        (void)velaRingSubmitAll(ring, pendingSubmit);
-        pendingSubmit = 0;
-    }
-    while (ioInflight > 0) {
+    /* Drain ONLY actually submitted CQEs (never wait on unsubmitted SQEs). */
+    while (submittedInflight > 0) {
         uint32_t s = 0;
         int ok = 0;
         if (velaRingReapOne(ring, &s, &ok) != 0) break;
         if (ok) (void)velaRingReleaseUnverified(ring, s);
-        ioInflight--;
+        submittedInflight--;
     }
 
     if (qInit) {
@@ -515,8 +520,9 @@ int main(void) {
     }
 
     uint32_t dioMemAlign = 0, dioOffAlign = 0;
-    if (checkDioAlign(sInt8, &dioMemAlign, &dioOffAlign) != 0) {
-        fprintf(stderr, "[FAIL] STATX_DIOALIGN check failed on %s\n", sInt8);
+    if (checkDioAlign(sInt4, NULL, NULL) != 0 ||
+        checkDioAlign(sInt8, &dioMemAlign, &dioOffAlign) != 0) {
+        fprintf(stderr, "[FAIL] STATX_DIOALIGN check failed on %s / %s\n", sInt4, sInt8);
         goto cleanup;
     }
 
@@ -588,10 +594,12 @@ int main(void) {
     if (countCachedPages(fdInt4, metaInt4.hdr.nPages, &cachedPreInt4) != 0 ||
         countCachedPages(fdInt8, metaInt8.hdr.nPages, &cachedPreInt8) != 0) goto cleanup;
 
-    /* 4. Warmup (1 discarded pass) + cyclic-rotated (t+k)%5 O_DIRECT scan trials (N=10) */
+    /* 4. Warmup (1 full discarded pass across all 5 modes) + cyclic-rotated (t+k)%5 O_DIRECT trials (N=10) */
     double dummy = 0.0;
     uint64_t q = 0;
     if (runScanOnce(&ring, fdInt8, &metaInt8, 0, false, false, true, &dummy, &q) != 0 ||
+        runScanOnce(&ring, fdInt8, &metaInt8, 1, true,  true,  true, &dummy, &q) != 0 ||
+        runScanOnce(&ring, fdInt8, &metaInt8, 2, true,  true,  true, &dummy, &q) != 0 ||
         runScanOnce(&ring, fdInt8, &metaInt8, 4, true,  true,  true, &dummy, &q) != 0 ||
         runScanOnce(&ring, fdInt4, &metaInt4, 2, true,  true,  true, &dummy, &q) != 0) {
         goto cleanup;
@@ -706,15 +714,15 @@ int main(void) {
                    stV4.ciLo >= 1450.0);
 
     printf("\n=== Phase 1 Storage + SHA-NI RFC 9162 Verified Scan (N=%d rotated trials, 95%% Student-t CI) ===\n", P1_TRIALS);
-    printf("Raw io_uring O_DIRECT (128 MiB INT8) : %.1f med / %.1f mean MiB/s (CI [%.1f, %.1f])\n",
+    printf("Raw io_uring O_DIRECT (122.07 MiB INT8) : %.1f med / %.1f mean MiB/s (CI [%.1f, %.1f])\n",
            stRaw.median, stRaw.mean, stRaw.ciLo, stRaw.ciHi);
-    printf("Verified 1T SHA-NI    (128 MiB INT8) : %.1f med / %.1f mean MiB/s (CI [%.1f, %.1f])\n",
+    printf("Verified 1T SHA-NI    (122.07 MiB INT8) : %.1f med / %.1f mean MiB/s (CI [%.1f, %.1f])\n",
            stV1.median, stV1.mean, stV1.ciLo, stV1.ciHi);
-    printf("Verified 2T SHA-NI    (128 MiB INT8) : %.1f med / %.1f mean MiB/s (CI [%.1f, %.1f])\n",
+    printf("Verified 2T SHA-NI    (122.07 MiB INT8) : %.1f med / %.1f mean MiB/s (CI [%.1f, %.1f])\n",
            stV2.median, stV2.mean, stV2.ciLo, stV2.ciHi);
-    printf("Verified 4T SHA-NI    (128 MiB INT8) : %.1f med / %.1f mean MiB/s (CI [%.1f, %.1f])\n",
+    printf("Verified 4T SHA-NI    (122.07 MiB INT8) : %.1f med / %.1f mean MiB/s (CI [%.1f, %.1f])\n",
            stV4.median, stV4.mean, stV4.ciLo, stV4.ciHi);
-    printf("Verified 2T SHA-NI    ( 64 MiB INT4) : %.1f med / %.1f mean MiB/s (CI [%.1f, %.1f])\n",
+    printf("Verified 2T SHA-NI    ( 61.04 MiB INT4) : %.1f med / %.1f mean MiB/s (CI [%.1f, %.1f])\n",
            stVInt4.median, stVInt4.mean, stVInt4.ciLo, stVInt4.ciHi);
     printf("Paired 4T auth tax vs raw            : %+.2f%% mean (95%% CI [%+.2f%%, %+.2f%%])\n",
            stTax.mean, stTax.ciLo, stTax.ciHi);
