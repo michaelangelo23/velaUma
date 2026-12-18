@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "velaRing.h"
 #include <errno.h>
+#include <limits.h>
 #include <linux/dma-buf.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,32 +9,33 @@
 
 static void resetRing(VelaRing *r) {
     memset(r, 0, sizeof(*r));
+    r->regShardFd = -1;
     for (int i = 0; i < VELA_MAX_SLABS; i++) {
         r->slabs[i].memFd = -1;
         r->slabs[i].dmaBufFd = -1;
     }
 }
 
-static int slabSyncReadEnter(VelaRing *r, uint32_t slabIdx) {
-    pthread_mutex_lock(&r->syncMu[slabIdx]);
-    int rc = 0;
-    if (r->syncReadRefs[slabIdx] == 0) {
-        rc = dmaArenaSync(&r->slabs[slabIdx], DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+static int slabSyncReadBegin(VelaRing *r, uint32_t slabIdx) {
+    /* On x86-64 hardware-coherent HOST_COHERENT | HOST_CACHED UMA slabs, per-slot DMA sync is a no-op
+       once the SG table is pre-warmed at init, avoiding slab mutex contention & refcount skew. */
+    if (r->slabCoherent[slabIdx]) {
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        return 0;
     }
-    if (rc == 0) r->syncReadRefs[slabIdx]++;
+    pthread_mutex_lock(&r->syncMu[slabIdx]);
+    int rc = dmaArenaSync(&r->slabs[slabIdx], DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
     pthread_mutex_unlock(&r->syncMu[slabIdx]);
     return rc;
 }
 
-static int slabSyncReadLeave(VelaRing *r, uint32_t slabIdx) {
-    pthread_mutex_lock(&r->syncMu[slabIdx]);
-    int rc = 0;
-    if (r->syncReadRefs[slabIdx] > 0) {
-        r->syncReadRefs[slabIdx]--;
-        if (r->syncReadRefs[slabIdx] == 0) {
-            rc = dmaArenaSync(&r->slabs[slabIdx], DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
-        }
+static int slabSyncReadEnd(VelaRing *r, uint32_t slabIdx) {
+    if (r->slabCoherent[slabIdx]) {
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        return 0;
     }
+    pthread_mutex_lock(&r->syncMu[slabIdx]);
+    int rc = dmaArenaSync(&r->slabs[slabIdx], DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
     pthread_mutex_unlock(&r->syncMu[slabIdx]);
     return rc;
 }
@@ -42,12 +44,17 @@ int velaRingInit(const VkCtx *ctx, const VelaRingCfg *cfg, VelaRing *out) {
     if (!out) return -1;
     resetRing(out);
     if (!ctx || !cfg || cfg->nSlabs == 0 || cfg->nSlabs > VELA_MAX_SLABS ||
-        cfg->pagesPerSlot == 0 || cfg->slabBytes == 0 || cfg->queueDepth < 2) {
+        cfg->pagesPerSlot == 0 || cfg->pagesPerSlot > 65536u ||
+        cfg->slabBytes == 0 || cfg->queueDepth < 2) {
         return -1;
     }
 
-    size_t slotBytes = (size_t)cfg->pagesPerSlot * (size_t)VELA_PAGE_BYTES;
-    if (slotBytes == 0 || (cfg->slabBytes % slotBytes) != 0) return -1;
+    uint64_t slotBytes64 = (uint64_t)cfg->pagesPerSlot * (uint64_t)VELA_PAGE_BYTES;
+    if (slotBytes64 == 0 || slotBytes64 > (uint64_t)INT32_MAX ||
+        (cfg->slabBytes % (size_t)slotBytes64) != 0) {
+        return -1;
+    }
+    size_t slotBytes = (size_t)slotBytes64;
     uint32_t slotsPerSlab = (uint32_t)(cfg->slabBytes / slotBytes);
     uint64_t totalSlots = (uint64_t)slotsPerSlab * (uint64_t)cfg->nSlabs;
     if (totalSlots == 0 || totalSlots > 1048576ULL) return -1;
@@ -60,23 +67,29 @@ int velaRingInit(const VkCtx *ctx, const VelaRingCfg *cfg, VelaRing *out) {
     out->nSlots       = (uint32_t)totalSlots;
     out->initialized  = true;
 
+    const VkMemoryPropertyFlags cohMask =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+        VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+
     struct iovec iovs[VELA_MAX_SLABS];
     for (uint32_t s = 0; s < cfg->nSlabs; s++) {
         if (pthread_mutex_init(&out->syncMu[s], NULL) != 0) {
-            velaRingDestroy(ctx, out);
-            return -1;
+            velaRingDestroy(ctx, out); return -1;
         }
         out->syncMuInit[s] = true;
         if (dmaArenaInit(ctx, cfg->slabBytes, cfg->usage, &out->slabs[s]) != 0) {
-            velaRingDestroy(ctx, out);
-            return -1;
+            velaRingDestroy(ctx, out); return -1;
         }
         /* Pre-warm lazy udmabuf SG table once under single-threaded init. */
         if (dmaArenaSync(&out->slabs[s], DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) != 0 ||
             dmaArenaSync(&out->slabs[s], DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ) != 0) {
-            velaRingDestroy(ctx, out);
-            return -1;
+            velaRingDestroy(ctx, out); return -1;
         }
+#if defined(__x86_64__)
+        out->slabCoherent[s] = ((out->slabs[s].memFlags & cohMask) == cohMask);
+#else
+        out->slabCoherent[s] = false;
+#endif
         iovs[s].iov_base = out->slabs[s].hostPtr;
         iovs[s].iov_len  = out->slabs[s].logicalBytes;
     }
@@ -84,8 +97,7 @@ int velaRingInit(const VkCtx *ctx, const VelaRingCfg *cfg, VelaRing *out) {
     size_t metaBytes = (size_t)out->nSlots * sizeof(SlotMeta);
     void *m = NULL;
     if (posix_memalign(&m, VELA_CACHE_LINE, metaBytes) != 0 || !m) {
-        velaRingDestroy(ctx, out);
-        return -1;
+        velaRingDestroy(ctx, out); return -1;
     }
     memset(m, 0, metaBytes);
     out->meta = (SlotMeta *)m;
@@ -99,35 +111,57 @@ int velaRingInit(const VkCtx *ctx, const VelaRingCfg *cfg, VelaRing *out) {
 
     struct io_uring_params params;
     memset(&params, 0, sizeof(params));
+    int rc = -1;
     if (cfg->sqPoll) {
-        params.flags |= IORING_SETUP_SQPOLL;
+        params.flags = IORING_SETUP_SQPOLL;
         params.sq_thread_idle = 1000;
+        rc = io_uring_queue_init_params(cfg->queueDepth, &out->ring, &params);
     }
-    int rc = io_uring_queue_init_params(cfg->queueDepth, &out->ring, &params);
-    if (rc != 0 && cfg->sqPoll) {
+    if (rc != 0) {
+        /* Prefer Linux 6.1+ COOP_TASKRUN (safe across producer thread handoff); fallback to default. */
+        memset(&params, 0, sizeof(params));
+#ifdef IORING_SETUP_COOP_TASKRUN
+        params.flags = IORING_SETUP_COOP_TASKRUN;
+#endif
+        rc = io_uring_queue_init_params(cfg->queueDepth, &out->ring, &params);
+    }
+    if (rc != 0) {
         memset(&params, 0, sizeof(params));
         rc = io_uring_queue_init_params(cfg->queueDepth, &out->ring, &params);
     }
     if (rc != 0) {
-        velaRingDestroy(ctx, out);
-        return -1;
+        velaRingDestroy(ctx, out); return -1;
     }
     out->ringInit = true;
 
     if (io_uring_register_buffers(&out->ring, iovs, cfg->nSlabs) != 0) {
-        velaRingDestroy(ctx, out);
-        return -1;
+        velaRingDestroy(ctx, out); return -1;
     }
     out->bufsReg = true;
     return 0;
 }
 
+int velaRingRegisterFile(VelaRing *r, int shardFd) {
+    if (!r || !r->initialized || !r->ringInit || shardFd < 0) return -1;
+    velaRingUnregisterFile(r);
+    int fds[1] = { shardFd };
+    if (io_uring_register_files(&r->ring, fds, 1) != 0) return -1;
+    r->regShardFd = shardFd;
+    r->fileReg = true;
+    return 0;
+}
+
+void velaRingUnregisterFile(VelaRing *r) {
+    if (!r || !r->initialized || !r->fileReg) return;
+    (void)io_uring_unregister_files(&r->ring);
+    r->regShardFd = -1;
+    r->fileReg = false;
+}
+
 void velaRingDestroy(const VkCtx *ctx, VelaRing *r) {
     if (!r) return;
-    if (!r->initialized) {
-        resetRing(r);
-        return;
-    }
+    if (!r->initialized) { resetRing(r); return; }
+    velaRingUnregisterFile(r);
     if (r->bufsReg) {
         io_uring_unregister_buffers(&r->ring);
         r->bufsReg = false;
@@ -195,7 +229,12 @@ int velaRingPrepRead(VelaRing *r, uint32_t slotIdx, int shardFd, uint64_t startP
 
     m->pageIdx = startPage;
     m->pageCnt = nPages;
-    io_uring_prep_read_fixed(sqe, shardFd, dst, (unsigned)len, off, (int)m->slabIdx);
+    if (r->fileReg && shardFd == r->regShardFd) {
+        io_uring_prep_read_fixed(sqe, 0, dst, (unsigned)len, off, (int)m->slabIdx);
+        io_uring_sqe_set_flags(sqe, IOSQE_FIXED_FILE);
+    } else {
+        io_uring_prep_read_fixed(sqe, shardFd, dst, (unsigned)len, off, (int)m->slabIdx);
+    }
     uint64_t ud = ((m->gen & 0xFFFFFFFFULL) << 32) | (uint64_t)slotIdx;
     io_uring_sqe_set_data64(sqe, ud);
     return 0;
@@ -219,19 +258,7 @@ int velaRingSubmitAll(VelaRing *r, uint32_t expectedSqes, uint32_t *outSubmitted
     return 0;
 }
 
-int velaRingReapOne(VelaRing *r, uint32_t *outSlot, int *outOk) {
-    if (!r || !r->initialized || !outSlot || !outOk) return -1;
-    struct io_uring_cqe *cqe = NULL;
-    int rc;
-    do {
-        rc = io_uring_wait_cqe(&r->ring, &cqe);
-    } while (rc == -EINTR);
-    if (rc < 0 || !cqe) return (rc < 0) ? rc : -1;
-
-    uint64_t ud = io_uring_cqe_get_data64(cqe);
-    int32_t res = cqe->res;
-    io_uring_cqe_seen(&r->ring, cqe);
-
+static int processCqe(VelaRing *r, uint64_t ud, int32_t res, uint32_t *outSlot, int *outOk) {
     uint32_t slotIdx = (uint32_t)(ud & 0xFFFFFFFFu);
     uint32_t cqeGen  = (uint32_t)(ud >> 32);
     *outSlot = slotIdx;
@@ -241,10 +268,8 @@ int velaRingReapOne(VelaRing *r, uint32_t *outSlot, int *outOk) {
         __atomic_fetch_add(&r->ioFailCnt, 1, __ATOMIC_RELAXED);
         return -EPROTO;
     }
-
     SlotMeta *m = &r->meta[slotIdx];
     uint32_t curState = __atomic_load_n(&m->state, __ATOMIC_ACQUIRE);
-    /* Never mutate a slot if the CQE is stale or belongs to another state/generation. */
     if (curState != (uint32_t)slotIoInflight || (uint32_t)(m->gen & 0xFFFFFFFFu) != cqeGen) {
         __atomic_fetch_add(&r->ioFailCnt, 1, __ATOMIC_RELAXED);
         return -EPROTO;
@@ -267,6 +292,65 @@ int velaRingReapOne(VelaRing *r, uint32_t *outSlot, int *outOk) {
     return 0;
 }
 
+int velaRingReapOne(VelaRing *r, uint32_t *outSlot, int *outOk) {
+    if (!r || !r->initialized || !outSlot || !outOk) return -1;
+    struct io_uring_cqe *cqe = NULL;
+    int rc;
+    do {
+        rc = io_uring_wait_cqe(&r->ring, &cqe);
+    } while (rc == -EINTR);
+    if (rc < 0 || !cqe) return (rc < 0) ? rc : -1;
+
+    uint64_t ud = io_uring_cqe_get_data64(cqe);
+    int32_t res = cqe->res;
+    io_uring_cqe_seen(&r->ring, cqe);
+    return processCqe(r, ud, res, outSlot, outOk);
+}
+
+int velaRingReapBatch(VelaRing *r, uint32_t *outSlots, int *outOks, uint32_t maxBatch, uint32_t *outCnt) {
+    if (!r || !r->initialized || !outSlots || !outOks || !outCnt || maxBatch == 0) return -1;
+    *outCnt = 0;
+    if (maxBatch > 32u) maxBatch = 32u;
+
+    struct io_uring_cqe *cqes[32];
+    unsigned n = io_uring_peek_batch_cqe(&r->ring, cqes, maxBatch);
+    if (n == 0) {
+        struct io_uring_cqe *one = NULL;
+        int rc;
+        do {
+            rc = io_uring_wait_cqe(&r->ring, &one);
+        } while (rc == -EINTR);
+        if (rc < 0 || !one) return (rc < 0) ? rc : -1;
+        n = io_uring_peek_batch_cqe(&r->ring, cqes, maxBatch);
+        if (n == 0) { cqes[0] = one; n = 1; }
+    }
+
+    uint64_t uds[32];
+    int32_t  ress[32];
+    for (unsigned i = 0; i < n; i++) {
+        uds[i]  = io_uring_cqe_get_data64(cqes[i]);
+        ress[i] = cqes[i]->res;
+    }
+    io_uring_cq_advance(&r->ring, n);
+
+    int protoErr = 0;
+    uint32_t good = 0;
+    for (unsigned i = 0; i < n; i++) {
+        uint32_t s = 0;
+        int ok = 0;
+        int prc = processCqe(r, uds[i], ress[i], &s, &ok);
+        if (prc != 0) {
+            protoErr = 1;
+            continue;
+        }
+        outSlots[good] = s;
+        outOks[good]   = ok;
+        good++;
+    }
+    *outCnt = good;
+    return protoErr ? -EPROTO : 0;
+}
+
 int velaRingVerifySlot(VelaRing *r, uint32_t slotIdx, const MerkleTree *tree,
                        const uint8_t rootHash[VELA_HASH_BYTES], bool doDmaSync) {
     if (!r || !r->initialized || slotIdx >= r->nSlots || !tree || !rootHash) return -1;
@@ -274,38 +358,36 @@ int velaRingVerifySlot(VelaRing *r, uint32_t slotIdx, const MerkleTree *tree,
     if (__atomic_load_n(&m->state, __ATOMIC_ACQUIRE) != (uint32_t)slotVerifying) return -1;
 
     uint32_t slabIdx = m->slabIdx;
-    if (doDmaSync) {
-        if (slabSyncReadEnter(r, slabIdx) != 0) {
-            m->gen++;
-            m->verified = 0;
-            __atomic_store_n(&m->state, (uint32_t)slotQuarantined, __ATOMIC_RELEASE);
-            __atomic_fetch_add(&r->verifyFailCnt, 1, __ATOMIC_RELAXED);
-            __atomic_fetch_add(&r->quarantineCnt, 1, __ATOMIC_RELAXED);
-            return -1;
-        }
+    if (doDmaSync && slabSyncReadBegin(r, slabIdx) != 0) {
+        m->gen++; m->verified = 0;
+        __atomic_store_n(&m->state, (uint32_t)slotQuarantined, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&r->verifyFailCnt, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&r->quarantineCnt, 1, __ATOMIC_RELAXED);
+        return -1;
     }
 
     const uint8_t *base = velaRingSlotPtr(r, slotIdx);
     int bad = 0;
-    for (uint32_t p = 0; p < m->pageCnt; p++) {
-        uint64_t pageIdx = m->pageIdx + (uint64_t)p;
-        uint8_t leaf[VELA_HASH_BYTES];
-        merkleLeafHash(pageIdx, base + (size_t)p * VELA_PAGE_BYTES, leaf);
-        MerkleProof proof;
-        if (merkleExtractProof(tree, pageIdx, &proof) != 0 ||
-            !merkleVerifyProof(leaf, pageIdx, tree->nPages, &proof, rootHash)) {
-            bad = 1;
-            break;
+    if (m->pageCnt == 64u && (m->pageIdx & 63ULL) == 0 && m->pageIdx + 64ULL <= tree->nPages) {
+        if (!merkleVerifyAligned64(tree, m->pageIdx, base, rootHash)) bad = 1;
+    } else {
+        for (uint32_t p = 0; p < m->pageCnt; p++) {
+            uint64_t pageIdx = m->pageIdx + (uint64_t)p;
+            uint8_t leaf[VELA_HASH_BYTES];
+            merkleLeafHash(pageIdx, base + (size_t)p * VELA_PAGE_BYTES, leaf);
+            MerkleProof proof;
+            if (merkleExtractProof(tree, pageIdx, &proof) != 0 ||
+                !merkleVerifyProof(leaf, pageIdx, tree->nPages, &proof, rootHash)) {
+                bad = 1;
+                break;
+            }
         }
     }
 
-    if (doDmaSync) {
-        if (slabSyncReadLeave(r, slabIdx) != 0) bad = 1;
-    }
+    if (doDmaSync && slabSyncReadEnd(r, slabIdx) != 0) bad = 1;
 
     if (bad) {
-        m->gen++;
-        m->verified = 0;
+        m->gen++; m->verified = 0;
         __atomic_store_n(&m->state, (uint32_t)slotQuarantined, __ATOMIC_RELEASE);
         __atomic_fetch_add(&r->verifyFailCnt, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&r->quarantineCnt, 1, __ATOMIC_RELAXED);
@@ -321,9 +403,7 @@ int velaRingVerifySlot(VelaRing *r, uint32_t slotIdx, const MerkleTree *tree,
 int velaRingMarkGpuInflight(VelaRing *r, uint32_t slotIdx, uint64_t tlTarget) {
     if (!r || !r->initialized || slotIdx >= r->nSlots || tlTarget == 0) return -1;
     SlotMeta *m = &r->meta[slotIdx];
-    if (__atomic_load_n(&m->state, __ATOMIC_ACQUIRE) != (uint32_t)slotGpuReady || m->verified != 1) {
-        return -1;
-    }
+    if (__atomic_load_n(&m->state, __ATOMIC_ACQUIRE) != (uint32_t)slotGpuReady || m->verified != 1) return -1;
     m->tlTarget = tlTarget;
     __atomic_store_n(&m->state, (uint32_t)slotGpuInflight, __ATOMIC_RELEASE);
     return 0;
@@ -332,9 +412,7 @@ int velaRingMarkGpuInflight(VelaRing *r, uint32_t slotIdx, uint64_t tlTarget) {
 int velaRingMarkGpuInflightUnverified(VelaRing *r, uint32_t slotIdx, uint64_t tlTarget) {
     if (!r || !r->initialized || slotIdx >= r->nSlots || tlTarget == 0) return -1;
     SlotMeta *m = &r->meta[slotIdx];
-    if (__atomic_load_n(&m->state, __ATOMIC_ACQUIRE) != (uint32_t)slotVerifying) {
-        return -1;
-    }
+    if (__atomic_load_n(&m->state, __ATOMIC_ACQUIRE) != (uint32_t)slotVerifying) return -1;
     m->verified = 0;
     m->tlTarget = tlTarget;
     __atomic_store_n(&m->state, (uint32_t)slotGpuInflight, __ATOMIC_RELEASE);
@@ -350,9 +428,7 @@ int velaRingReleaseSlot(VelaRing *r, uint32_t slotIdx, uint64_t tlCompleted) {
     } else if (st != (uint32_t)slotGpuReady) {
         return -1;
     }
-    m->gen++;
-    m->tlTarget = 0;
-    m->verified = 0;
+    m->gen++; m->tlTarget = 0; m->verified = 0;
     __atomic_store_n(&m->state, (uint32_t)slotFree, __ATOMIC_RELEASE);
     return 0;
 }
@@ -361,8 +437,7 @@ int velaRingReleaseUnverified(VelaRing *r, uint32_t slotIdx) {
     if (!r || !r->initialized || slotIdx >= r->nSlots) return -1;
     SlotMeta *m = &r->meta[slotIdx];
     if (__atomic_load_n(&m->state, __ATOMIC_ACQUIRE) != (uint32_t)slotVerifying) return -1;
-    m->gen++;
-    m->verified = 0;
+    m->gen++; m->verified = 0;
     __atomic_store_n(&m->state, (uint32_t)slotFree, __ATOMIC_RELEASE);
     return 0;
 }
@@ -370,9 +445,7 @@ int velaRingReleaseUnverified(VelaRing *r, uint32_t slotIdx) {
 int velaRingQuarantineSlot(VelaRing *r, uint32_t slotIdx) {
     if (!r || !r->initialized || slotIdx >= r->nSlots) return -1;
     SlotMeta *m = &r->meta[slotIdx];
-    m->gen++;
-    m->tlTarget = 0;
-    m->verified = 0;
+    m->gen++; m->tlTarget = 0; m->verified = 0;
     __atomic_store_n(&m->state, (uint32_t)slotQuarantined, __ATOMIC_RELEASE);
     __atomic_fetch_add(&r->quarantineCnt, 1, __ATOMIC_RELAXED);
     return 0;
@@ -383,18 +456,16 @@ int velaRingCopyVerifiedSlot(VelaRing *r, uint32_t slotIdx, void *dst, size_t le
     SlotMeta *m = &r->meta[slotIdx];
     if (__atomic_load_n(&m->state, __ATOMIC_ACQUIRE) != (uint32_t)slotGpuReady || m->verified != 1) return -1;
     uint32_t slabIdx = m->slabIdx;
-    if (slabSyncReadEnter(r, slabIdx) != 0) return -1;
+    if (slabSyncReadBegin(r, slabIdx) != 0) return -1;
     memcpy(dst, velaRingSlotPtr(r, slotIdx), len);
-    return slabSyncReadLeave(r, slabIdx);
+    return slabSyncReadEnd(r, slabIdx);
 }
 
 int velaRingReclaimQuarantined(VelaRing *r, uint32_t slotIdx) {
     if (!r || !r->initialized || slotIdx >= r->nSlots) return -1;
     SlotMeta *m = &r->meta[slotIdx];
     if (__atomic_load_n(&m->state, __ATOMIC_ACQUIRE) != (uint32_t)slotQuarantined) return -1;
-    m->gen++;
-    m->tlTarget = 0;
-    m->verified = 0;
+    m->gen++; m->tlTarget = 0; m->verified = 0;
     __atomic_store_n(&m->state, (uint32_t)slotFree, __ATOMIC_RELEASE);
     return 0;
 }

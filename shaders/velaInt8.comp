@@ -1,0 +1,80 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer DbSlab {
+    uint words[];
+} dbSlab;
+
+layout(std430, set = 0, binding = 1) readonly buffer QBuf {
+    uint words[];
+} qBuf;
+
+layout(std430, set = 0, binding = 2) writeonly buffer OutScores {
+    int scores[];
+} outScores;
+
+layout(push_constant) uniform Push {
+    uint nVecs;
+    uint kWords;       /* dim / 4, up to 192 (768-d; exact in FP32 up to 1024-d) */
+    uint nQueries;     /* 1..8 */
+    uint baseWordOff;  /* slab byte offset / 4 */
+    uint vecsPerPage;  /* floor(4096 / (kWords * 4)) */
+} pc;
+
+/* Tiled 4 KiB LDS (matches Gate G4 full occupancy for any dim up to 768-d). */
+shared float qTile[8][128];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint vid = gl_GlobalInvocationID.x;
+
+    float acc[8];
+    for (uint q = 0u; q < pc.nQueries; q++) acc[q] = 0.0;
+
+    uint base = 0u;
+    if (vid < pc.nVecs) {
+        uint pg  = vid / pc.vecsPerPage;
+        uint row = vid - pg * pc.vecsPerPage;
+        base = pc.baseWordOff + pg * 1024u + row * pc.kWords;
+    }
+
+    for (uint wTile = 0u; wTile < pc.kWords; wTile += 32u) {
+        uint tileW = min(32u, pc.kWords - wTile);
+        for (uint i = lid; i < pc.nQueries * tileW; i += 64u) {
+            uint q = i / tileW;
+            uint w = i - q * tileW;
+            uint qw = qBuf.words[q * pc.kWords + wTile + w];
+            qTile[q][w * 4u + 0u] = float(bitfieldExtract(int(qw), 0, 8));
+            qTile[q][w * 4u + 1u] = float(bitfieldExtract(int(qw), 8, 8));
+            qTile[q][w * 4u + 2u] = float(bitfieldExtract(int(qw), 16, 8));
+            qTile[q][w * 4u + 3u] = float(bitfieldExtract(int(qw), 24, 8));
+        }
+        barrier();
+
+        if (vid < pc.nVecs) {
+            for (uint w = 0u; w < tileW; w++) {
+                uint dw = dbSlab.words[base + wTile + w];
+                float d0 = float(bitfieldExtract(int(dw), 0, 8));
+                float d1 = float(bitfieldExtract(int(dw), 8, 8));
+                float d2 = float(bitfieldExtract(int(dw), 16, 8));
+                float d3 = float(bitfieldExtract(int(dw), 24, 8));
+                uint k0 = w * 4u;
+                for (uint q = 0u; q < pc.nQueries; q++) {
+                    float s = acc[q];
+                    s = fma(d0, qTile[q][k0 + 0u], s);
+                    s = fma(d1, qTile[q][k0 + 1u], s);
+                    s = fma(d2, qTile[q][k0 + 2u], s);
+                    s = fma(d3, qTile[q][k0 + 3u], s);
+                    acc[q] = s;
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (vid < pc.nVecs) {
+        for (uint q = 0u; q < pc.nQueries; q++) {
+            outScores.scores[q * pc.nVecs + vid] = int(acc[q]);
+        }
+    }
+}

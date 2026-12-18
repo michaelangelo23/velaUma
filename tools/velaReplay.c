@@ -5,16 +5,16 @@
 #include <string.h>
 
 static void usage(void) {
-    fprintf(stderr, "usage: velaReplay --proof FILE.vprf --root HEX64 [--k N]\n");
+    fprintf(stderr, "usage: velaReplay --proof FILE.vprf --anchor HEX64 [--k N]\n");
 }
 
 int main(int argc, char **argv) {
     const char *proofPath = NULL;
-    const char *rootHex = NULL;
+    const char *ancHex = NULL;
     uint32_t expectedK = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--proof") == 0 && i + 1 < argc) proofPath = argv[++i];
-        else if (strcmp(argv[i], "--root") == 0 && i + 1 < argc) rootHex = argv[++i];
+        else if ((strcmp(argv[i], "--anchor") == 0 || strcmp(argv[i], "--root") == 0) && i + 1 < argc) ancHex = argv[++i];
         else if (strcmp(argv[i], "--k") == 0 && i + 1 < argc) {
             const char *s = argv[++i];
             if (s[0] < '1' || s[0] > '9') { usage(); return 1; }
@@ -25,21 +25,21 @@ int main(int argc, char **argv) {
             expectedK = (uint32_t)v;
         } else { usage(); return 1; }
     }
-    if (!proofPath || !rootHex) { usage(); return 1; }
+    if (!proofPath || !ancHex) { usage(); return 1; }
 
-    uint8_t root[VELA_HASH_BYTES];
-    if (velaHexToHash(rootHex, root) != 0) {
-        fprintf(stderr, "[FAIL] Invalid --root hex digest\n");
+    uint8_t anchor[VELA_HASH_BYTES];
+    if (velaHexToHash(ancHex, anchor) != 0) {
+        fprintf(stderr, "[FAIL] Invalid --anchor hex digest\n");
         return 1;
     }
 
     VelaProofReport rep = {0};
-    if (velaProofVerifyOffline(proofPath, root, NULL, 0, expectedK, &rep) != 0) {
+    if (velaProofVerifyOffline(proofPath, anchor, NULL, 0, expectedK, &rep) != 0) {
         fprintf(stderr, "[FAIL] Offline replay verification FAILED on %s\n", proofPath);
         return 1;
     }
-    printf("[PASS] velaReplay: fmt=%s k=%u candPages=%u vecs=%llu verified bit-identical in %.2f ms (no GPU)\n",
-           (rep.fmt == VELA_FMT_INT4) ? "int4" : "int8",
+    printf("[PASS] velaReplay: fmt=%s dim=%u k=%u candPages=%u vecs=%llu verified bit-identical in %.2f ms (no GPU)\n",
+           (rep.fmt == VELA_FMT_INT4) ? "int4" : "int8", rep.dim,
            rep.k, rep.nCandPages, (unsigned long long)rep.nVecsScored, rep.elapsedMs);
     return 0;
 }

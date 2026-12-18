@@ -516,9 +516,9 @@ int main(void) {
         fprintf(stderr, "[FAIL] velaPackGenerate failed\n");
         goto cleanup;
     }
-    if (velaMetaLoad(mInt4, pkInt4.rootHash, &metaInt4) != 0 ||
-        velaMetaLoad(mInt8, pkInt8.rootHash, &metaInt8) != 0 ||
-        velaMetaLoad(mTamper, pkTamper.rootHash, &metaTamper) != 0) {
+    if (velaMetaLoad(mInt4, pkInt4.anchorHash, &metaInt4) != 0 ||
+        velaMetaLoad(mInt8, pkInt8.anchorHash, &metaInt8) != 0 ||
+        velaMetaLoad(mTamper, pkTamper.anchorHash, &metaTamper) != 0) {
         fprintf(stderr, "[FAIL] velaMetaLoad with pinned roots failed\n");
         goto cleanup;
     }
@@ -691,21 +691,21 @@ int main(void) {
     int metaTamperCaught = 0;
     {
         uint8_t badRoot[VELA_HASH_BYTES];
-        memcpy(badRoot, pkTamper.rootHash, VELA_HASH_BYTES);
+        memcpy(badRoot, pkTamper.anchorHash, VELA_HASH_BYTES);
         badRoot[0] ^= 0xFFu;
         VelaMeta bm = {0};
         if (velaMetaLoad(mTamper, badRoot, &bm) != 0) metaTamperCaught++;
         else velaMetaDestroy(&bm);
     }
-    if (flipBitInFile(mTamper, 84, 0x01u) == 0) { /* reserved[4] inside bytes [80..95] */
+    if (flipBitInFile(mTamper, 148, 0x01u) == 0) { /* reserved[4] inside bytes [80..95] */
         VelaMeta bm = {0};
-        if (velaMetaLoad(mTamper, pkTamper.rootHash, &bm) != 0) metaTamperCaught++;
+        if (velaMetaLoad(mTamper, pkTamper.anchorHash, &bm) != 0) metaTamperCaught++;
         else velaMetaDestroy(&bm);
-        (void)flipBitInFile(mTamper, 84, 0x01u);
+        (void)flipBitInFile(mTamper, 148, 0x01u);
     }
     if (flipBitInFile(mTamper, (off_t)(sizeof(VelaMetaHdr) + 64), 0x01u) == 0) {
         VelaMeta bm = {0};
-        if (velaMetaLoad(mTamper, pkTamper.rootHash, &bm) != 0) metaTamperCaught++;
+        if (velaMetaLoad(mTamper, pkTamper.anchorHash, &bm) != 0) metaTamperCaught++;
         else velaMetaDestroy(&bm);
         (void)flipBitInFile(mTamper, (off_t)(sizeof(VelaMetaHdr) + 64), 0x01u);
     }

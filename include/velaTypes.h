@@ -9,6 +9,7 @@ enum {
     VELA_CACHE_LINE     = 64,
     VELA_PAGE_BYTES     = 4096,
     VELA_VEC_DIM        = 128,
+    VELA_MAX_DIM        = 768,
     VELA_ROWS_PAGE      = 32,
     VELA_ROWS_PAGE_INT8 = 32,
     VELA_ROWS_PAGE_INT4 = 64,
@@ -45,8 +46,8 @@ typedef struct __attribute__((aligned(VELA_CACHE_LINE))) {
 } SlotMeta;
 
 _Static_assert(sizeof(SlotMeta) == VELA_CACHE_LINE, "SlotMeta must be 64B");
-_Static_assert(VELA_ROWS_PAGE_INT8 * VELA_BYTES_VEC_INT8 == VELA_PAGE_BYTES, "INT8 page must be 4096B");
-_Static_assert(VELA_ROWS_PAGE_INT4 * VELA_BYTES_VEC_INT4 == VELA_PAGE_BYTES, "INT4 page must be 4096B");
+_Static_assert(VELA_ROWS_PAGE_INT8 * VELA_BYTES_VEC_INT8 == VELA_PAGE_BYTES, "INT8 128d page must be 4096B");
+_Static_assert(VELA_ROWS_PAGE_INT4 * VELA_BYTES_VEC_INT4 == VELA_PAGE_BYTES, "INT4 128d page must be 4096B");
 
 /* Exact ranked result pair: sort by score desc, docId asc. */
 typedef struct {

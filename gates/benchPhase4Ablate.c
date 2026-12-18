@@ -213,6 +213,7 @@ static int runA1PosixPipe(VelaVkEngine *vk, int fd, const VelaMeta *meta,
                           VkBufObj stgBuf[2], void *stgMap[2],
                           VelaTopK *outTopK, double *outMs) {
     if (posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) != 0) return -1;
+    if (velaVkUploadQueries(vk, meta->hdr.fmt, meta->hdr.dim, queries, nQueries) != 0) return -1;
     for (uint32_t q = 0; q < nQueries; q++) velaTopKReset(&outTopK[q]);
 
     size_t chunkBytes = (size_t)P4_SLOT_PAGES * VELA_PAGE_BYTES;
@@ -246,7 +247,7 @@ static int runA1PosixPipe(VelaVkEngine *vk, int fd, const VelaMeta *meta,
         if (rdErr) { err = 1; break; }
         if (st == -1) break;
 
-        if (velaVkSubmitStaging(vk, cur, meta->hdr.fmt, &stgBuf[cur], bDoc, nv, queries, nQueries) != 0) {
+        if (velaVkSubmitStaging(vk, cur, meta->hdr.fmt, meta->hdr.dim, &stgBuf[cur], bDoc, nv / meta->hdr.vecsPerPage) != 0) {
             err = 1; break;
         }
         if (inflight >= 0) {
@@ -422,7 +423,7 @@ int main(void) {
 
     VelaPackStats pk = {0};
     if (velaPackGenerate(P4_SHARD_PRE, VELA_FMT_INT4, P4_INT4_VECS, 77777, &pk) != 0 ||
-        velaMetaLoad(mPath, pk.rootHash, &meta) != 0) goto cleanup;
+        velaMetaLoad(mPath, pk.anchorHash, &meta) != 0) goto cleanup;
 
     fdDir = open(sPath, O_RDONLY | O_DIRECT | O_CLOEXEC);
     fdBuf = open(sPath, O_RDONLY | O_CLOEXEC);
@@ -471,7 +472,7 @@ int main(void) {
     if (velaPipeCandRerank(&vk, &ring, fdDir, &meta, selPages, nSelPages, queries, P4_TOPK, P4_PROOF_F, &ivfGot) != 0 ||
         !velaTopKEqual(&ivfGold, &ivfGot)) goto cleanup;
     VelaProofReport prfRep = {0};
-    int ivfReplayOk = (velaProofVerifyOffline(P4_PROOF_F, pk.rootHash, queries, VELA_BYTES_VEC_INT4, P4_TOPK, &prfRep) == 0) ? 1 : 0;
+    int ivfReplayOk = (velaProofVerifyOffline(P4_PROOF_F, pk.anchorHash, queries, VELA_BYTES_VEC_INT4, P4_TOPK, &prfRep) == 0) ? 1 : 0;
     printf("[PASS] Coarse IVF (%u buckets, %.1f KiB RAM, build %.1f ms, select %.3f ms -> %u pages) -> Vega 3 -> Offline Replay=%d/1 (%.2f ms)\n",
            ivf.nBuckets, (double)ivf.ramBytes / 1024.0, ivfBuildMs, ivfSelectMs, nSelPages, ivfReplayOk, prfRep.elapsedMs);
 

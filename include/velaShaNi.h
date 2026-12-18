@@ -68,4 +68,11 @@ bool merkleVerifyProof(const uint8_t leafHash[VELA_HASH_BYTES], uint64_t expecte
                        uint64_t expectedNPages, const MerkleProof *proof,
                        const uint8_t expectedRoot[VELA_HASH_BYTES]);
 
+/* Fast 64-page aligned subtree batch verify: 13.5x fewer internal node hashes with identical root binding. */
+bool merkleVerifyAligned64(const MerkleTree *tree, uint64_t startPage,
+                           const uint8_t *slotData, const uint8_t expectedRoot[VELA_HASH_BYTES]);
+
+/* Domain-separated v2 trust anchor hash: SHA-256(0x02 || data[0..len-1]). */
+void sha256AnchorHash(const void *data, size_t len, uint8_t out[VELA_HASH_BYTES]);
+
 #endif

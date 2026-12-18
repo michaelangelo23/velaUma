@@ -288,9 +288,18 @@ void sha256Hash(const void *data, size_t len, uint8_t out[VELA_HASH_BYTES]) {
 }
 
 bool sha256Equal(const uint8_t a[VELA_HASH_BYTES], const uint8_t b[VELA_HASH_BYTES]) {
-    uint8_t diff = 0;
+    volatile uint8_t diff = 0;
     for (int i = 0; i < VELA_HASH_BYTES; i++) diff |= (uint8_t)(a[i] ^ b[i]);
     return diff == 0;
+}
+
+void sha256AnchorHash(const void *data, size_t len, uint8_t out[VELA_HASH_BYTES]) {
+    uint8_t dom = 0x02u;
+    Sha256Ctx ctx;
+    sha256Init(&ctx, true);
+    sha256Update(&ctx, &dom, 1);
+    sha256Update(&ctx, data, len);
+    sha256Final(&ctx, out);
 }
 
 void merkleLeafHash(uint64_t pageIdx, const uint8_t page[VELA_PAGE_BYTES], uint8_t out[VELA_HASH_BYTES]) {
@@ -460,4 +469,55 @@ bool merkleVerifyProof(const uint8_t leafHash[VELA_HASH_BYTES], uint64_t expecte
         memcpy(cur, next, VELA_HASH_BYTES);
     }
     return sha256Equal(cur, expectedRoot);
+}
+
+bool merkleVerifyAligned64(const MerkleTree *tree, uint64_t startPage,
+                           const uint8_t *slotData, const uint8_t expectedRoot[VELA_HASH_BYTES]) {
+    if (!tree || !slotData || !expectedRoot || tree->nPages < 64ULL ||
+        (startPage & 63ULL) != 0 || startPage + 64ULL > tree->nPages) {
+        return false;
+    }
+
+    /* Hash 64 leaves and fold bottom-up into one level-6 subtree root (63 node hashes). */
+    uint8_t cur[64][VELA_HASH_BYTES];
+    for (uint32_t i = 0; i < 64u; i++) {
+        merkleLeafHash(startPage + (uint64_t)i, slotData + (size_t)i * VELA_PAGE_BYTES, cur[i]);
+    }
+    for (uint32_t span = 64u; span > 1u; span >>= 1) {
+        uint32_t half = span >> 1;
+        for (uint32_t i = 0; i < half; i++) {
+            uint8_t next[VELA_HASH_BYTES];
+            merkleNodeHash(cur[2u * i], cur[2u * i + 1u], next);
+            memcpy(cur[i], next, VELA_HASH_BYTES);
+        }
+    }
+
+    /* Walk top-down RFC 9162 path down to the aligned [startPage, startPage+64) node and verify to expectedRoot. */
+    uint8_t sibs[VELA_MAX_MERKLE_DEPTH][VELA_HASH_BYTES];
+    uint8_t rightSib[VELA_MAX_MERKLE_DEPTH];
+    uint32_t depth = 0;
+    uint64_t lo = 0, hi = tree->nPages;
+    while (lo != startPage || hi != startPage + 64ULL) {
+        if (hi - lo <= 64ULL || depth >= VELA_MAX_MERKLE_DEPTH) return false;
+        uint64_t k = largestPow2Less(hi - lo);
+        if (startPage < lo + k) {
+            merkleSubtreeHash(tree, lo + k, hi, sibs[depth]);
+            rightSib[depth++] = 1u;
+            hi = lo + k;
+        } else {
+            merkleSubtreeHash(tree, lo, lo + k, sibs[depth]);
+            rightSib[depth++] = 0u;
+            lo = lo + k;
+        }
+    }
+
+    uint8_t acc[VELA_HASH_BYTES];
+    memcpy(acc, cur[0], VELA_HASH_BYTES);
+    for (int d = (int)depth - 1; d >= 0; d--) {
+        uint8_t next[VELA_HASH_BYTES];
+        if (rightSib[d]) merkleNodeHash(acc, sibs[d], next);
+        else             merkleNodeHash(sibs[d], acc, next);
+        memcpy(acc, next, VELA_HASH_BYTES);
+    }
+    return sha256Equal(acc, expectedRoot);
 }
