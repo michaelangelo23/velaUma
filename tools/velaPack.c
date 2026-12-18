@@ -211,32 +211,34 @@ static bool hasAllowedTextExt(const char *name) {
     return false;
 }
 
-static int scanDirRec(const char *rootDir, const char *relSub, FileList *fl) {
-    char fullDir[1024];
-    if (relSub[0]) {
-        if (snprintf(fullDir, sizeof(fullDir), "%s/%s", rootDir, relSub) >= (int)sizeof(fullDir)) return 0;
-    } else {
-        if (snprintf(fullDir, sizeof(fullDir), "%s", rootDir) >= (int)sizeof(fullDir)) return 0;
-    }
-    DIR *dp = opendir(fullDir);
-    if (!dp) return -1;
+static int scanDirFd(int dirFd, const char *relSub, FileList *fl) {
+    int dupFd = dup(dirFd);
+    if (dupFd < 0) return -1;
+    DIR *dp = fdopendir(dupFd);
+    if (!dp) { close(dupFd); return -1; }
 
     struct dirent *de;
     while ((de = readdir(dp)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-        char childRel[1024], childFull[1024];
+        if (de->d_name[0] == '.') continue; /* skip hidden dirs & dotfiles (e.g. .git, .env) */
+
+        char childRel[1024];
         if (relSub[0]) {
             if (snprintf(childRel, sizeof(childRel), "%s/%s", relSub, de->d_name) >= (int)sizeof(childRel)) continue;
         } else {
             if (snprintf(childRel, sizeof(childRel), "%s", de->d_name) >= (int)sizeof(childRel)) continue;
         }
-        if (snprintf(childFull, sizeof(childFull), "%s/%s", rootDir, childRel) >= (int)sizeof(childFull)) continue;
 
         struct stat st;
-        if (lstat(childFull, &st) != 0) continue;
+        if (fstatat(dirFd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
         if (S_ISLNK(st.st_mode)) continue;
         if (S_ISDIR(st.st_mode)) {
-            if (!skipDirName(de->d_name)) (void)scanDirRec(rootDir, childRel, fl);
+            if (skipDirName(de->d_name)) continue;
+            int subFd = openat(dirFd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (subFd < 0) continue;
+            int subRc = scanDirFd(subFd, childRel, fl);
+            close(subFd);
+            if (subRc != 0) { closedir(dp); return -1; }
         } else if (S_ISREG(st.st_mode)) {
             if (st.st_size == 0 || st.st_size > (off_t)(4 * 1024 * 1024)) continue;
             if (!hasAllowedTextExt(de->d_name)) continue;
@@ -254,6 +256,29 @@ static int scanDirRec(const char *rootDir, const char *relSub, FileList *fl) {
     }
     closedir(dp);
     return 0;
+}
+
+static int openRelNoFollow(int rootFd, const char *relPath) {
+    char copy[1024];
+    if (strlen(relPath) >= sizeof(copy)) return -1;
+    strcpy(copy, relPath);
+    int curFd = dup(rootFd);
+    if (curFd < 0) return -1;
+    char *p = copy;
+    for (;;) {
+        char *sl = strchr(p, '/');
+        if (!sl) {
+            int f = openat(curFd, p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            close(curFd);
+            return f;
+        }
+        *sl = '\0';
+        int nextFd = openat(curFd, p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(curFd);
+        if (nextFd < 0) return -1;
+        curFd = nextFd;
+        p = sl + 1;
+    }
 }
 
 static void makeSnippet(const char *txt, size_t txtLen, char out[144]) {
@@ -290,11 +315,9 @@ static int pushChunkText(ChunkTexts *ct, char *owned) {
     return 0;
 }
 
-static int chunkFile(const char *rootDir, const char *relPath, uint32_t chunkLines, uint32_t overlap,
+static int chunkFile(int rootFd, const char *relPath, uint32_t chunkLines, uint32_t overlap,
                      VelaDocsBuilder *db, ChunkTexts *ct) {
-    char fullPath[1024];
-    if (snprintf(fullPath, sizeof(fullPath), "%s/%s", rootDir, relPath) >= (int)sizeof(fullPath)) return 0;
-    int fd = open(fullPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = openRelNoFollow(rootFd, relPath);
     if (fd < 0) return 0;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 4 * 1024 * 1024) {
@@ -336,7 +359,11 @@ static int chunkFile(const char *rootDir, const char *relPath, uint32_t chunkLin
         size_t b0 = lineOff[l0];
         size_t b1 = (l1 < nLines) ? lineOff[l1] : sz;
         size_t rawLen = b1 - b0;
-        if (rawLen > 1024u) rawLen = 1024u;
+        if (rawLen > 1024u) {
+            rawLen = 1024u;
+            /* Never split a multi-byte UTF-8 continuation sequence at the cut boundary. */
+            while (rawLen > 0 && ((unsigned char)buf[b0 + rawLen] & 0xC0u) == 0x80u) rawLen--;
+        }
 
         /* Skip whitespace-only chunks. */
         bool hasNonWs = false;
@@ -402,17 +429,23 @@ static int cmdIngest(int argc, char **argv) {
         } else if (strcmp(argv[i], "--chunk-lines") == 0 && i + 1 < argc) {
             if (parseU64Strict(argv[++i], &chunkLines) != 0 || chunkLines < 4 || chunkLines > 200) { usage(); return 1; }
         } else if (strcmp(argv[i], "--overlap") == 0 && i + 1 < argc) {
-            if (parseU64Strict(argv[++i], &overlap) != 0 || overlap >= chunkLines) { usage(); return 1; }
+            if (parseU64Strict(argv[++i], &overlap) != 0) { usage(); return 1; }
         } else if (strcmp(argv[i], "--dim") == 0 && i + 1 < argc) {
             if (parseU64Strict(argv[++i], &dimU) != 0 || dimU > VELA_MAX_DIM) { usage(); return 1; }
             dim = (uint32_t)dimU;
         } else { usage(); return 1; }
     }
-    if (!dirPath || !outPrefix || !velaDimValid(fmt, dim)) { usage(); return 1; }
+    if (!dirPath || !outPrefix || !velaDimValid(fmt, dim) || overlap >= chunkLines) { usage(); return 1; }
 
+    int rootFd = open(dirPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (rootFd < 0) {
+        fprintf(stderr, "[FAIL] Cannot open directory %s\n", dirPath);
+        return 1;
+    }
     FileList fl = {0};
-    if (scanDirRec(dirPath, "", &fl) != 0 || fl.count == 0) {
+    if (scanDirFd(rootFd, "", &fl) != 0 || fl.count == 0) {
         fprintf(stderr, "[FAIL] No indexable text files found in %s\n", dirPath);
+        close(rootFd);
         for (size_t i = 0; i < fl.count; i++) free(fl.paths[i]);
         free(fl.paths);
         return 1;
@@ -423,7 +456,8 @@ static int cmdIngest(int argc, char **argv) {
     velaDocsBuilderInit(&db);
     ChunkTexts ct = {0};
     for (size_t i = 0; i < fl.count; i++) {
-        if (chunkFile(dirPath, fl.paths[i], (uint32_t)chunkLines, (uint32_t)overlap, &db, &ct) != 0) {
+        if (chunkFile(rootFd, fl.paths[i], (uint32_t)chunkLines, (uint32_t)overlap, &db, &ct) != 0) {
+            close(rootFd);
             fprintf(stderr, "[FAIL] Error chunking %s\n", fl.paths[i]);
             for (size_t j = 0; j < fl.count; j++) free(fl.paths[j]);
             free(fl.paths);
@@ -433,6 +467,7 @@ static int cmdIngest(int argc, char **argv) {
             return 1;
         }
     }
+    close(rootFd);
     for (size_t i = 0; i < fl.count; i++) free(fl.paths[i]);
     free(fl.paths);
 

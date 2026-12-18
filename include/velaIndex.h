@@ -13,7 +13,7 @@ enum {
     VELA_METRIC_L2         = 1
 };
 
-/* Little-endian v2 .vidx routing header (64 bytes).
+/* Little-endian v2 .vidx routing header (80 bytes).
    VelaMetaHdr.idxHash = SHA-256(routingBlock), where:
      routingBlock = VelaIdxHdr || centroids[nBuckets * dim] || ranges[nBuckets]
    and origIdsHash inside VelaIdxHdr commits to SHA-256(origIds[nVecs]) trailing in .vidx.

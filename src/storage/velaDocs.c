@@ -62,11 +62,16 @@ void velaDocsBuilderDestroy(VelaDocsBuilder *b) {
 }
 
 static int appendStr(VelaDocsBuilder *b, const char *s, uint32_t *outOff) {
-    size_t len = strlen(s) + 1u;
-    if (b->strBytes > (size_t)UINT32_MAX - len) return -1;
+    size_t slen = strlen(s);
+    if (slen >= (size_t)(256u * 1024u * 1024u)) return -1;
+    size_t len = slen + 1u;
+    if (b->strBytes > (size_t)(256u * 1024u * 1024u) - len) return -1;
     if (b->strBytes + len > b->strCap) {
         size_t newCap = b->strCap ? b->strCap * 2u : 4096u;
-        while (newCap < b->strBytes + len) newCap *= 2u;
+        while (newCap < b->strBytes + len) {
+            if (newCap > (size_t)(256u * 1024u * 1024u)) { newCap = b->strBytes + len; break; }
+            newCap *= 2u;
+        }
         char *nb = realloc(b->strPool, newCap);
         if (!nb) return -1;
         b->strPool = nb;
@@ -129,9 +134,13 @@ int velaDocsBuilderWrite(const VelaDocsBuilder *b, const char *docsPath,
     hdr.nChunks      = b->nChunks;
     hdr.strPoolBytes = (uint64_t)b->strBytes;
 
-    size_t fBytes = (size_t)b->nFiles * sizeof(uint32_t);
-    size_t cBytes = (size_t)b->nChunks * sizeof(VelaChunkRec);
-    size_t total  = sizeof(hdr) + fBytes + cBytes + b->strBytes;
+    uint64_t fBytes64 = (uint64_t)b->nFiles * sizeof(uint32_t);
+    uint64_t cBytes64 = (uint64_t)b->nChunks * sizeof(VelaChunkRec);
+    uint64_t total64  = (uint64_t)sizeof(hdr) + fBytes64 + cBytes64 + (uint64_t)b->strBytes;
+    if (total64 > (512ULL * 1024ULL * 1024ULL)) return -1;
+    size_t fBytes = (size_t)fBytes64;
+    size_t cBytes = (size_t)cBytes64;
+    size_t total  = (size_t)total64;
 
     uint8_t *flat = malloc(total);
     if (!flat) return -1;
@@ -201,7 +210,8 @@ int velaDocsLoad(const char *docsPath, const uint8_t *expectedDocsHashOpt, VelaD
 
     uint64_t fBytes = (uint64_t)hdr.nFiles * sizeof(uint32_t);
     uint64_t cBytes = (uint64_t)hdr.nChunks * sizeof(VelaChunkRec);
-    if (sizeof(hdr) + fBytes + cBytes + hdr.strPoolBytes != (uint64_t)total) {
+    uint64_t rem = (uint64_t)total - (uint64_t)sizeof(hdr);
+    if (fBytes > rem || cBytes > rem - fBytes || hdr.strPoolBytes != rem - fBytes - cBytes) {
         free(raw); return -1;
     }
 
