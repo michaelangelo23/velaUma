@@ -1,17 +1,17 @@
 # Problems & Resolution Log
 
-## 1. Scheduler Scope Conflict (`full SCX` vs `SCX_OPS_SWITCH_PARTIAL`) — `[OPEN for Gate G5]`
+## 1. Scheduler Scope Conflict (`full SCX` vs `SCX_OPS_SWITCH_PARTIAL`) -- `[RESOLVED in Gate G5]`
 - **Symptom:** Original proof specified full SCX switching while plan specified `SCX_OPS_SWITCH_PARTIAL` alongside throttling background `SCHED_OTHER` streaming hogs.
 - **Root Cause:** Under `SCX_OPS_SWITCH_PARTIAL`, un-tagged `SCHED_OTHER` tasks stay on EEVDF and cannot be throttled by `scx_vela`.
-- **Planned Resolution:** In Gate `G5` / Phase 3, either explicitly enroll benchmark background hogs into `SCHED_EXT` (keeping `sshd`/kworkers on EEVDF), or use full SCX with `sshd`/`PF_WQ_WORKER` fast-pathed.
+- **Measured Resolution (`Gate G5`):** Implemented full SCX switching (`SCX_OPS_ENQ_LAST`, exempting `PF_WQ_WORKER | PF_IO_WORKER | PF_KTHREAD` and fast-pathing `sshd` + `favoredPidMap` TIDs), recovering `+49.55%` GPU bandwidth with clean `SCX_EXIT_UNREG` (`64`).
 
 ## 2. Non-Root RAPL Read Permission — `[OPEN for Phase 4]`
 - **Symptom:** `/sys/class/powercap/intel-rapl:0/energy_uj` (AMD RAPL-compatible `powercap` driver interface on `zero`) is `0400 root:root` (Platypus mitigation).
 - **Planned Resolution:** Confirm readable AMD `powercap` energy counters and read joules via a locked-down root probe or `sudo` during ablation sweeps.
 
-## 3. Linux 6.14 `sched_ext` Lacks `bpf_perf_event_read_value` — `[PLANNED for Gate G5]`
+## 3. Linux 6.14 `sched_ext` Lacks `bpf_perf_event_read_value` -- `[RESOLVED in Gate G5]`
 - **Symptom:** Calling `bpf_perf_event_read_value` inside `scx` `struct_ops` hooks fails BPF verification on kernel `6.14` (`kernel/sched/ext.c#L5537`).
-- **Planned Resolution:** Read per-CPU `PERF_EVENT_ARRAY` (`BPF_F_CURRENT_CPU`) inside a companion GPL `tp_btf/sched_switch` program, attribute L2-miss delta to `prev`, stash in `BPF_MAP_TYPE_TASK_STORAGE`, and read from `scxVela`.
+- **Measured Resolution (`Gate G5`):** Companion `tp_btf/sched_switch` reads `PERF_EVENT_ARRAY` (`BPF_F_CURRENT_CPU`) into `BPF_MAP_TYPE_TASK_STORAGE` (`105` vs `18,597 misses/ms`, `0` mux drops) and `onPmuOverflow` catches unswitched CPU-bound hogs across consecutive same-task intervals.
 
 ## 4. `G4` `INT8 x INT8` Throughput vs Plain Exact `FP32` — `[RESOLVED]`
 - **Symptom:** Theoretical estimates (`~96 GMAC/s` for 4-way `INT8_FP16x2` vs `~192 GMAC/s` for exact `INT8_FP32` vs `~384 GMAC/s` for `INT4_FP16x2`) predicted 4-way `INT8_FP16x2` would be slower than `INT8_FP32`.
