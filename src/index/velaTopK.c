@@ -368,8 +368,8 @@ int velaProofWrite(const char *path, const VelaMeta *meta, const uint8_t *queryV
         const char *sl = strrchr(path, '/');
         if (!sl) strcpy(dBuf, ".");
         else if (sl == path) strcpy(dBuf, "/");
-        else { size_t dn = (size_t)(sl - path); if (dn < sizeof(dBuf)) { memcpy(dBuf, path, dn); dBuf[dn] = '\0'; } else dBuf[0] = '\0'; }
-        if (dBuf[0]) {
+        else { size_t dn = (size_t)(sl - path); if (dn < sizeof(dBuf)) { memcpy(dBuf, path, dn); dBuf[dn] = '\0'; } else { dBuf[0] = '\0'; rc = -1; } }
+        if (rc == 0 && dBuf[0]) {
             int dfd = open(dBuf, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             if (dfd < 0 || fsync(dfd) != 0) rc = -1;
             if (dfd >= 0) close(dfd);

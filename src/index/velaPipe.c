@@ -260,7 +260,6 @@ int velaPipeScanRerankEx(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Ve
 
     if (vk->boundRingId != ring->ringId && velaVkBindRing(vk, ring) != 0) return -1;
     if (velaVkUploadQueries(vk, meta->hdr.fmt, meta->hdr.dim, queries, nQueries) != 0) return -1;
-    (void)velaRingRegisterFile(ring, shardFd);
 
     PipeQueue verifyQ, gpuQ;
     if (pqInit(&gpuQ, ring->nSlots) != 0) return -1;
@@ -312,8 +311,10 @@ int velaPipeScanRerankEx(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Ve
         .dstQ = verify ? &verifyQ : &gpuQ,
         .abortFlag = &abortFlag, .slotAvailMu = &availMu, .slotAvailCv = &availCv, .hooks = hooksOpt
     };
+    (void)velaRingRegisterFile(ring, shardFd);
     pthread_t ioTh;
     if (pthread_create(&ioTh, NULL, ioProducerFn, &ioArg) != 0) {
+        velaRingUnregisterFile(ring);
         atomic_store_explicit(&abortFlag, 1, memory_order_release);
         if (verify) {
             pqClose(&verifyQ);
@@ -466,7 +467,6 @@ int velaPipeCandRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Vela
 
     if (vk->boundRingId != ring->ringId && velaVkBindRing(vk, ring) != 0) { free(sorted); return -1; }
     if (velaVkUploadQueries(vk, meta->hdr.fmt, meta->hdr.dim, queryVec, 1) != 0) { free(sorted); return -1; }
-    (void)velaRingRegisterFile(ring, shardFd);
 
     velaTopKReset(outTopK);
     uint8_t (*savedPages)[VELA_PAGE_BYTES] = NULL;
@@ -497,12 +497,13 @@ int velaPipeCandRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Vela
     uint32_t packedPages = 0;
     uint64_t *packedIds = malloc((size_t)ring->pagesPerSlot * sizeof(uint64_t));
     if (!packedIds) { free(runs); free(savedPages); free(sorted); return -1; }
+    if (ring->nSlots < 2u) { free(packedIds); free(runs); free(savedPages); free(sorted); return -1; }
+    (void)velaRingRegisterFile(ring, shardFd);
 
     int rc = 0;
     uint32_t savedCursor = 0;
 
-    uint32_t maxBatch = 32u;
-    if (ring->nSlots > 1u && ring->nSlots - 1u < maxBatch) maxBatch = ring->nSlots - 1u;
+    uint32_t maxBatch = (ring->nSlots - 1u < 32u) ? (ring->nSlots - 1u) : 32u;
     for (uint32_t rBase = 0; rBase < nRuns && rc == 0; rBase += maxBatch) {
         uint32_t rCnt = (nRuns - rBase > maxBatch) ? maxBatch : (nRuns - rBase);
         uint32_t ioSlots[32];

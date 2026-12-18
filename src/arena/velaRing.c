@@ -57,7 +57,7 @@ int velaRingInit(const VkCtx *ctx, const VelaRingCfg *cfg, VelaRing *out) {
     size_t slotBytes = (size_t)slotBytes64;
     uint32_t slotsPerSlab = (uint32_t)(cfg->slabBytes / slotBytes);
     uint64_t totalSlots = (uint64_t)slotsPerSlab * (uint64_t)cfg->nSlabs;
-    if (totalSlots == 0 || totalSlots > 1048576ULL) return -1;
+    if (totalSlots < 2 || totalSlots > 1048576ULL) return -1;
 
     out->nSlabs       = cfg->nSlabs;
     out->slabBytes    = cfg->slabBytes;
@@ -370,7 +370,7 @@ int velaRingVerifySlot(VelaRing *r, uint32_t slotIdx, const MerkleTree *tree,
 
     const uint8_t *base = velaRingSlotPtr(r, slotIdx);
     int bad = 0;
-    if (m->pageCnt == 64u && (m->pageIdx & 63ULL) == 0 && m->pageIdx + 64ULL <= tree->nPages) {
+    if (m->pageCnt == 64u && (m->pageIdx & 63ULL) == 0 && tree->nPages >= 64ULL && m->pageIdx <= tree->nPages - 64ULL) {
         if (!merkleVerifyAligned64(tree, m->pageIdx, base, rootHash)) bad = 1;
     } else {
         for (uint32_t p = 0; p < m->pageCnt; p++) {
@@ -465,6 +465,7 @@ int velaRingCopyVerifiedSlot(VelaRing *r, uint32_t slotIdx, void *dst, size_t le
 
 int velaRingReclaimQuarantined(VelaRing *r, uint32_t slotIdx) {
     if (!r || !r->initialized || slotIdx >= r->nSlots) return -1;
+    if (io_uring_sq_ready(&r->ring) > 0) return -EBUSY;
     SlotMeta *m = &r->meta[slotIdx];
     if (__atomic_load_n(&m->state, __ATOMIC_ACQUIRE) != (uint32_t)slotQuarantined) return -1;
     m->gen++; m->tlTarget = 0; m->verified = 0;
