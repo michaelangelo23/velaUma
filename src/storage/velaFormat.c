@@ -116,7 +116,7 @@ void velaUnpackInt4Vec(const uint8_t src[VELA_BYTES_VEC_INT4], int8_t dst[VELA_V
 }
 
 static inline float clampF(float x, float lo, float hi) {
-    if (!isfinite(x)) return 0.0f;
+    if (isnan(x)) return 0.0f;
     if (x < lo) return lo;
     if (x > hi) return hi;
     return x;
