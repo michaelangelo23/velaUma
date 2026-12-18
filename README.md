@@ -27,5 +27,5 @@ ctest --test-dir build --output-on-failure
 ./build/gateG1Bus
 ./build/gateG2DmaBuf
 ./build/gateG3SnoopBw
-./build/gateG4Shade
+./build/gateG4Shader
 ```
