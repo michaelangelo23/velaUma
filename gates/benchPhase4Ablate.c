@@ -33,7 +33,7 @@ enum {
     P4_QD          = 64,
     P4_QUERIES     = 8,
     P4_TOPK        = 10,
-    P4_ROUNDS      = 10,                /* 10 true interleaved rotated rounds across all 6 arms */
+    P4_ROUNDS      = 10,                /* 10 true interleaved rotated rounds across all 7 arms */
     P4_ARMS        = 7,                 /* A1, A1b, A2, A3, A4a, A4b, A5 */
     P4_HOG_BYTES   = 64 * 1024 * 1024,
     P4_HOT_WORDS   = 16384,             /* 64 KiB L2-resident bystander */
@@ -401,6 +401,7 @@ static int runA1bUringStaging(VelaVkEngine *vk, int fdDir, const VelaMeta *meta,
     if (fixedFile) (void)io_uring_unregister_files(&ring);
     int unregRc = io_uring_unregister_buffers(&ring);
     io_uring_queue_exit(&ring);
+    if (unregRc != 0) err = 1;
     if (inflightIo == 0 && unregRc == 0) free(slab);
     if (err) return -1;
     *outMs = (double)(t1 - t0) * 1e-6;

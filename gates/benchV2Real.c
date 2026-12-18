@@ -356,7 +356,7 @@ int main(void) {
                     (i < 3) ? "," : "");
         }
         fprintf(jf, "  ],\n  \"verdict\": \"%s\"\n}\n", pass ? "PASS" : "FAIL");
-        if (fclose(jf) == 0) jOk = 1;
+        int fe = ferror(jf); if (fclose(jf) == 0 && fe == 0) jOk = 1;
     }
     if (!jOk) pass = 0;
 
