@@ -268,7 +268,7 @@ static int openRelNoFollow(int rootFd, const char *relPath) {
     for (;;) {
         char *sl = strchr(p, '/');
         if (!sl) {
-            int f = openat(curFd, p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            int f = openat(curFd, p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
             close(curFd);
             return f;
         }

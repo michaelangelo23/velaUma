@@ -65,7 +65,7 @@ static int readQueryFromFvecs(const char *path, uint64_t qIdx, uint32_t expected
 
 static void printSanitized(const char *s) {
     for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        if (*p >= 0x20u && *p != 0x7Fu) putchar((int)*p);
+        if (*p >= 0x20u && *p <= 0x7Eu) putchar((int)*p);
         else putchar(' ');
     }
 }
