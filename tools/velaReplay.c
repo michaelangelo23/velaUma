@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
     }
 
     VelaProofReport rep = {0};
-    if (velaProofVerifyOffline(proofPath, root, NULL, expectedK, &rep) != 0) {
+    if (velaProofVerifyOffline(proofPath, root, NULL, 0, expectedK, &rep) != 0) {
         fprintf(stderr, "[FAIL] Offline replay verification FAILED on %s\n", proofPath);
         return 1;
     }

@@ -322,6 +322,7 @@ int velaVkSubmitSlot(VelaVkEngine *e, VelaRing *r, uint32_t fmt, uint32_t slotId
     j->baseDocId   = baseDocId;
     j->tlTarget    = tlTarget;
     j->active      = true;
+    j->isStaging   = false;
     *outJobIdx     = jobIdx;
     return 0;
 }
@@ -330,7 +331,7 @@ int velaVkWaitAndMerge(VelaVkEngine *e, VelaRing *r, uint32_t jobIdx, uint64_t n
                        VelaTopK *topKPerQ) {
     if (!e || !e->initialized || !r || jobIdx >= VELA_VK_MAX_INFLIGHT || !topKPerQ) return -1;
     VelaVkJob *j = &e->jobs[jobIdx];
-    if (!j->active) return -1;
+    if (!j->active || j->isStaging) return -1;
 
     VkSemaphoreWaitInfo wi = {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
@@ -363,6 +364,7 @@ int velaVkWaitAndMerge(VelaVkEngine *e, VelaRing *r, uint32_t jobIdx, uint64_t n
         return -1;
     }
     j->active = false;
+    j->isStaging = false;
     return 0;
 }
 
@@ -371,8 +373,9 @@ void velaVkDrainAbort(VelaVkEngine *e, VelaRing *r) {
     if (e->ctx && e->ctx->dev) vkDeviceWaitIdle(e->ctx->dev);
     for (uint32_t i = 0; i < VELA_VK_MAX_INFLIGHT; i++) {
         if (e->jobs[i].active) {
-            if (r && r->initialized) velaRingQuarantineSlot(r, e->jobs[i].ringSlotIdx);
+            if (!e->jobs[i].isStaging && r && r->initialized) velaRingQuarantineSlot(r, e->jobs[i].ringSlotIdx);
             e->jobs[i].active = false;
+            e->jobs[i].isStaging = false;
         }
     }
 }
@@ -388,6 +391,9 @@ int velaVkSubmitStaging(VelaVkEngine *e, uint32_t jobSlot, uint32_t fmt,
         return -1;
     }
 
+    for (uint32_t i = 0; i < VELA_VK_MAX_INFLIGHT; i++) {
+        if (e->jobs[i].active && !e->jobs[i].isStaging) return -1;
+    }
     uint32_t vecBytes = (fmt == VELA_FMT_INT4) ? VELA_BYTES_VEC_INT4 : VELA_BYTES_VEC_INT8;
     uint32_t kWords   = (fmt == VELA_FMT_INT4) ? 16u : 32u;
     size_t dbBytes = (size_t)nVecs * vecBytes;
@@ -454,6 +460,7 @@ int velaVkSubmitStaging(VelaVkEngine *e, uint32_t jobSlot, uint32_t fmt,
     j->baseDocId = baseDocId;
     j->tlTarget  = tlTarget;
     j->active    = true;
+    j->isStaging = true;
     return 0;
 }
 
@@ -461,7 +468,7 @@ int velaVkWaitStagingMerge(VelaVkEngine *e, uint32_t jobSlot, uint64_t nVecsTota
                            VelaTopK *topKPerQ) {
     if (!e || !e->initialized || jobSlot >= VELA_VK_MAX_INFLIGHT || !topKPerQ) return -1;
     VelaVkJob *j = &e->jobs[jobSlot];
-    if (!j->active) return -1;
+    if (!j->active || !j->isStaging) return -1;
 
     VkSemaphoreWaitInfo wi = {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
@@ -478,5 +485,6 @@ int velaVkWaitStagingMerge(VelaVkEngine *e, uint32_t jobSlot, uint64_t nVecsTota
         }
     }
     j->active = false;
+    j->isStaging = false;
     return 0;
 }

@@ -189,8 +189,9 @@ static void *ioProducerFn(void *arg) {
     while (submittedInflight > 0) {
         uint32_t s = 0;
         int ok = 0;
-        if (velaRingReapOne(r, &s, &ok) != 0) break;
-        if (ok) (void)velaRingReleaseUnverified(r, s);
+        int rrc = velaRingReapOne(r, &s, &ok);
+        if (rrc != 0 && rrc != -EPROTO) break;
+        if (rrc == 0 && ok) (void)velaRingReleaseUnverified(r, s);
         submittedInflight--;
     }
 
@@ -492,7 +493,12 @@ int velaPipeCandRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Vela
         for (uint32_t i = 0; i < sub; i++) {
             uint32_t s = 0;
             int ok = 0;
-            if (velaRingReapOne(ring, &s, &ok) != 0) { rc = -1; break; }
+            int rrc = velaRingReapOne(ring, &s, &ok);
+            if (rrc != 0) {
+                rc = -1;
+                if (rrc == -EPROTO) continue;
+                break;
+            }
             if (!ok || rc != 0) {
                 if (ok) (void)velaRingReleaseUnverified(ring, s);
                 rc = -1;
