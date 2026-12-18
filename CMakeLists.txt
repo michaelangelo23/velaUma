@@ -24,6 +24,8 @@ add_library(velaCore STATIC
     src/arena/velaRing.c
     src/crypto/velaShaNi.c
     src/storage/velaFormat.c
+    src/storage/velaDocs.c
+    src/embed/velaEmbed.c
     src/index/velaTopK.c
     src/index/velaPipe.c
     src/index/velaIndex.c
@@ -89,6 +91,11 @@ target_link_libraries(velaPack PRIVATE velaCore)
 
 add_executable(velaReplay tools/velaReplay.c)
 target_link_libraries(velaReplay PRIVATE velaCore)
+
+add_executable(velaQuery tools/velaQuery.c)
+target_compile_definitions(velaQuery PRIVATE VELA_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
+target_link_libraries(velaQuery PRIVATE velaCore)
+add_dependencies(velaQuery velaInt4Shader velaInt8Shader)
 
 add_executable(benchPhase1Scan gates/benchPhase1Scan.c)
 target_link_libraries(benchPhase1Scan PRIVATE velaCore)

@@ -38,8 +38,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[FAIL] Offline replay verification FAILED on %s\n", proofPath);
         return 1;
     }
-    printf("[PASS] velaReplay: fmt=%s dim=%u k=%u candPages=%u vecs=%llu verified bit-identical in %.2f ms (no GPU)\n",
+    printf("[PASS] velaReplay: fmt=%s dim=%u k=%u ivf=%s(nProbe=%u) candPages=%u vecs=%llu verified bit-identical in %.2f ms (no GPU)\n",
            (rep.fmt == VELA_FMT_INT4) ? "int4" : "int8", rep.dim,
-           rep.k, rep.nCandPages, (unsigned long long)rep.nVecsScored, rep.elapsedMs);
+           rep.k, rep.ivfVerified ? "YES" : "NO", rep.nProbe,
+           rep.nCandPages, (unsigned long long)rep.nVecsScored, rep.elapsedMs);
     return 0;
 }
