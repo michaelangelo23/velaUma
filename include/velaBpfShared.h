@@ -131,4 +131,8 @@ typedef struct {
     u8  pad2[2];
 } VelaConfig;
 
+#ifndef __BPF__
+_Static_assert((sizeof(VelaCpuStats) % 8u) == 0, "VelaCpuStats must be 8B-aligned for PERCPU_ARRAY");
+#endif
+
 #endif
