@@ -27,6 +27,12 @@ enum {
     VELA_MAX_CPUS = 8
 };
 
+enum {
+    VELA_ROLE_NONE   = 0,
+    VELA_ROLE_CRIT   = 1, /* GPU submit + NVMe I/O producer -> VELA_DSQ_FAST */
+    VELA_ROLE_VERIFY = 2  /* SHA-NI verify worker -> VELA_DSQ_NORM (hog-exempt, non-starving) */
+};
+
 typedef struct {
     u64 tsNs;
     u64 aux;
@@ -45,6 +51,21 @@ typedef struct {
     u8  pad[3];
 } VelaTaskMeta;
 
+/* Small global shared state (timestamps, PMU calibration, SCX exit info). */
+typedef struct {
+    u64 tsRunNs;
+    u64 tsDoneNs;
+    u64 tsIoNs;
+    u64 calibHotEwma;
+    u64 calibHogEwma;
+    s64 scxExitCode;
+    u32 calibHotSamples;
+    u32 calibHogSamples;
+    u32 scxExitKind;
+    u32 pad;
+} VelaGlobalState;
+
+/* Lock-free per-CPU hot counters (BPF_MAP_TYPE_PERCPU_ARRAY, zero cross-core atomic bouncing). */
 typedef struct {
     u64 drmRunCnt;
     u64 drmProcCnt;
@@ -55,6 +76,29 @@ typedef struct {
     u64 pmuMuxDropCnt;
     u64 hogThrottleCnt;
     u64 fastEnqCnt;
+    u64 normEnqCnt;
+    u64 tickHogCnt;
+    u64 dispParkCnt;
+    u64 dispMoveCnt;
+    u64 timerFireCnt;
+    u64 timerFailCnt;
+    u64 antiStarveCnt;
+    u32 fastStreak;
+    u32 pad;
+} VelaCpuStats;
+
+/* Userspace aggregated view combining VelaGlobalState + sum(VelaCpuStats[cpu]). */
+typedef struct {
+    u64 drmRunCnt;
+    u64 drmProcCnt;
+    u64 uringDoneCnt;
+    u64 ringbufDropCnt;
+    u64 pmuSampleCnt;
+    u64 pmuOvfSampleCnt;
+    u64 pmuMuxDropCnt;
+    u64 hogThrottleCnt;
+    u64 fastEnqCnt;
+    u64 normEnqCnt;
     u64 tsRunNs;
     u64 tsDoneNs;
     u64 tsIoNs;
@@ -65,6 +109,7 @@ typedef struct {
     u64 dispMoveCnt;
     u64 timerFireCnt;
     u64 timerFailCnt;
+    u64 antiStarveCnt;
     s64 scxExitCode;
     u32 calibHotSamples;
     u32 calibHogSamples;

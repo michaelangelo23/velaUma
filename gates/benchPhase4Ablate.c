@@ -13,6 +13,7 @@
 #include <bpf/bpf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <liburing.h>
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
@@ -33,7 +34,7 @@ enum {
     P4_QUERIES     = 8,
     P4_TOPK        = 10,
     P4_ROUNDS      = 10,                /* 10 true interleaved rotated rounds across all 6 arms */
-    P4_ARMS        = 6,                 /* A1, A2, A3, A4a, A4b, A5 */
+    P4_ARMS        = 7,                 /* A1, A1b, A2, A3, A4a, A4b, A5 */
     P4_HOG_BYTES   = 64 * 1024 * 1024,
     P4_HOT_WORDS   = 16384,             /* 64 KiB L2-resident bystander */
     P4_IVF_BUCKETS = 256,
@@ -283,6 +284,121 @@ static int runA1PosixPipe(VelaVkEngine *vk, int fd, const VelaMeta *meta,
     return 0;
 }
 
+/* Arm A1b: io_uring O_DIRECT QD=64 into registered host bounce buffers + memcpy to Vulkan staging + EEVDF.
+   Isolates pure zero-copy udmabuf benefit (A2 vs A1b) from io_uring O_DIRECT QD=64 benefit (A1b vs A1)! */
+static int runA1bUringStaging(VelaVkEngine *vk, int fdDir, const VelaMeta *meta,
+                              const uint8_t *queries, uint32_t nQueries,
+                              VkBufObj stgBuf[2], void *stgMap[2],
+                              VelaTopK *outTopK, double *outMs) {
+    if (velaVkUploadQueries(vk, meta->hdr.fmt, meta->hdr.dim, queries, nQueries) != 0) return -1;
+    for (uint32_t q = 0; q < nQueries; q++) velaTopKReset(&outTopK[q]);
+
+    const uint32_t nSlots = 16;
+    const size_t slotBytes = (size_t)P4_SLOT_PAGES * VELA_PAGE_BYTES;
+    void *slab = NULL;
+    if (posix_memalign(&slab, VELA_PAGE_BYTES, (size_t)nSlots * slotBytes) != 0 || !slab) return -1;
+
+    struct io_uring ring;
+    struct io_uring_params params;
+    memset(&params, 0, sizeof(params));
+#ifdef IORING_SETUP_COOP_TASKRUN
+    params.flags = IORING_SETUP_COOP_TASKRUN;
+#endif
+    if (io_uring_queue_init_params(64, &ring, &params) != 0 &&
+        io_uring_queue_init(64, &ring, 0) != 0) {
+        free(slab); return -1;
+    }
+    struct iovec iov = { .iov_base = slab, .iov_len = (size_t)nSlots * slotBytes };
+    if (io_uring_register_buffers(&ring, &iov, 1) != 0) {
+        io_uring_queue_exit(&ring); free(slab); return -1;
+    }
+    int regFds[1] = { fdDir };
+    bool fixedFile = (io_uring_register_files(&ring, regFds, 1) == 0);
+
+    uint64_t t0 = nowMonoNs();
+    uint64_t nextPage = 0, totalPages = meta->hdr.nPages;
+    uint64_t slotPage[16] = {0};
+    uint32_t slotCnt[16]  = {0};
+    uint8_t  slotBusy[16] = {0};
+    uint32_t inflightIo = 0;
+    uint32_t curStg = 0;
+    int inflightVk = -1;
+    int err = 0;
+
+    while (!err && (nextPage < totalPages || inflightIo > 0)) {
+        uint32_t prepped = 0;
+        for (uint32_t s = 0; s < nSlots && nextPage < totalPages; s++) {
+            if (slotBusy[s]) continue;
+            struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+            if (!sqe) break;
+            uint64_t rem = totalPages - nextPage;
+            uint32_t cnt = (rem > P4_SLOT_PAGES) ? P4_SLOT_PAGES : (uint32_t)rem;
+            uint8_t *dst = (uint8_t *)slab + (size_t)s * slotBytes;
+            io_uring_prep_read_fixed(sqe, fixedFile ? 0 : fdDir, dst,
+                                     cnt * VELA_PAGE_BYTES, (off_t)(nextPage * VELA_PAGE_BYTES), 0);
+            if (fixedFile) sqe->flags |= IOSQE_FIXED_FILE;
+            io_uring_sqe_set_data64(sqe, s);
+            slotBusy[s] = 1;
+            slotPage[s] = nextPage;
+            slotCnt[s]  = cnt;
+            nextPage   += cnt;
+            prepped++;
+        }
+        if (prepped > 0) {
+            int sub = io_uring_submit(&ring);
+            if (sub < (int)prepped) { err = 1; break; }
+            inflightIo += (uint32_t)sub;
+        }
+        if (inflightIo > 0) {
+            struct io_uring_cqe *cqe = NULL;
+            if (io_uring_wait_cqe(&ring, &cqe) < 0 || !cqe) { err = 1; break; }
+            uint32_t s = (uint32_t)io_uring_cqe_get_data64(cqe);
+            int32_t res = cqe->res;
+            io_uring_cqe_seen(&ring, cqe);
+            inflightIo--;
+            if (s >= nSlots || res != (int32_t)(slotCnt[s] * VELA_PAGE_BYTES)) { err = 1; break; }
+
+            if (inflightVk == (int)curStg) {
+                if (velaVkWaitStagingMerge(vk, (uint32_t)inflightVk, meta->hdr.nVecs, outTopK) != 0) { err = 1; break; }
+                inflightVk = -1;
+            }
+            /* Unavoidable staging copy: host bounce buffer -> Vulkan staging buffer */
+            memcpy(stgMap[curStg], (uint8_t *)slab + (size_t)s * slotBytes, (size_t)slotCnt[s] * VELA_PAGE_BYTES);
+            uint64_t bDoc = slotPage[s] * (uint64_t)meta->hdr.vecsPerPage;
+            uint32_t pCnt = slotCnt[s];
+            slotBusy[s] = 0;
+
+            if (velaVkSubmitStaging(vk, curStg, meta->hdr.fmt, meta->hdr.dim, &stgBuf[curStg], bDoc, pCnt) != 0) {
+                err = 1; break;
+            }
+            if (inflightVk >= 0) {
+                if (velaVkWaitStagingMerge(vk, (uint32_t)inflightVk, meta->hdr.nVecs, outTopK) != 0) { err = 1; break; }
+            }
+            inflightVk = (int)curStg;
+            curStg ^= 1u;
+        }
+    }
+    if (inflightVk >= 0) {
+        if (!err && velaVkWaitStagingMerge(vk, (uint32_t)inflightVk, meta->hdr.nVecs, outTopK) != 0) err = 1;
+    }
+    if (err) velaVkDrainAbort(vk, NULL);
+    while (inflightIo > 0) {
+        struct io_uring_cqe *cqe = NULL;
+        if (io_uring_wait_cqe(&ring, &cqe) < 0 || !cqe) break;
+        io_uring_cqe_seen(&ring, cqe);
+        inflightIo--;
+    }
+    uint64_t t1 = nowMonoNs();
+
+    if (fixedFile) io_uring_unregister_files(&ring);
+    io_uring_unregister_buffers(&ring);
+    io_uring_queue_exit(&ring);
+    free(slab);
+    if (err) return -1;
+    *outMs = (double)(t1 - t0) * 1e-6;
+    return 0;
+}
+
 typedef struct {
     VelaScx    *scx;
     bool        favorVerifiers; /* false for A4a BWLOCK++, true for A4b & A5 */
@@ -293,7 +409,8 @@ static void onPipeEnter(uint32_t tid, int role, void *ctx) {
     ScxHookCtx *hc = (ScxHookCtx *)ctx;
     if (!hc || !hc->scx) return;
     if (role == 2 && !hc->favorVerifiers) return;
-    if (velaScxFavorTid(hc->scx, tid) != 0 && hc->errCnt) {
+    uint8_t bpfRole = (role == 2) ? VELA_ROLE_VERIFY : VELA_ROLE_CRIT;
+    if (velaScxFavorTidRole(hc->scx, tid, bpfRole) != 0 && hc->errCnt) {
         atomic_fetch_add_explicit(hc->errCnt, 1, memory_order_relaxed);
     }
 }
@@ -533,7 +650,7 @@ int main(void) {
         }
         calibHot = stCal.calibHotEwma;
         calibHog = stCal.calibHogEwma;
-        hogThresh = (calibHot * 4ULL + calibHog) / 4ULL;
+        hogThresh = (calibHot * 2ULL + calibHog) / 3ULL;
         if (hogThresh <= calibHot * 2ULL) hogThresh = calibHot * 4ULL + 100ULL;
         if (velaScxSetThresh(&scx, hogThresh) != 0) goto cleanup;
         printf("[PASS] Live PMU calibration: cacheHot=%llu/ms vs STREAM hog=%llu/ms -> thresh=%llu/ms\n",
@@ -567,10 +684,10 @@ int main(void) {
 
     for (int r = 0; r < P4_ROUNDS; r++) {
         for (int k = 0; k < P4_ARMS; k++) {
-            int arm = (r + k) % P4_ARMS; /* 0=A1, 1=A2, 2=A3, 3=A4a, 4=A4b, 5=A5 */
-            bool useScx = (arm >= 3);
-            bool blanket = (arm == 3 || arm == 4);
-            bool favVer  = (arm == 4 || arm == 5);
+            int arm = (r + k) % P4_ARMS; /* 0=A1, 1=A1b, 2=A2, 3=A3, 4=A4a, 5=A4b, 6=A5 */
+            bool useScx = (arm >= 4);
+            bool blanket = (arm == 4 || arm == 5);
+            bool favVer  = (arm == 5 || arm == 6);
             ScxHookCtx hCtx = { .scx = &scx, .favorVerifiers = favVer, .errCnt = &hookErrCnt };
             VelaPipeHooks hooks = { .onThreadEnter = onPipeEnter, .onThreadExit = onPipeExit, .ctx = &hCtx };
 
@@ -588,8 +705,10 @@ int main(void) {
             if (arm == 0) {
                 if (runA1PosixPipe(&vk, fdBuf, &meta, queries, P4_QUERIES, stgBuf, stgMap, got, &warmMs) != 0) goto cleanup;
             } else if (arm == 1) {
-                if (velaPipeScanRerankEx(&vk, &ring, fdDir, &meta, queries, P4_QUERIES, P4_TOPK, 4, false, NULL, got, &pst) != 0) goto cleanup;
+                if (runA1bUringStaging(&vk, fdDir, &meta, queries, P4_QUERIES, stgBuf, stgMap, got, &warmMs) != 0) goto cleanup;
             } else if (arm == 2) {
+                if (velaPipeScanRerankEx(&vk, &ring, fdDir, &meta, queries, P4_QUERIES, P4_TOPK, 4, false, NULL, got, &pst) != 0) goto cleanup;
+            } else if (arm == 3) {
                 if (velaPipeScanRerankEx(&vk, &ring, fdDir, &meta, queries, P4_QUERIES, P4_TOPK, 4, true, NULL, got, &pst) != 0) goto cleanup;
             } else {
                 if (velaPipeScanRerankEx(&vk, &ring, fdDir, &meta, queries, P4_QUERIES, P4_TOPK, 4, true, &hooks, got, &pst) != 0) goto cleanup;
@@ -606,9 +725,11 @@ int main(void) {
             if (arm == 0) {
                 if (runA1PosixPipe(&vk, fdBuf, &meta, queries, P4_QUERIES, stgBuf, stgMap, got, &armMs[arm][r]) != 0) goto cleanup;
             } else if (arm == 1) {
+                if (runA1bUringStaging(&vk, fdDir, &meta, queries, P4_QUERIES, stgBuf, stgMap, got, &armMs[arm][r]) != 0) goto cleanup;
+            } else if (arm == 2) {
                 if (velaPipeScanRerankEx(&vk, &ring, fdDir, &meta, queries, P4_QUERIES, P4_TOPK, 4, false, NULL, got, &pst) != 0) goto cleanup;
                 armMs[arm][r] = pst.elapsedMs;
-            } else if (arm == 2) {
+            } else if (arm == 3) {
                 if (velaPipeScanRerankEx(&vk, &ring, fdDir, &meta, queries, P4_QUERIES, P4_TOPK, 4, true, NULL, got, &pst) != 0) goto cleanup;
                 armMs[arm][r] = pst.elapsedMs;
             } else {
@@ -656,59 +777,66 @@ int main(void) {
         if (summarizeArm(armMs[a], P4_ROUNDS, armRaplUj[a], armHogBytes[a], armHotOps[a], armSec[a], &sum[a]) != 0) goto cleanup;
     }
 
-    /* Contemporaneous matched-round paired percentage drops for A5 vs A1, A3, A4a */
-    double dA1[P4_ROUNDS], dA3[P4_ROUNDS], dA4a[P4_ROUNDS], dA4b[P4_ROUNDS];
+    /* Contemporaneous matched-round paired percentage drops for A5 vs A1, A1b, A3, A4a, A4b + pure udmabuf A2 vs A1b */
+    double dA1[P4_ROUNDS], dA1b[P4_ROUNDS], dA2vsA1b[P4_ROUNDS], dA3[P4_ROUNDS], dA4a[P4_ROUNDS], dA4b[P4_ROUNDS];
     for (int r = 0; r < P4_ROUNDS; r++) {
-        dA1[r]  = (1.0 - armMs[5][r] / armMs[0][r]) * 100.0;
-        dA3[r]  = (1.0 - armMs[5][r] / armMs[2][r]) * 100.0;
-        dA4a[r] = (1.0 - armMs[5][r] / armMs[3][r]) * 100.0;
-        dA4b[r] = (1.0 - armMs[5][r] / armMs[4][r]) * 100.0;
+        dA1[r]      = (1.0 - armMs[6][r] / armMs[0][r]) * 100.0;
+        dA1b[r]     = (1.0 - armMs[6][r] / armMs[1][r]) * 100.0;
+        dA2vsA1b[r] = (1.0 - armMs[2][r] / armMs[1][r]) * 100.0;
+        dA3[r]      = (1.0 - armMs[6][r] / armMs[3][r]) * 100.0;
+        dA4a[r]     = (1.0 - armMs[6][r] / armMs[4][r]) * 100.0;
+        dA4b[r]     = (1.0 - armMs[6][r] / armMs[5][r]) * 100.0;
     }
-    StatSummary stDA1, stDA3, stDA4a, stDA4b;
-    if (studentCi95(dA1,  P4_ROUNDS, &stDA1,  P4_TCRIT_9) != 0 ||
-        studentCi95(dA3,  P4_ROUNDS, &stDA3,  P4_TCRIT_9) != 0 ||
-        studentCi95(dA4a, P4_ROUNDS, &stDA4a, P4_TCRIT_9) != 0 ||
-        studentCi95(dA4b, P4_ROUNDS, &stDA4b, P4_TCRIT_9) != 0) goto cleanup;
+    StatSummary stDA1, stDA1b, stDA2vsA1b, stDA3, stDA4a, stDA4b;
+    if (studentCi95(dA1,      P4_ROUNDS, &stDA1,      P4_TCRIT_9) != 0 ||
+        studentCi95(dA1b,     P4_ROUNDS, &stDA1b,     P4_TCRIT_9) != 0 ||
+        studentCi95(dA2vsA1b, P4_ROUNDS, &stDA2vsA1b, P4_TCRIT_9) != 0 ||
+        studentCi95(dA3,      P4_ROUNDS, &stDA3,      P4_TCRIT_9) != 0 ||
+        studentCi95(dA4a,     P4_ROUNDS, &stDA4a,     P4_TCRIT_9) != 0 ||
+        studentCi95(dA4b,     P4_ROUNDS, &stDA4b,     P4_TCRIT_9) != 0) goto cleanup;
 
-    double hotRetainA4bPct = (sum[4].hotMops / sum[2].hotMops) * 100.0;
-    double hotRetainA5Pct  = (sum[5].hotMops / sum[2].hotMops) * 100.0;
+    double hotRetainA4bPct = (sum[5].hotMops / sum[3].hotMops) * 100.0;
+    double hotRetainA5Pct  = (sum[6].hotMops / sum[3].hotMops) * 100.0;
 
     int raplAllPos = 1;
     for (int a = 0; a < P4_ARMS; a++) if (sum[a].mjPerQuery <= 0.0) raplAllPos = 0;
 
     int passAll = (exactTotal == P4_ARMS * P4_ROUNDS && ivfReplayOk == 1 &&
                    atomic_load(&hookErrCnt) == 0 && raplAllPos == 1 &&
-                   scxCleanExits[3] == P4_ROUNDS && scxCleanExits[4] == P4_ROUNDS && scxCleanExits[5] == P4_ROUNDS &&
-                   scxMuxDrops[3] == 0 && scxMuxDrops[4] == 0 && scxMuxDrops[5] == 0 &&
-                   scxTimerFails[3] == 0 && scxTimerFails[4] == 0 && scxTimerFails[5] == 0 &&
-                   scxThrottles[5] > 0 &&
-                   stDA1.ciLo > 0.0 && stDA3.ciLo > 0.0 && stDA4a.ciLo > 0.0 &&
-                   sum[5].hotMops > sum[4].hotMops * 1.25);
+                   scxCleanExits[4] == P4_ROUNDS && scxCleanExits[5] == P4_ROUNDS && scxCleanExits[6] == P4_ROUNDS &&
+                   scxMuxDrops[4] == 0 && scxMuxDrops[5] == 0 && scxMuxDrops[6] == 0 &&
+                   scxTimerFails[4] == 0 && scxTimerFails[5] == 0 && scxTimerFails[6] == 0 &&
+                   scxThrottles[6] > 0 &&
+                   stDA1.ciLo > 0.0 && stDA1b.ciLo > 0.0 && stDA3.ciLo > 0.0 && stDA4a.ciLo > 0.0 &&
+                   sum[6].hotMops > sum[5].hotMops * 1.25);
 
     const char *names[P4_ARMS] = {
         "A1  POSIX-pipe+Vk + EEVDF   ",
+        "A1b io_uring+Stg  + EEVDF   ",
         "A2  udmabuf unver + EEVDF   ",
         "A3  udmabuf+SHANI + EEVDF   ",
         "A4a BWLOCK++ blanket        ",
-        "A4b Blanket + verif favored ",
+        "A4b Blanket + verif(NORM)   ",
         "A5  Full Vela-UMA (PMU scx) "
     };
-    printf("\n=== Phase 4 6-Arm Interleaved Ablation Under 2T STREAM + 64 KiB Bystander (1M INT4, Q=%d, N=%d rounds) ===\n",
+    printf("\n=== Phase 4 7-Arm Interleaved Ablation Under 2T STREAM + 64 KiB Bystander (1M INT4, Q=%d, N=%d rounds) ===\n",
            P4_QUERIES, P4_ROUNDS);
     for (int a = 0; a < P4_ARMS; a++) {
         printf("%s: mean=%6.2f ms [%6.2f, %6.2f] | p50=%6.2f p95=%6.2f max=%6.2f | QPS=%5.1f | RAPL=%5.1f mJ/q | hot=%5.1f Mops/s | hog=%5.2f GB/s\n",
                names[a], sum[a].meanMs, sum[a].ciLo, sum[a].ciHi,
                sum[a].p50Ms, sum[a].p95Ms, sum[a].maxMs, sum[a].qps, sum[a].mjPerQuery, sum[a].hotMops, sum[a].hogGbS);
     }
-    printf("Matched-Round Paired A5 Drop (95%% CI): vs A1=%+.1f%% [%+.1f, %+.1f] | vs A3=%+.1f%% [%+.1f, %+.1f] | vs A4a=%+.1f%% [%+.1f, %+.1f] | vs A4b=%+.1f%% [%+.1f, %+.1f]\n",
-           stDA1.mean, stDA1.ciLo, stDA1.ciHi, stDA3.mean, stDA3.ciLo, stDA3.ciHi,
-           stDA4a.mean, stDA4a.ciLo, stDA4a.ciHi, stDA4b.mean, stDA4b.ciLo, stDA4b.ciHi);
+    printf("Matched-Round Paired A5 Drop (95%% CI): vs A1=%+.1f%% [%+.1f, %+.1f] | vs A1b=%+.1f%% [%+.1f, %+.1f] | vs A3=%+.1f%% [%+.1f, %+.1f] | vs A4a=%+.1f%% [%+.1f, %+.1f]\n",
+           stDA1.mean, stDA1.ciLo, stDA1.ciHi, stDA1b.mean, stDA1b.ciLo, stDA1b.ciHi,
+           stDA3.mean, stDA3.ciLo, stDA3.ciHi, stDA4a.mean, stDA4a.ciLo, stDA4a.ciHi);
+    printf("Pure Zero-Copy Isolation (A2 vs A1b) : %+.1f%% [%+.1f, %+.1f] | A5 vs A4b=%+.1f%% [%+.1f, %+.1f]\n",
+           stDA2vsA1b.mean, stDA2vsA1b.ciLo, stDA2vsA1b.ciHi, stDA4b.mean, stDA4b.ciLo, stDA4b.ciHi);
     printf("PMU Bystander Isolation (vs A3 hot)  : A4b blanket=%.1f%% vs A5 PMU scxVela=%.1f%% (%.2fx higher bystander throughput)\n",
-           hotRetainA4bPct, hotRetainA5Pct, sum[5].hotMops / (sum[4].hotMops > 1e-6 ? sum[4].hotMops : 1e-6));
+           hotRetainA4bPct, hotRetainA5Pct, sum[6].hotMops / (sum[5].hotMops > 1e-6 ? sum[5].hotMops : 1e-6));
     printf("Integrity & Cumulative SCX Health    : exact=%d/%d | IVF=%d/1 | hookErr=%d | cleanExits(A4a/A4b/A5)=%d/%d/%d of %d | A5 throttles=%llu mux=%llu tfail=%llu\n",
            exactTotal, P4_ARMS * P4_ROUNDS, ivfReplayOk, atomic_load(&hookErrCnt),
-           scxCleanExits[3], scxCleanExits[4], scxCleanExits[5], P4_ROUNDS,
-           (unsigned long long)scxThrottles[5], (unsigned long long)scxMuxDrops[5], (unsigned long long)scxTimerFails[5]);
+           scxCleanExits[4], scxCleanExits[5], scxCleanExits[6], P4_ROUNDS,
+           (unsigned long long)scxThrottles[6], (unsigned long long)scxMuxDrops[6], (unsigned long long)scxTimerFails[6]);
     printf("\n[%s] Phase 4: %s\n", passAll ? "PASS" : "FAIL",
            passAll ? "Full Vela-UMA (A5) beats A1/A3/A4a on latency and beats A4b on cache-hot bystander isolation (100% exact)"
                    : "Phase 4 ablation criteria not met");
@@ -722,18 +850,21 @@ int main(void) {
         "  \"topology\": \"%s\",\n"
         "  \"raplZone\": \"%s\",\n"
         "  \"gov\": \"%s\", \"dpm\": \"%s\",\n"
-        "  \"design\": \"interleaved_rotated_6x10_under_2T_STREAM_plus_64KiB_hot\",\n"
+        "  \"design\": \"interleaved_rotated_7x10_under_2T_STREAM_plus_64KiB_hot\",\n"
         "  \"rounds\": %d, \"tCrit95\": %.6f,\n"
         "  \"nVecs\": %d, \"nQueries\": %d, \"topK\": %d,\n"
         "  \"calibHotMissPerMs\": %llu, \"calibHogMissPerMs\": %llu, \"hogThreshMissPerMs\": %llu,\n"
         "  \"ivfBuckets\": %u, \"ivfRamKiB\": %.2f, \"ivfBuildMs\": %.2f, \"ivfSelectMs\": %.3f, \"ivfCandPages\": %u, \"ivfOfflineReplayOk\": %d, \"ivfReplayMs\": %.3f,\n"
         "  \"A1_posixPipeEevdf\":     { \"meanMs\": %.3f, \"ciLo\": %.3f, \"ciHi\": %.3f, \"p50Ms\": %.3f, \"p95Ms\": %.3f, \"maxMs\": %.3f, \"qps\": %.2f, \"raplPkgMjPerQuery\": %.2f, \"hotMops\": %.2f, \"hogGbS\": %.3f },\n"
+        "  \"A1b_uringStagingEevdf\": { \"meanMs\": %.3f, \"ciLo\": %.3f, \"ciHi\": %.3f, \"p50Ms\": %.3f, \"p95Ms\": %.3f, \"maxMs\": %.3f, \"qps\": %.2f, \"raplPkgMjPerQuery\": %.2f, \"hotMops\": %.2f, \"hogGbS\": %.3f },\n"
         "  \"A2_udmabufUnverEevdf\":  { \"meanMs\": %.3f, \"ciLo\": %.3f, \"ciHi\": %.3f, \"p50Ms\": %.3f, \"p95Ms\": %.3f, \"maxMs\": %.3f, \"qps\": %.2f, \"raplPkgMjPerQuery\": %.2f, \"hotMops\": %.2f, \"hogGbS\": %.3f },\n"
         "  \"A3_udmabufShaNiEevdf\":  { \"meanMs\": %.3f, \"ciLo\": %.3f, \"ciHi\": %.3f, \"p50Ms\": %.3f, \"p95Ms\": %.3f, \"maxMs\": %.3f, \"qps\": %.2f, \"raplPkgMjPerQuery\": %.2f, \"hotMops\": %.2f, \"hogGbS\": %.3f },\n"
         "  \"A4a_bwlockBlanket\":     { \"meanMs\": %.3f, \"ciLo\": %.3f, \"ciHi\": %.3f, \"p50Ms\": %.3f, \"p95Ms\": %.3f, \"maxMs\": %.3f, \"qps\": %.2f, \"raplPkgMjPerQuery\": %.2f, \"hotMops\": %.2f, \"hogGbS\": %.3f, \"cumThrottles\": %llu, \"cleanExits\": %d },\n"
         "  \"A4b_blanketFavVerif\":   { \"meanMs\": %.3f, \"ciLo\": %.3f, \"ciHi\": %.3f, \"p50Ms\": %.3f, \"p95Ms\": %.3f, \"maxMs\": %.3f, \"qps\": %.2f, \"raplPkgMjPerQuery\": %.2f, \"hotMops\": %.2f, \"hogGbS\": %.3f, \"cumThrottles\": %llu, \"cleanExits\": %d },\n"
         "  \"A5_velaUmaFullPmuScx\":  { \"meanMs\": %.3f, \"ciLo\": %.3f, \"ciHi\": %.3f, \"p50Ms\": %.3f, \"p95Ms\": %.3f, \"maxMs\": %.3f, \"qps\": %.2f, \"raplPkgMjPerQuery\": %.2f, \"hotMops\": %.2f, \"hogGbS\": %.3f, \"cumThrottles\": %llu, \"cleanExits\": %d },\n"
         "  \"pairedA5DropVsA1Pct\": %.2f, \"pairedA5DropVsA1CiLo\": %.2f, \"pairedA5DropVsA1CiHi\": %.2f,\n"
+        "  \"pairedA5DropVsA1bPct\": %.2f, \"pairedA5DropVsA1bCiLo\": %.2f, \"pairedA5DropVsA1bCiHi\": %.2f,\n"
+        "  \"pairedA2DropVsA1bPct\": %.2f, \"pairedA2DropVsA1bCiLo\": %.2f, \"pairedA2DropVsA1bCiHi\": %.2f,\n"
         "  \"pairedA5DropVsA3Pct\": %.2f, \"pairedA5DropVsA3CiLo\": %.2f, \"pairedA5DropVsA3CiHi\": %.2f,\n"
         "  \"pairedA5DropVsA4aPct\": %.2f, \"pairedA5DropVsA4aCiLo\": %.2f, \"pairedA5DropVsA4aCiHi\": %.2f,\n"
         "  \"pairedA5DropVsA4bPct\": %.2f, \"pairedA5DropVsA4bCiLo\": %.2f, \"pairedA5DropVsA4bCiHi\": %.2f,\n"
@@ -748,18 +879,21 @@ int main(void) {
         sum[0].meanMs, sum[0].ciLo, sum[0].ciHi, sum[0].p50Ms, sum[0].p95Ms, sum[0].maxMs, sum[0].qps, sum[0].mjPerQuery, sum[0].hotMops, sum[0].hogGbS,
         sum[1].meanMs, sum[1].ciLo, sum[1].ciHi, sum[1].p50Ms, sum[1].p95Ms, sum[1].maxMs, sum[1].qps, sum[1].mjPerQuery, sum[1].hotMops, sum[1].hogGbS,
         sum[2].meanMs, sum[2].ciLo, sum[2].ciHi, sum[2].p50Ms, sum[2].p95Ms, sum[2].maxMs, sum[2].qps, sum[2].mjPerQuery, sum[2].hotMops, sum[2].hogGbS,
-        sum[3].meanMs, sum[3].ciLo, sum[3].ciHi, sum[3].p50Ms, sum[3].p95Ms, sum[3].maxMs, sum[3].qps, sum[3].mjPerQuery, sum[3].hotMops, sum[3].hogGbS, (unsigned long long)scxThrottles[3], scxCleanExits[3],
+        sum[3].meanMs, sum[3].ciLo, sum[3].ciHi, sum[3].p50Ms, sum[3].p95Ms, sum[3].maxMs, sum[3].qps, sum[3].mjPerQuery, sum[3].hotMops, sum[3].hogGbS,
         sum[4].meanMs, sum[4].ciLo, sum[4].ciHi, sum[4].p50Ms, sum[4].p95Ms, sum[4].maxMs, sum[4].qps, sum[4].mjPerQuery, sum[4].hotMops, sum[4].hogGbS, (unsigned long long)scxThrottles[4], scxCleanExits[4],
         sum[5].meanMs, sum[5].ciLo, sum[5].ciHi, sum[5].p50Ms, sum[5].p95Ms, sum[5].maxMs, sum[5].qps, sum[5].mjPerQuery, sum[5].hotMops, sum[5].hogGbS, (unsigned long long)scxThrottles[5], scxCleanExits[5],
+        sum[6].meanMs, sum[6].ciLo, sum[6].ciHi, sum[6].p50Ms, sum[6].p95Ms, sum[6].maxMs, sum[6].qps, sum[6].mjPerQuery, sum[6].hotMops, sum[6].hogGbS, (unsigned long long)scxThrottles[6], scxCleanExits[6],
         stDA1.mean, stDA1.ciLo, stDA1.ciHi,
+        stDA1b.mean, stDA1b.ciLo, stDA1b.ciHi,
+        stDA2vsA1b.mean, stDA2vsA1b.ciLo, stDA2vsA1b.ciHi,
         stDA3.mean, stDA3.ciLo, stDA3.ciHi,
         stDA4a.mean, stDA4a.ciLo, stDA4a.ciHi,
         stDA4b.mean, stDA4b.ciLo, stDA4b.ciHi,
         hotRetainA4bPct, hotRetainA5Pct,
         exactTotal, P4_ARMS * P4_ROUNDS,
         atomic_load(&hookErrCnt),
-        (unsigned long long)(scxMuxDrops[3] + scxMuxDrops[4] + scxMuxDrops[5]),
-        (unsigned long long)(scxTimerFails[3] + scxTimerFails[4] + scxTimerFails[5]),
+        (unsigned long long)(scxMuxDrops[4] + scxMuxDrops[5] + scxMuxDrops[6]),
+        (unsigned long long)(scxTimerFails[4] + scxTimerFails[5] + scxTimerFails[6]),
         passAll ? "PASS" : "FAIL");
     int fc = fclose(jf);
     if (wr < 0 || fc != 0) goto cleanup;

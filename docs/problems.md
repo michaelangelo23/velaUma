@@ -20,3 +20,13 @@
 ## 5. `G3` RADV 25.0.7 `DEVICE_LOCAL` vs `GTT_WC` Label Mismatch -- `[RESOLVED]`
 - **Symptom:** On Mesa 25.0.7 RADV, `DEVICE_LOCAL` maps to the `256 MiB` UMA VRAM carve-out, while USWC is `GTT_WC` (`HOST_VISIBLE | HOST_COHERENT`, non-`HOST_CACHED`).
 - **Measured Resolution (`Gate G3`, `results/gateG3SnoopBw.json`):** Benchmarked all 4 paths separately (`DEV_LOCAL` `36.34`, `GTT_WC` `34.79`, `udmabuf` `34.17`, `hostPtr` `33.97 GB/s`); `udmabuf` achieves `98.18%` clean-snoop parity while avoiding the `>400x` USWC CPU-read cliff.
+
+## 6. Un-Whitelisted `hotTid` Throughput Drop on SMT Sibling Core (`Gate G5 v2`) -- `[RESOLVED in v2.0]`
+- **Symptom:** Removing `hotTid` from `favoredPidMap` in `gateG5Scx.c` initially caused the un-whitelisted `64 KiB` cache-hot bystander on `cpu1` (SMT sibling of `hog0` on `cpu0`, sharing L1D/L2/L3) to drop to `63???74%` of EEVDF throughput (and `39%` at higher threshold).
+- **Root Cause:** Two distinct bugs exposed by removing the whitelist: (1) `scxVela_enqueue` inserted `VELA_DSQ_NORM` tasks with a tiny `1 ms` slice and no `kickAllCpus(SCX_KICK_IDLE)`, starving idle CPUs waiting on `VELA_DSQ_NORM`, and (2) `hog0` streaming on `cpu0` evicted Core 0's shared `512 KiB` L2, lifting `hot`'s cache-miss floor from `~95/ms` to `~4,238/ms` while 2T contested hogs drop to `~10???13k/ms`.
+- **Measured Resolution (`Gate G5 v2` & `Phase 4 v2`):** Added `kickAllCpus(SCX_KICK_IDLE)` for `VELA_DSQ_NORM` + `4 ms` normal slice + `calSleepMs = 1` on `calHog` + `thresh = (2*calibHot + calibHog) / 3` (`~7???9k/ms`). Un-whitelisted bystander retention jumped to **`107.24%`** in `gateG5Scx` (`760.88` vs `709.54 Mops/s`, GPU `+42.61%`) and **`732.00 Mops/s`** (`100.7%` of `A1`, `4.57x` vs `A4b`) in 7-arm `benchPhase4Ablate`.
+
+## 7. Signed Symmetric `INT4` Precision on Non-Negative `SIFT-1M` vs Zero-Centered `nomic-embed` -- `[RESOLVED in v2.0]`
+- **Symptom:** Real `SIFT-1M` (`[0..218]` non-negative descriptors) achieved `88.6%` Recall@10 in `INT8` (`nProbe=32`) but only `31.5%` in signed symmetric `INT4`.
+- **Root Cause:** Non-negative SIFT histograms occupy only `[0..+7]` (`3` bits = `8` quantization levels) in signed two's-complement `INT4` (`[-8..+7]`), whereas zero-centered neural embeddings (`nomic-embed-text-v1.5`, `[-1, +1]`) utilize all `16` signed `INT4` levels cleanly.
+- **Measured Resolution (`results/v2Sift1m.json` & `results/v2NomicBench.json`):** Documented honestly and verified both formats natively: use `--fmt int8` for non-negative SIFT-like descriptors (**`88.2???88.6%`** Recall@10 in `18.6???35.7 ms`) and `--fmt int4` or `--fmt int8` for signed neural embeddings like `nomic-embed` `768-d` (**`92.0%`** `INT4` Overlap@10 vs `INT8` full, `10/10` top-1, `3.74 ms` Vega 3 rerank).

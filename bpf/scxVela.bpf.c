@@ -4,18 +4,20 @@
 #include <bpf/bpf_core_read.h>
 #include "velaBpfShared.h"
 
-#define PF_IO_WORKER_BIT   0x00000010u
-#define PF_WQ_WORKER_BIT   0x00000020u
-#define PF_KTHREAD_BIT     0x00200000u
-#define PF_EXEMPT_MASK     (PF_IO_WORKER_BIT | PF_WQ_WORKER_BIT | PF_KTHREAD_BIT)
+#define PF_IO_WORKER_BIT      0x00000010u
+#define PF_WQ_WORKER_BIT      0x00000020u
+#define PF_KTHREAD_BIT        0x00200000u
+#define PF_EXEMPT_MASK        (PF_IO_WORKER_BIT | PF_WQ_WORKER_BIT | PF_KTHREAD_BIT)
 
-#define VELA_SLICE_FAST_NS  2000000ULL
-#define VELA_SLICE_NORM_NS  1000000ULL
-#define VELA_SLICE_HOG_NS    250000ULL
-#define VELA_HOG_PAUSE_NS  2000000ULL
-#define VELA_INFLIGHT_TTL  50000000ULL
-#define READ_ONCE(x)       (*(volatile typeof(x) *)&(x))
-#define WRITE_ONCE(x, v)   (*(volatile typeof(x) *)&(x) = (v))
+#define VELA_SLICE_FAST_NS    2000000ULL
+#define VELA_SLICE_NORM_NS    4000000ULL
+#define VELA_SLICE_HOG_NS      250000ULL
+#define VELA_HOG_PAUSE_NS     2000000ULL
+#define VELA_INFLIGHT_TTL    50000000ULL
+#define VELA_FAST_STREAK_MAX  4u
+
+#define READ_ONCE(x)          (*(volatile typeof(x) *)&(x))
+#define WRITE_ONCE(x, v)      (*(volatile typeof(x) *)&(x) = (v))
 
 char LICENSE[] SEC("license") = "GPL";
 
@@ -56,15 +58,22 @@ struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 1024);
     __type(key, u32);
-    __type(value, u8);
+    __type(value, u8); /* VELA_ROLE_CRIT or VELA_ROLE_VERIFY */
 } favoredPidMap SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);
     __type(key, u32);
-    __type(value, VelaStats);
-} statsMap SEC(".maps");
+    __type(value, VelaGlobalState);
+} stateMap SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, u32);
+    __type(value, VelaCpuStats);
+} cpuStatsMap SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -105,9 +114,14 @@ struct {
     __type(value, struct CpuPmuPrev);
 } cpuPmuPrevMap SEC(".maps");
 
-static __always_inline VelaStats *getStats(void) {
+static __always_inline VelaGlobalState *getState(void) {
     u32 zero = 0;
-    return bpf_map_lookup_elem(&statsMap, &zero);
+    return bpf_map_lookup_elem(&stateMap, &zero);
+}
+
+static __always_inline VelaCpuStats *getCpuStats(void) {
+    u32 zero = 0;
+    return bpf_map_lookup_elem(&cpuStatsMap, &zero);
 }
 
 static __always_inline VelaConfig *getCfg(void) {
@@ -134,8 +148,8 @@ static int hogTimerCb(void *map, int *key, struct HogGate *gate) {
     u64 now = bpf_ktime_get_ns();
     WRITE_ONCE(gate->allowUntilNs, now + VELA_SLICE_HOG_NS);
     WRITE_ONCE(gate->timerArmed, 0);
-    VelaStats *st = getStats();
-    if (st) __sync_fetch_and_add(&st->timerFireCnt, 1);
+    VelaCpuStats *cs = getCpuStats();
+    if (cs) cs->timerFireCnt++;
     kickAllCpus(SCX_KICK_IDLE);
     return 0;
 }
@@ -145,18 +159,18 @@ static __always_inline void armHogTimer(struct HogGate *gate) {
     if (__sync_val_compare_and_swap(&gate->timerArmed, 0, 1) == 0) {
         if (bpf_timer_start(&gate->timer, VELA_HOG_PAUSE_NS, 0) != 0) {
             WRITE_ONCE(gate->timerArmed, 0);
-            VelaStats *st = getStats();
-            if (st) __sync_fetch_and_add(&st->timerFailCnt, 1);
+            VelaCpuStats *cs = getCpuStats();
+            if (cs) cs->timerFailCnt++;
         }
     }
 }
 
-static __always_inline void emitEvt(VelaStats *st, u32 type, u64 ts, u64 aux) {
+static __always_inline void emitEvt(VelaCpuStats *cs, u32 type, u64 ts, u64 aux) {
     VelaConfig *cfg = getCfg();
     if (cfg && READ_ONCE(cfg->quietRing)) return;
     VelaEvent *e = bpf_ringbuf_reserve(&evtRing, sizeof(*e), 0);
     if (!e) {
-        if (st) __sync_fetch_and_add(&st->ringbufDropCnt, 1);
+        if (cs) cs->ringbufDropCnt++;
         return;
     }
     e->tsNs = ts;
@@ -171,72 +185,61 @@ static __always_inline void emitEvt(VelaStats *st, u32 type, u64 ts, u64 aux) {
 SEC("tp_btf/drm_run_job")
 int BPF_PROG(onDrmRunJob, struct drm_sched_job *job, struct drm_sched_entity *entity) {
     u64 now = bpf_ktime_get_ns();
-    VelaStats *st = getStats();
+    VelaGlobalState *st = getState();
+    VelaCpuStats *cs = getCpuStats();
     struct HogGate *gate = getGate();
-    if (st) {
-        __sync_fetch_and_add(&st->drmRunCnt, 1);
-        WRITE_ONCE(st->tsRunNs, now);
-    }
-    if (gate) {
-        __sync_fetch_and_add(&gate->gpuInflight, 1);
-    }
-    emitEvt(st, VELA_EVT_DRM_RUN, now, (u64)job);
+    if (cs) cs->drmRunCnt++;
+    if (st) WRITE_ONCE(st->tsRunNs, now);
+    if (gate) __sync_fetch_and_add(&gate->gpuInflight, 1);
+    emitEvt(cs, VELA_EVT_DRM_RUN, now, (u64)job);
     return 0;
 }
 
 SEC("tp_btf/drm_sched_process_job")
 int BPF_PROG(onDrmProcJob, struct drm_sched_fence *fence) {
     u64 now = bpf_ktime_get_ns();
-    VelaStats *st = getStats();
+    VelaGlobalState *st = getState();
+    VelaCpuStats *cs = getCpuStats();
     struct HogGate *gate = getGate();
-    if (st) {
-        __sync_fetch_and_add(&st->drmProcCnt, 1);
-        WRITE_ONCE(st->tsDoneNs, now);
-    }
+    if (cs) cs->drmProcCnt++;
+    if (st) WRITE_ONCE(st->tsDoneNs, now);
     if (gate) {
         u64 old = 0;
         for (int i = 0; i < 8; i++) {
             u64 cur = READ_ONCE(gate->gpuInflight);
             if (cur == 0) break;
             u64 prev = __sync_val_compare_and_swap(&gate->gpuInflight, cur, cur - 1);
-            if (prev == cur) {
-                old = cur;
-                break;
-            }
+            if (prev == cur) { old = cur; break; }
         }
-        if (old == 1) {
-            kickAllCpus(SCX_KICK_IDLE);
-        }
+        if (old == 1) kickAllCpus(SCX_KICK_IDLE);
     }
-    emitEvt(st, VELA_EVT_DRM_PROC, now, (u64)fence);
+    emitEvt(cs, VELA_EVT_DRM_PROC, now, (u64)fence);
     return 0;
 }
 
 SEC("tp_btf/io_uring_complete")
 int BPF_PROG(onUringDone, struct io_ring_ctx *ringCtx, void *req, struct io_uring_cqe *cqe) {
     u64 now = bpf_ktime_get_ns();
-    VelaStats *st = getStats();
+    VelaGlobalState *st = getState();
+    VelaCpuStats *cs = getCpuStats();
     VelaConfig *cfg = getCfg();
     u32 tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
-    if (st) {
-        __sync_fetch_and_add(&st->uringDoneCnt, 1);
-        if (!cfg || cfg->targetTgid == 0 || tgid == cfg->targetTgid) {
-            WRITE_ONCE(st->tsIoNs, now);
-        }
+    if (cs) cs->uringDoneCnt++;
+    if (st && (!cfg || cfg->targetTgid == 0 || tgid == cfg->targetTgid)) {
+        WRITE_ONCE(st->tsIoNs, now);
     }
-    emitEvt(st, VELA_EVT_URING_DONE, now, (u64)req);
+    emitEvt(cs, VELA_EVT_URING_DONE, now, (u64)req);
     return 0;
 }
 
-/* PMU overflow handler: catches never-yielding CPU-bound STREAM hogs on consecutive same-task intervals. */
 SEC("perf_event")
 int onPmuOverflow(struct bpf_perf_event_data *ctx) {
     u64 now = bpf_ktime_get_ns();
     u32 zero = 0;
     struct CpuPmuPrev *pv = bpf_map_lookup_elem(&cpuPmuPrevMap, &zero);
     VelaConfig *cfg = getCfg();
-    VelaStats *st = getStats();
-    if (!pv || !cfg || !st || cfg->pmuSamplePeriod == 0) return 0;
+    VelaCpuStats *cs = getCpuStats();
+    if (!pv || !cfg || !cs || cfg->pmuSamplePeriod == 0) return 0;
 
     struct task_struct *curr = (struct task_struct *)bpf_get_current_task_btf();
     if (!curr || curr->pid == 0) return 0;
@@ -255,11 +258,17 @@ int onPmuOverflow(struct bpf_perf_event_data *ctx) {
     VelaTaskMeta *tm = bpf_task_storage_get(&taskMetaMap, curr, 0,
                                             BPF_LOCAL_STORAGE_GET_F_CREATE);
     if (tm) {
+        u64 ewma = (tm->sampleCnt == 0)
+            ? ratePerMs
+            : ((tm->missEwmaPerMs * 3ULL + ratePerMs) >> 2);
+        tm->missEwmaPerMs = ewma;
+        tm->sampleCnt++;
         WRITE_ONCE(tm->ovfRatePerMs, ratePerMs);
-        if (cfg->hogMissPerMsThresh > 0 && ratePerMs >= cfg->hogMissPerMsThresh) {
-            WRITE_ONCE(tm->isHog, 1);
+        if (cfg->hogMissPerMsThresh > 0) {
+            u8 hog = (ewma >= cfg->hogMissPerMsThresh) ? 1 : 0;
+            WRITE_ONCE(tm->isHog, hog);
         }
-        __sync_fetch_and_add(&st->pmuOvfSampleCnt, 1);
+        cs->pmuOvfSampleCnt++;
     }
     return 0;
 }
@@ -269,21 +278,21 @@ int BPF_PROG(onSchedSwitch, bool preempt, struct task_struct *prev, struct task_
     u64 now = bpf_ktime_get_ns();
     u32 zero = 0;
     struct CpuPmuPrev *pv = bpf_map_lookup_elem(&cpuPmuPrevMap, &zero);
-    VelaStats *st = getStats();
+    VelaGlobalState *st = getState();
+    VelaCpuStats *cs = getCpuStats();
     VelaConfig *cfg = getCfg();
-    if (!pv || !st || !cfg) return 0;
+    if (!pv || !st || !cs || !cfg) return 0;
 
-    /* Reset same-task overflow streak on CPU context switch to avoid cross-task attribution. */
     pv->lastOvfNs  = 0;
     pv->lastOvfPid = 0;
 
     struct bpf_perf_event_value ev = {};
     if (bpf_perf_event_read_value(&pmuArray, BPF_F_CURRENT_CPU, &ev, sizeof(ev)) != 0) {
-        __sync_fetch_and_add(&st->pmuMuxDropCnt, 1);
+        cs->pmuMuxDropCnt++;
         return 0;
     }
 
-    if (pv->valid) {
+    if (pv->valid && prev && prev->pid != 0) {
         if (ev.running > pv->running && ev.enabled >= pv->enabled &&
             ev.counter >= pv->counter && now > pv->switchNs &&
             (ev.enabled - pv->enabled) == (ev.running - pv->running)) {
@@ -303,20 +312,20 @@ int BPF_PROG(onSchedSwitch, bool preempt, struct task_struct *prev, struct task_
                     u8 hog = (cfg->hogMissPerMsThresh > 0 &&
                               ewma >= cfg->hogMissPerMsThresh) ? 1 : 0;
                     WRITE_ONCE(tm->isHog, hog);
-                    __sync_fetch_and_add(&st->pmuSampleCnt, 1);
+                    cs->pmuSampleCnt++;
 
                     u32 pid = prev->pid;
                     if (cfg->calibHotTid && pid == cfg->calibHotTid) {
-                        st->calibHotEwma = ewma;
+                        WRITE_ONCE(st->calibHotEwma, ewma);
                         __sync_fetch_and_add(&st->calibHotSamples, 1);
                     } else if (cfg->calibHogTid && pid == cfg->calibHogTid) {
-                        st->calibHogEwma = ewma;
+                        WRITE_ONCE(st->calibHogEwma, ewma);
                         __sync_fetch_and_add(&st->calibHogSamples, 1);
                     }
                 }
             }
         } else {
-            __sync_fetch_and_add(&st->pmuMuxDropCnt, 1);
+            cs->pmuMuxDropCnt++;
         }
     }
 
@@ -328,21 +337,14 @@ int BPF_PROG(onSchedSwitch, bool preempt, struct task_struct *prev, struct task_
     return 0;
 }
 
-static __always_inline bool isSshdComm(struct task_struct *p) {
-    char c[5] = {};
-    BPF_CORE_READ_STR_INTO(&c, p, comm);
-    return (c[0] == 's' && c[1] == 's' && c[2] == 'h' && c[3] == 'd' && c[4] == '\0');
-}
-
-static __always_inline bool isFavoredTask(struct task_struct *p) {
-    if (isSshdComm(p)) return true;
+static __always_inline u8 getTaskRole(struct task_struct *p) {
     u32 tid = p->pid;
     u8 *v = bpf_map_lookup_elem(&favoredPidMap, &tid);
-    return (v && *v);
+    return v ? *v : VELA_ROLE_NONE;
 }
 
 static __always_inline bool isHogTask(struct task_struct *p) {
-    if ((p->flags & PF_EXEMPT_MASK) || isFavoredTask(p)) return false;
+    if ((p->flags & PF_EXEMPT_MASK) || getTaskRole(p) != VELA_ROLE_NONE) return false;
     VelaConfig *cfg = getCfg();
     if (cfg && READ_ONCE(cfg->blanketMode)) return true;
     VelaTaskMeta *tm = bpf_task_storage_get(&taskMetaMap, p, 0, 0);
@@ -350,7 +352,7 @@ static __always_inline bool isHogTask(struct task_struct *p) {
 }
 
 static __always_inline bool gpuBurstActive(u64 now) {
-    VelaStats *st = getStats();
+    VelaGlobalState *st = getState();
     VelaConfig *cfg = getCfg();
     struct HogGate *gate = getGate();
     if (!st || !cfg || !READ_ONCE(cfg->enableThrottle)) return false;
@@ -374,11 +376,15 @@ s32 BPF_PROG(scxVela_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_f
     u64 now = bpf_ktime_get_ns();
 
     if (isIdle && (!isHogTask(p) || !gpuBurstActive(now))) {
-        bool fav = ((p->flags & PF_EXEMPT_MASK) != 0) || isFavoredTask(p);
-        u64 slice = fav ? VELA_SLICE_FAST_NS : VELA_SLICE_NORM_NS;
+        u8 role = getTaskRole(p);
+        bool crit = ((p->flags & PF_EXEMPT_MASK) != 0) || (role == VELA_ROLE_CRIT);
+        u64 slice = crit ? VELA_SLICE_FAST_NS : VELA_SLICE_NORM_NS;
         scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, 0);
-        VelaStats *st = getStats();
-        if (st) __sync_fetch_and_add(&st->fastEnqCnt, 1);
+        VelaCpuStats *cs = getCpuStats();
+        if (cs) {
+            if (crit) cs->fastEnqCnt++;
+            else      cs->normEnqCnt++;
+        }
     }
     return cpu;
 }
@@ -386,53 +392,78 @@ s32 BPF_PROG(scxVela_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_f
 SEC("struct_ops/scxVela_enqueue")
 void BPF_PROG(scxVela_enqueue, struct task_struct *p, u64 enq_flags) {
     u64 now = bpf_ktime_get_ns();
-    VelaStats *st = getStats();
+    VelaCpuStats *cs = getCpuStats();
     struct HogGate *gate = getGate();
 
-    /* Per-CPU kernel/workqueue/io_uring threads stay on local DSQ with immediate priority. */
     if (p->flags & PF_EXEMPT_MASK) {
         scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, VELA_SLICE_FAST_NS, enq_flags | SCX_ENQ_PREEMPT);
-        if (st) __sync_fetch_and_add(&st->fastEnqCnt, 1);
+        if (cs) cs->fastEnqCnt++;
         return;
     }
 
-    /* Favored Vela pipeline + sshd tasks use work-conserving global VELA_DSQ_FAST across all free CPUs. */
-    if (isFavoredTask(p)) {
+    u8 role = getTaskRole(p);
+    if (role == VELA_ROLE_CRIT) {
         scx_bpf_dsq_insert(p, VELA_DSQ_FAST, VELA_SLICE_FAST_NS, enq_flags);
-        if (st) __sync_fetch_and_add(&st->fastEnqCnt, 1);
+        if (cs) cs->fastEnqCnt++;
+        kickAllCpus(SCX_KICK_IDLE);
+        return;
+    }
+
+    if (role == VELA_ROLE_VERIFY) {
+        scx_bpf_dsq_insert(p, VELA_DSQ_NORM, VELA_SLICE_NORM_NS, enq_flags);
+        if (cs) cs->normEnqCnt++;
         kickAllCpus(SCX_KICK_IDLE);
         return;
     }
 
     if (isHogTask(p) && gpuBurstActive(now)) {
         scx_bpf_dsq_insert(p, VELA_DSQ_HOG, VELA_SLICE_HOG_NS, enq_flags);
-        if (st) __sync_fetch_and_add(&st->hogThrottleCnt, 1);
+        if (cs) cs->hogThrottleCnt++;
         armHogTimer(gate);
         return;
     }
 
     scx_bpf_dsq_insert(p, VELA_DSQ_NORM, VELA_SLICE_NORM_NS, enq_flags);
-    if (st) __sync_fetch_and_add(&st->fastEnqCnt, 1);
+    if (cs) cs->normEnqCnt++;
+    kickAllCpus(SCX_KICK_IDLE);
 }
 
 SEC("struct_ops/scxVela_dispatch")
 void BPF_PROG(scxVela_dispatch, s32 cpu, struct task_struct *prev) {
-    if (scx_bpf_dsq_move_to_local(VELA_DSQ_FAST)) return;
-    if (scx_bpf_dsq_move_to_local(VELA_DSQ_NORM)) return;
+    VelaCpuStats *cs = getCpuStats();
+
+    /* Anti-starvation ceiling: after VELA_FAST_STREAK_MAX consecutive FAST dispatches,
+       guarantee VELA_DSQ_NORM (verifiers, interactive shells, cache-hot bystanders) a turn! */
+    if (cs && cs->fastStreak >= VELA_FAST_STREAK_MAX &&
+        scx_bpf_dsq_nr_queued(VELA_DSQ_NORM) > 0) {
+        if (scx_bpf_dsq_move_to_local(VELA_DSQ_NORM)) {
+            cs->fastStreak = 0;
+            cs->antiStarveCnt++;
+            return;
+        }
+    }
+
+    if (scx_bpf_dsq_move_to_local(VELA_DSQ_FAST)) {
+        if (cs) cs->fastStreak++;
+        return;
+    }
+    if (scx_bpf_dsq_move_to_local(VELA_DSQ_NORM)) {
+        if (cs) cs->fastStreak = 0;
+        return;
+    }
 
     u64 now = bpf_ktime_get_ns();
     struct HogGate *gate = getGate();
-    VelaStats *st = getStats();
     u64 allow = gate ? READ_ONCE(gate->allowUntilNs) : 0;
 
     if (!gpuBurstActive(now) || now < allow) {
-        if (scx_bpf_dsq_move_to_local(VELA_DSQ_HOG) && st) {
-            __sync_fetch_and_add(&st->dispMoveCnt, 1);
+        if (scx_bpf_dsq_move_to_local(VELA_DSQ_HOG)) {
+            if (cs) { cs->dispMoveCnt++; cs->fastStreak = 0; }
         }
         return;
     }
     if (scx_bpf_dsq_nr_queued(VELA_DSQ_HOG) > 0) {
-        if (st) __sync_fetch_and_add(&st->dispParkCnt, 1);
+        if (cs) cs->dispParkCnt++;
         armHogTimer(gate);
     }
 }
@@ -445,8 +476,8 @@ void BPF_PROG(scxVela_tick, struct task_struct *p) {
         u64 allow = gate ? READ_ONCE(gate->allowUntilNs) : 0;
         if (now >= allow) {
             p->scx.slice = 0;
-            VelaStats *st = getStats();
-            if (st) __sync_fetch_and_add(&st->tickHogCnt, 1);
+            VelaCpuStats *cs = getCpuStats();
+            if (cs) cs->tickHogCnt++;
         }
     }
 }
@@ -459,7 +490,7 @@ s32 BPF_PROG(scxVela_init) {
         WRITE_ONCE(gate->gpuInflight, 0);
         WRITE_ONCE(gate->timerArmed, 0);
         int err = bpf_timer_init(&gate->timer, &hogGateMap, 1);
-        if (err && err != -16 /* -EBUSY on clean re-attach */) return err;
+        if (err && err != -16) return err;
         err = bpf_timer_set_callback(&gate->timer, hogTimerCb);
         if (err) return err;
     }
@@ -472,12 +503,11 @@ s32 BPF_PROG(scxVela_init) {
 
 SEC("struct_ops.s/scxVela_exit")
 void BPF_PROG(scxVela_exit, struct scx_exit_info *ei) {
-    VelaStats *st = getStats();
+    VelaGlobalState *st = getState();
+    VelaCpuStats *cs = getCpuStats();
     struct HogGate *gate = getGate();
     if (gate) {
-        if (bpf_timer_cancel(&gate->timer) < 0 && st) {
-            __sync_fetch_and_add(&st->timerFailCnt, 1);
-        }
+        if (bpf_timer_cancel(&gate->timer) < 0 && cs) cs->timerFailCnt++;
         WRITE_ONCE(gate->timerArmed, 0);
         WRITE_ONCE(gate->allowUntilNs, 0);
         WRITE_ONCE(gate->gpuInflight, 0);
