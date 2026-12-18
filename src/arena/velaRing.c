@@ -201,15 +201,21 @@ int velaRingPrepRead(VelaRing *r, uint32_t slotIdx, int shardFd, uint64_t startP
     return 0;
 }
 
-int velaRingSubmitAll(VelaRing *r, uint32_t expectedSqes) {
+int velaRingSubmitAll(VelaRing *r, uint32_t expectedSqes, uint32_t *outSubmitted) {
+    if (outSubmitted) *outSubmitted = 0;
     if (!r || !r->initialized) return -1;
-    uint32_t rem = expectedSqes;
-    while (rem > 0) {
+    uint32_t done = 0;
+    while (done < expectedSqes) {
         int rc = io_uring_submit(&r->ring);
         if (rc == -EINTR) continue;
-        if (rc <= 0) return (rc < 0) ? rc : -EIO;
-        rem = ((uint32_t)rc >= rem) ? 0u : (rem - (uint32_t)rc);
+        if (rc <= 0) {
+            if (outSubmitted) *outSubmitted = done;
+            return (rc < 0) ? rc : -EIO;
+        }
+        uint32_t step = (uint32_t)rc;
+        done = (step >= expectedSqes - done) ? expectedSqes : (done + step);
     }
+    if (outSubmitted) *outSubmitted = done;
     return 0;
 }
 

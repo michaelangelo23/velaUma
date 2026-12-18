@@ -391,7 +391,7 @@ static int testVelaRingLifecycle(void) {
     uint32_t slot = 0;
     if (velaRingAcquireSlot(&ring, &slot) != 0 ||
         velaRingPrepRead(&ring, slot, fd, 0, 4) != 0 ||
-        velaRingSubmitAll(&ring, 1) != 0) {
+        velaRingSubmitAll(&ring, 1, NULL) != 0) {
         close(fd); velaRingDestroy(&ctx, &ring); velaMetaDestroy(&meta);
         unlink(sp); unlink(mp); vkCtxDestroy(&ctx); return -1;
     }
@@ -421,7 +421,7 @@ static int testVelaRingLifecycle(void) {
     /* Tamper in-slot memory before verify -> must quarantine and block GPU admission. */
     if (velaRingAcquireSlot(&ring, &slot) != 0 ||
         velaRingPrepRead(&ring, slot, fd, 4, 4) != 0 ||
-        velaRingSubmitAll(&ring, 1) != 0 ||
+        velaRingSubmitAll(&ring, 1, NULL) != 0 ||
         velaRingReapOne(&ring, &outSlot, &ok) != 0 || !ok) {
         close(fd); velaRingDestroy(&ctx, &ring); velaMetaDestroy(&meta);
         unlink(sp); unlink(mp); vkCtxDestroy(&ctx); return -1;

@@ -256,13 +256,15 @@ static int runScanOnce(VelaRing *ring, int shardFd, const VelaMeta *meta,
             uint32_t cnt = (rem > ring->pagesPerSlot) ? ring->pagesPerSlot : (uint32_t)rem;
             int pr = velaRingPrepRead(ring, slotIdx, shardFd, nextPage, cnt);
             if (pr == -EAGAIN && pendingSubmit > 0) {
-                if (velaRingSubmitAll(ring, pendingSubmit) != 0) {
+                uint32_t sub = 0;
+                int sRc = velaRingSubmitAll(ring, pendingSubmit, &sub);
+                submittedInflight += sub;
+                pendingSubmit -= sub;
+                if (sRc != 0) {
                     __atomic_store_n(&ring->meta[slotIdx].state, (uint32_t)slotQuarantined, __ATOMIC_RELEASE);
                     ioErr = 1;
                     break;
                 }
-                submittedInflight += pendingSubmit;
-                pendingSubmit = 0;
                 pr = velaRingPrepRead(ring, slotIdx, shardFd, nextPage, cnt);
             }
             if (pr != 0) {
@@ -275,12 +277,14 @@ static int runScanOnce(VelaRing *ring, int shardFd, const VelaMeta *meta,
         }
 
         if (pendingSubmit > 0 && !ioErr) {
-            if (velaRingSubmitAll(ring, pendingSubmit) != 0) {
+            uint32_t sub = 0;
+            int sRc = velaRingSubmitAll(ring, pendingSubmit, &sub);
+            submittedInflight += sub;
+            pendingSubmit -= sub;
+            if (sRc != 0) {
                 ioErr = 1;
                 break;
             }
-            submittedInflight += pendingSubmit;
-            pendingSubmit = 0;
         }
 
         if (submittedInflight > 0) {

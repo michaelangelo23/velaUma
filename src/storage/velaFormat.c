@@ -133,16 +133,16 @@ int velaPackGenerate(const char *prefix, uint32_t fmt, uint64_t nVecs, uint64_t 
         return -1;
     }
 
-    char shardPath[512], metaPath[512], shardTmp[544], metaTmp[544];
+    static uint64_t tmpSeq = 0;
+    uint64_t seq = __atomic_fetch_add(&tmpSeq, 1, __ATOMIC_RELAXED);
+    char shardPath[512], metaPath[512], shardTmp[560], metaTmp[560];
     long pid = (long)getpid();
-    if (snprintf(shardPath, sizeof(shardPath), "%s.vshard",          prefix)      >= (int)sizeof(shardPath) ||
-        snprintf(metaPath,  sizeof(metaPath),  "%s.vmeta",           prefix)      >= (int)sizeof(metaPath)  ||
-        snprintf(shardTmp,  sizeof(shardTmp),  "%s.vshard.%ld.tmp",  prefix, pid) >= (int)sizeof(shardTmp)  ||
-        snprintf(metaTmp,   sizeof(metaTmp),   "%s.vmeta.%ld.tmp",   prefix, pid) >= (int)sizeof(metaTmp)) {
+    if (snprintf(shardPath, sizeof(shardPath), "%s.vshard",               prefix)                             >= (int)sizeof(shardPath) ||
+        snprintf(metaPath,  sizeof(metaPath),  "%s.vmeta",                prefix)                             >= (int)sizeof(metaPath)  ||
+        snprintf(shardTmp,  sizeof(shardTmp),  "%s.vshard.%ld.%llu.tmp",  prefix, pid, (unsigned long long)seq) >= (int)sizeof(shardTmp) ||
+        snprintf(metaTmp,   sizeof(metaTmp),   "%s.vmeta.%ld.%llu.tmp",   prefix, pid, (unsigned long long)seq) >= (int)sizeof(metaTmp)) {
         return -1;
     }
-    unlink(shardTmp);
-    unlink(metaTmp);
 
     uint64_t t0 = nowMonoNs();
     uint8_t (*leaves)[VELA_HASH_BYTES] = malloc((size_t)nPages * VELA_HASH_BYTES);
