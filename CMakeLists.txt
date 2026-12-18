@@ -9,8 +9,10 @@ find_package(Vulkan REQUIRED)
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBURING REQUIRED liburing)
+pkg_check_modules(LIBBPF REQUIRED libbpf)
 find_program(GLSLANG glslangValidator REQUIRED)
 find_program(SPIRV_VAL spirv-val REQUIRED)
+find_program(BPFTOOL bpftool REQUIRED)
 
 add_compile_options(-O2 -Wall -Wextra -Werror)
 
@@ -39,6 +41,24 @@ add_spirv_shader(velaG4Fp32Shader  ${CMAKE_SOURCE_DIR}/shaders/g4Int8Fp32.comp  
 add_spirv_shader(velaG4Fp16Shader  ${CMAKE_SOURCE_DIR}/shaders/g4Int8Fp16x2.comp  ${CMAKE_BINARY_DIR}/shaders/g4Int8Fp16x2.spv)
 add_spirv_shader(velaG4Int4Shader  ${CMAKE_SOURCE_DIR}/shaders/g4Int4Fp16x2.comp  ${CMAKE_BINARY_DIR}/shaders/g4Int4Fp16x2.spv)
 
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/bpf)
+add_custom_command(
+    OUTPUT ${CMAKE_BINARY_DIR}/bpf/vmlinux.h
+    COMMAND ${BPFTOOL} btf dump file /sys/kernel/btf/vmlinux format c > ${CMAKE_BINARY_DIR}/bpf/vmlinux.h
+)
+add_custom_command(
+    OUTPUT ${CMAKE_BINARY_DIR}/bpf/scxVela.bpf.o
+    COMMAND clang -O2 -g -target bpf -D__TARGET_ARCH_x86 -I${CMAKE_SOURCE_DIR}/include -I${CMAKE_BINARY_DIR}/bpf -c ${CMAKE_SOURCE_DIR}/bpf/scxVela.bpf.c -o ${CMAKE_BINARY_DIR}/bpf/scxVela.bpf.o
+    DEPENDS ${CMAKE_SOURCE_DIR}/bpf/scxVela.bpf.c ${CMAKE_SOURCE_DIR}/include/velaBpfShared.h ${CMAKE_BINARY_DIR}/bpf/vmlinux.h
+)
+add_custom_command(
+    OUTPUT ${CMAKE_BINARY_DIR}/bpf/scxVela.skel.h
+    COMMAND ${BPFTOOL} gen skeleton ${CMAKE_BINARY_DIR}/bpf/scxVela.bpf.o > ${CMAKE_BINARY_DIR}/bpf/scxVela.skel.h
+    COMMAND python3 ${CMAKE_SOURCE_DIR}/cmake/fixSkel.py ${CMAKE_BINARY_DIR}/bpf/scxVela.skel.h
+    DEPENDS ${CMAKE_BINARY_DIR}/bpf/scxVela.bpf.o
+)
+add_custom_target(velaBpfSkel DEPENDS ${CMAKE_BINARY_DIR}/bpf/scxVela.skel.h)
+
 add_executable(gateG1Bus gates/gateG1Bus.c)
 target_link_libraries(gateG1Bus PRIVATE velaCore)
 
@@ -53,6 +73,11 @@ add_dependencies(gateG3SnoopBw velaG3Shader)
 add_executable(gateG4Shader gates/gateG4Shader.c)
 target_link_libraries(gateG4Shader PRIVATE velaCore)
 add_dependencies(gateG4Shader velaG4Fp32Shader velaG4Fp16Shader velaG4Int4Shader)
+
+add_executable(gateG5Scx gates/gateG5Scx.c)
+target_include_directories(gateG5Scx PRIVATE ${CMAKE_BINARY_DIR}/bpf ${LIBBPF_INCLUDE_DIRS})
+target_link_libraries(gateG5Scx PRIVATE velaCore ${LIBBPF_LIBRARIES})
+add_dependencies(gateG5Scx velaBpfSkel)
 
 enable_testing()
 add_executable(testCore tests/testCore.c)
