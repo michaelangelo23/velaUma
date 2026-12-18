@@ -54,7 +54,7 @@ uint8_t *velaRingSlotPtr(const VelaRing *r, uint32_t slotIdx);
    FREE -> IO_INFLIGHT -> VERIFYING -> GPU_READY -> GPU_INFLIGHT -> FREE (or QUARANTINED). */
 int velaRingAcquireSlot(VelaRing *r, uint32_t *outSlot);
 int velaRingPrepRead(VelaRing *r, uint32_t slotIdx, int shardFd, uint64_t startPage, uint32_t nPages);
-int velaRingSubmitAll(VelaRing *r, uint32_t expectedSqes);
+int velaRingSubmitAll(VelaRing *r, uint32_t expectedSqes, uint32_t *outSubmitted);
 int velaRingReapOne(VelaRing *r, uint32_t *outSlot, int *outOk);
 
 /* Verify all nPages in slotIdx against RFC 9162 Merkle tree + rootHash using SHA-NI. */
