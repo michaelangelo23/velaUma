@@ -6,6 +6,9 @@
 #include "velaFormat.h"
 #include "velaRing.h"
 #include "velaShaNi.h"
+#include "velaTopK.h"
+#include "velaVk.h"
+#include "velaPipe.h"
 #include <fcntl.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -444,6 +447,104 @@ static int testVelaRingLifecycle(void) {
     return 0;
 }
 
+
+static int testTopKAssociative(void) {
+    VelaTopK a = {0}, b = {0}, ab = {0}, ba = {0};
+    if (velaTopKInit(&a, 4) != 0 || velaTopKInit(&b, 4) != 0 ||
+        velaTopKInit(&ab, 4) != 0 || velaTopKInit(&ba, 4) != 0) return -1;
+    /* Tie-break check: equal scores must order by ascending docId regardless of arrival order. */
+    velaTopKPush(&a, 10, 50);
+    velaTopKPush(&a, 10, 12);
+    velaTopKPush(&a, 25, 99);
+    velaTopKPush(&a, -3, 1);
+    velaTopKPush(&b, 10, 7);
+    velaTopKPush(&b, 25, 4);
+    velaTopKPush(&b, 10, 30);
+    velaTopKPush(&b, 100, 88);
+
+    velaTopKMerge(&ab, &a); velaTopKMerge(&ab, &b);
+    velaTopKMerge(&ba, &b); velaTopKMerge(&ba, &a);
+    int ok = velaTopKEqual(&ab, &ba) && ab.count == 4 &&
+             ab.items[0].score == 100 && ab.items[0].docId == 88 &&
+             ab.items[1].score == 25  && ab.items[1].docId == 4  &&
+             ab.items[2].score == 25  && ab.items[2].docId == 99 &&
+             ab.items[3].score == 10  && ab.items[3].docId == 7;
+    velaTopKDestroy(&a); velaTopKDestroy(&b); velaTopKDestroy(&ab); velaTopKDestroy(&ba);
+    return ok ? 0 : -1;
+}
+
+static int testVelaVkAndReplay(void) {
+    VkCtx ctx = {0};
+    if (velaVkInitDevice(&ctx) != 0) return -1;
+
+    const char *pre = "testP2Tmp";
+    char sp[128], mp[128], prf[128];
+    snprintf(sp, sizeof(sp), "%s.vshard", pre);
+    snprintf(mp, sizeof(mp), "%s.vmeta",  pre);
+    snprintf(prf, sizeof(prf), "%s.vprf", pre);
+
+    VelaPackStats pst = {0};
+    VelaMeta meta = {0};
+    VelaRing ring = VELA_RING_INIT;
+    VelaVkEngine vk = {0};
+    VelaTopK gold[2] = {0}, got[2] = {0}, candGot = {0};
+    int fd = -1, rc = -1;
+
+    if (velaPackGenerate(pre, VELA_FMT_INT4, 500, 12345, &pst) != 0 ||
+        velaMetaLoad(mp, pst.rootHash, &meta) != 0) goto out;
+
+    VelaRingCfg rcfg = {
+        .nSlabs = 1, .slabBytes = 4 * 1024 * 1024, .pagesPerSlot = 4, .queueDepth = 16,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .sqPoll = false
+    };
+    if (velaRingInit(&ctx, &rcfg, &ring) != 0 ||
+        velaVkInit(&ctx, VELA_SHADER_DIR, 4, &vk) != 0) goto out;
+
+    fd = open(sp, O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (fd < 0) goto out;
+
+    uint8_t q[2 * VELA_BYTES_VEC_INT4];
+    for (size_t i = 0; i < sizeof(q); i++) q[i] = (uint8_t)((i * 29 + 7) & 0xFF);
+
+    for (int i = 0; i < 2; i++) {
+        if (velaTopKInit(&gold[i], 8) != 0 || velaTopKInit(&got[i], 8) != 0) goto out;
+    }
+    if (velaTopKInit(&candGot, 8) != 0) goto out;
+
+    /* CPU reference on 500 vectors (8 pages, last page partial). */
+    int bfd = open(sp, O_RDONLY | O_CLOEXEC);
+    if (bfd < 0) goto out;
+    uint8_t pg[VELA_PAGE_BYTES];
+    for (uint64_t p = 0; p < meta.hdr.nPages; p++) {
+        if (pread(bfd, pg, VELA_PAGE_BYTES, (off_t)(p * VELA_PAGE_BYTES)) != VELA_PAGE_BYTES) { close(bfd); goto out; }
+        velaCpuScorePage(VELA_FMT_INT4, pg, p, meta.hdr.nVecs, q, 2, gold);
+    }
+    close(bfd);
+
+    if (velaPipeScanRerank(&vk, &ring, fd, &meta, q, 2, 8, 2, true, got, NULL) != 0 ||
+        !velaTopKEqual(&gold[0], &got[0]) || !velaTopKEqual(&gold[1], &got[1])) goto out;
+
+    /* Shuffled candidate rerank + offline .vprf proof write & verify (no GPU). */
+    uint64_t cands[8] = { 7, 2, 5, 0, 6, 1, 4, 3 };
+    if (velaPipeCandRerank(&vk, &ring, fd, &meta, cands, 8, q, 8, prf, &candGot) != 0 ||
+        !velaTopKEqual(&gold[0], &candGot)) goto out;
+
+    VelaProofReport rep = {0};
+    if (velaProofVerifyOffline(prf, pst.rootHash, &rep) != 0 || rep.nVecsScored != 500) goto out;
+    rc = 0;
+
+out:
+    if (fd >= 0) close(fd);
+    for (int i = 0; i < 2; i++) { velaTopKDestroy(&gold[i]); velaTopKDestroy(&got[i]); }
+    velaTopKDestroy(&candGot);
+    velaVkDestroy(&vk);
+    velaRingDestroy(&ctx, &ring);
+    velaMetaDestroy(&meta);
+    vkCtxDestroy(&ctx);
+    unlink(sp); unlink(mp); unlink(prf);
+    return rc;
+}
+
 int main(void) {
     if (testStatsBasic() != 0)            { fprintf(stderr, "[FAIL] testStatsBasic\n"); return 1; }
     if (testStatsEdges() != 0)            { fprintf(stderr, "[FAIL] testStatsEdges\n"); return 1; }
@@ -461,6 +562,8 @@ int main(void) {
     if (testMerkleRfc9162() != 0)         { fprintf(stderr, "[FAIL] testMerkleRfc9162\n"); return 1; }
     if (testFormatRoundTrip() != 0)       { fprintf(stderr, "[FAIL] testFormatRoundTrip\n"); return 1; }
     if (testVelaRingLifecycle() != 0)     { fprintf(stderr, "[FAIL] testVelaRingLifecycle\n"); return 1; }
-    printf("[PASS] testCore: 11/11 unit + SHA-NI/RFC9162/Format/VelaRing/Vulkan/FD/BPF tests passed\n");
+    if (testTopKAssociative() != 0)       { fprintf(stderr, "[FAIL] testTopKAssociative\n"); return 1; }
+    if (testVelaVkAndReplay() != 0)       { fprintf(stderr, "[FAIL] testVelaVkAndReplay\n"); return 1; }
+    printf("[PASS] testCore: 13/13 unit + SHA-NI/RFC9162/Format/VelaRing/VelaVk/Pipe/Replay/BPF tests passed\n");
     return 0;
 }

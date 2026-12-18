@@ -63,6 +63,7 @@ int velaRingVerifySlot(VelaRing *r, uint32_t slotIdx, const MerkleTree *tree,
 
 /* Enforce proof-gated GPU admission: refuses unverified or quarantined slots. */
 int velaRingMarkGpuInflight(VelaRing *r, uint32_t slotIdx, uint64_t tlTarget);
+int velaRingMarkGpuInflightUnverified(VelaRing *r, uint32_t slotIdx, uint64_t tlTarget);
 
 /* Release verified slot back to FREE (requires tlCompleted >= tlTarget when GPU_INFLIGHT). */
 int velaRingReleaseSlot(VelaRing *r, uint32_t slotIdx, uint64_t tlCompleted);
