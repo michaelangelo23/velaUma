@@ -1,0 +1,20 @@
+{
+  "phase": "1",
+  "kernel": "6.14.0-37-generic",
+  "trials": 10,
+  "slotKiB": 256,
+  "arenaMiB": 128,
+  "int4Vecs": 1000000, "int4Pages": 15625, "int4PackMiBS": 333.82,
+  "int8Vecs": 1000000, "int8Pages": 31250, "int8PackMiBS": 349.23,
+  "pureShaNi1TMiBS": 751.94, "pureShaNi2TMiBS": 1398.63, "pureShaNi4TMiBS": 2689.75,
+  "rawIoUringMedMiBS": 1565.89, "rawIoUringMeanMiBS": 1560.72, "rawCiLo": 1548.95, "rawCiHi": 1572.48,
+  "ver1TMedMiBS": 740.65, "ver1TMeanMiBS": 740.03, "ver1TCiLo": 738.66, "ver1TCiHi": 741.41,
+  "ver2TMedMiBS": 1452.91, "ver2TMeanMiBS": 1442.34, "ver2TCiLo": 1427.31, "ver2TCiHi": 1457.37,
+  "ver4TMedMiBS": 1556.80, "ver4TMeanMiBS": 1556.54, "ver4TCiLo": 1555.67, "ver4TCiHi": 1557.41,
+  "verInt4_2TMedMiBS": 1493.36, "verInt4_2TMeanMiBS": 1479.86, "verInt4_2TCiLo": 1458.80, "verInt4_2TCiHi": 1500.93,
+  "authOverheadPct": 0.27,
+  "cachedPagesInt4": 0, "cachedPagesInt8": 0,
+  "tamperShardCaught": 4, "tamperShardTotal": 4,
+  "tamperMetaCaught": 1, "gpuGateRefuseQuarantine": 1,
+  "verdict": "PASS"
+}

@@ -1,7 +1,14 @@
+#define _GNU_SOURCE
 #include "dmaArena.h"
 #include "gateStats.h"
 #include "velaTypes.h"
 #include "velaBpfShared.h"
+#include "velaFormat.h"
+#include "velaRing.h"
+#include "velaShaNi.h"
+#include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include "vkCtx.h"
 #include <dirent.h>
 #include <linux/dma-buf.h>
@@ -190,6 +197,218 @@ static int testDmaArenaGuardsAndLoop(void) {
     return 0;
 }
 
+
+static void refMerkleMth(const uint8_t (*leaves)[VELA_HASH_BYTES], uint64_t lo, uint64_t hi,
+                         uint8_t out[VELA_HASH_BYTES]) {
+    uint64_t n = hi - lo;
+    if (n == 1) { memcpy(out, leaves[lo], VELA_HASH_BYTES); return; }
+    uint64_t k = 1ULL << (63u - (uint32_t)__builtin_clzll(n - 1ULL));
+    uint8_t l[VELA_HASH_BYTES], r[VELA_HASH_BYTES];
+    refMerkleMth(leaves, lo, lo + k, l);
+    refMerkleMth(leaves, lo + k, hi, r);
+    merkleNodeHash(l, r, out);
+}
+
+static int testShaNiNist(void) {
+    struct { const char *msg; const char *hex; } vecs[3] = {
+        { "", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" },
+        { "abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" },
+        { "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+          "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1" }
+    };
+    for (int i = 0; i < 3; i++) {
+        uint8_t hHw[32], hSc[32];
+        char hexHw[65], hexSc[65];
+        sha256Hash(vecs[i].msg, strlen(vecs[i].msg), hHw);
+        sha256Scalar(vecs[i].msg, strlen(vecs[i].msg), hSc);
+        velaHashToHex(hHw, hexHw);
+        velaHashToHex(hSc, hexSc);
+        if (strcmp(hexHw, vecs[i].hex) != 0 || strcmp(hexSc, vecs[i].hex) != 0) return -1;
+    }
+
+    /* 1,000,000 'a' NIST vector + 4,105-byte leaf-sized streaming vs one-shot parity. */
+    uint8_t *big = malloc(1000000);
+    if (!big) return -1;
+    memset(big, 'a', 1000000);
+    uint8_t hBigHw[32], hBigSc[32];
+    char hexBigHw[65], hexBigSc[65];
+    sha256Hash(big, 1000000, hBigHw);
+    sha256Scalar(big, 1000000, hBigSc);
+    velaHashToHex(hBigHw, hexBigHw);
+    velaHashToHex(hBigSc, hexBigSc);
+    free(big);
+    if (strcmp(hexBigHw, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0") != 0 ||
+        strcmp(hexBigHw, hexBigSc) != 0) return -1;
+
+    uint8_t pg[VELA_PAGE_BYTES];
+    for (int i = 0; i < VELA_PAGE_BYTES; i++) pg[i] = (uint8_t)((i * 37 + 13) & 0xFF);
+    uint8_t l0[32], l1[32], flat[9 + VELA_PAGE_BYTES], lRef[32];
+    merkleLeafHash(42, pg, l0);
+    merkleLeafHash(43, pg, l1);
+    if (sha256Equal(l0, l1)) return -1; /* pageIdx must domain-bind identical pages */
+    flat[0] = 0x00;
+    uint64_t idx = 42;
+    memcpy(flat + 1, &idx, 8);
+    memcpy(flat + 9, pg, VELA_PAGE_BYTES);
+    sha256Scalar(flat, sizeof(flat), lRef);
+    if (!sha256Equal(l0, lRef)) return -1;
+    return 0;
+}
+
+static int testMerkleRfc9162(void) {
+    uint8_t leaves[65][VELA_HASH_BYTES];
+    for (uint64_t i = 0; i < 65; i++) {
+        uint8_t pg[VELA_PAGE_BYTES];
+        memset(pg, (int)(i + 1), sizeof(pg));
+        merkleLeafHash(i, pg, leaves[i]);
+    }
+
+    for (uint64_t n = 1; n <= 65; n++) {
+        MerkleTree t = {0};
+        if (merkleBuild((const uint8_t (*)[VELA_HASH_BYTES])leaves, n, &t) != 0) return -1;
+        uint8_t refRoot[VELA_HASH_BYTES];
+        refMerkleMth((const uint8_t (*)[VELA_HASH_BYTES])leaves, 0, n, refRoot);
+        if (!sha256Equal(t.root, refRoot)) { merkleDestroy(&t); return -1; }
+
+        for (uint64_t m = 0; m < n; m++) {
+            MerkleProof pr;
+            if (merkleExtractProof(&t, m, &pr) != 0) { merkleDestroy(&t); return -1; }
+            if (!merkleVerifyProof(leaves[m], &pr, t.root)) { merkleDestroy(&t); return -1; }
+            /* Tampered leaf must fail */
+            uint8_t badLeaf[VELA_HASH_BYTES];
+            memcpy(badLeaf, leaves[m], VELA_HASH_BYTES);
+            badLeaf[0] ^= 0x01u;
+            if (merkleVerifyProof(badLeaf, &pr, t.root)) { merkleDestroy(&t); return -1; }
+            /* Wrong leafIdx must fail when n > 1 */
+            if (n > 1) {
+                MerkleProof badPr = pr;
+                badPr.leafIdx = (m + 1) % n;
+                if (merkleVerifyProof(leaves[m], &badPr, t.root)) { merkleDestroy(&t); return -1; }
+            }
+        }
+        merkleDestroy(&t);
+    }
+    return 0;
+}
+
+static int testFormatRoundTrip(void) {
+    int8_t src[VELA_VEC_DIM], dst[VELA_VEC_DIM];
+    uint8_t packed[VELA_BYTES_VEC_INT4];
+    for (int i = 0; i < VELA_VEC_DIM; i++) src[i] = (int8_t)((i % 16) - 8);
+    velaPackInt4Vec(src, packed);
+    velaUnpackInt4Vec(packed, dst);
+    if (memcmp(src, dst, VELA_VEC_DIM) != 0) return -1;
+
+    const char *pre = "testFmtTmp";
+    char sp[128], mp[128];
+    snprintf(sp, sizeof(sp), "%s.vshard", pre);
+    snprintf(mp, sizeof(mp), "%s.vmeta",  pre);
+
+    /* Non-multiple of 64 vectors (135 vecs -> 3 pages with zero-padded tail). */
+    VelaPackStats pst = {0};
+    if (velaPackGenerate(pre, VELA_FMT_INT4, 135, 99, &pst) != 0) return -1;
+    if (pst.nPages != 3 || pst.shardBytes != 3 * VELA_PAGE_BYTES) { unlink(sp); unlink(mp); return -1; }
+
+    VelaMeta meta = {0};
+    if (velaMetaLoad(mp, &meta) != 0 || velaShardCheckSize(sp, &meta) != 0) {
+        unlink(sp); unlink(mp); return -1;
+    }
+    if (!sha256Equal(meta.hdr.rootHash, pst.rootHash)) {
+        velaMetaDestroy(&meta); unlink(sp); unlink(mp); return -1;
+    }
+    velaMetaDestroy(&meta);
+    unlink(sp); unlink(mp);
+    return 0;
+}
+
+static int testVelaRingLifecycle(void) {
+    VkCtx ctx = {0};
+    const char *exts[] = {
+        VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+        VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME
+    };
+    if (vkCtxInit(&ctx, exts, 2) != 0) return -1;
+
+    const char *pre = "testRingTmp";
+    char sp[128], mp[128];
+    snprintf(sp, sizeof(sp), "%s.vshard", pre);
+    snprintf(mp, sizeof(mp), "%s.vmeta",  pre);
+
+    if (velaPackGenerate(pre, VELA_FMT_INT4, 1024, 777, NULL) != 0) { vkCtxDestroy(&ctx); return -1; }
+    VelaMeta meta = {0};
+    if (velaMetaLoad(mp, &meta) != 0) { unlink(sp); unlink(mp); vkCtxDestroy(&ctx); return -1; }
+
+    VelaRingCfg cfg = {
+        .nSlabs = 2, .slabBytes = 4 * 1024 * 1024, .pagesPerSlot = 4, .queueDepth = 16,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        .sqPoll = false
+    };
+    VelaRing ring = VELA_RING_INIT;
+    if (velaRingInit(&ctx, &cfg, &ring) != 0) {
+        velaMetaDestroy(&meta); unlink(sp); unlink(mp); vkCtxDestroy(&ctx); return -1;
+    }
+
+    int fd = open(sp, O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (fd < 0) {
+        velaRingDestroy(&ctx, &ring); velaMetaDestroy(&meta);
+        unlink(sp); unlink(mp); vkCtxDestroy(&ctx); return -1;
+    }
+
+    uint32_t slot = 0;
+    if (velaRingAcquireSlot(&ring, &slot) != 0 ||
+        velaRingPrepRead(&ring, slot, fd, 0, 4) != 0 ||
+        velaRingSubmit(&ring) != 0) {
+        close(fd); velaRingDestroy(&ctx, &ring); velaMetaDestroy(&meta);
+        unlink(sp); unlink(mp); vkCtxDestroy(&ctx); return -1;
+    }
+
+    uint32_t outSlot = 9999;
+    int ok = 0;
+    if (velaRingReapOne(&ring, &outSlot, &ok) != 0 || !ok || outSlot != slot) {
+        close(fd); velaRingDestroy(&ctx, &ring); velaMetaDestroy(&meta);
+        unlink(sp); unlink(mp); vkCtxDestroy(&ctx); return -1;
+    }
+
+    /* Unverified slot must be rejected by GPU admission gate. */
+    if (velaRingMarkGpuInflight(&ring, slot, 1) == 0) {
+        close(fd); velaRingDestroy(&ctx, &ring); velaMetaDestroy(&meta);
+        unlink(sp); unlink(mp); vkCtxDestroy(&ctx); return -1;
+    }
+
+    /* Verify slot -> admit -> release. */
+    if (velaRingVerifySlot(&ring, slot, &meta.tree, meta.hdr.rootHash, true) != 0 ||
+        velaRingMarkGpuInflight(&ring, slot, 42) != 0 ||
+        velaRingReleaseSlot(&ring, slot) != 0) {
+        close(fd); velaRingDestroy(&ctx, &ring); velaMetaDestroy(&meta);
+        unlink(sp); unlink(mp); vkCtxDestroy(&ctx); return -1;
+    }
+
+    /* Tamper in-slot memory before verify -> must quarantine and block GPU admission. */
+    if (velaRingAcquireSlot(&ring, &slot) != 0 ||
+        velaRingPrepRead(&ring, slot, fd, 4, 4) != 0 ||
+        velaRingSubmit(&ring) != 0 ||
+        velaRingReapOne(&ring, &outSlot, &ok) != 0 || !ok) {
+        close(fd); velaRingDestroy(&ctx, &ring); velaMetaDestroy(&meta);
+        unlink(sp); unlink(mp); vkCtxDestroy(&ctx); return -1;
+    }
+    velaRingSlotPtr(&ring, slot)[123] ^= 0x40u;
+    if (velaRingVerifySlot(&ring, slot, &meta.tree, meta.hdr.rootHash, true) == 0 ||
+        ring.meta[slot].state != (uint32_t)slotQuarantined ||
+        velaRingMarkGpuInflight(&ring, slot, 99) == 0 ||
+        velaRingReclaimQuarantined(&ring, slot) != 0) {
+        close(fd); velaRingDestroy(&ctx, &ring); velaMetaDestroy(&meta);
+        unlink(sp); unlink(mp); vkCtxDestroy(&ctx); return -1;
+    }
+
+    close(fd);
+    velaRingDestroy(&ctx, &ring);
+    velaRingDestroy(&ctx, &ring); /* idempotent double destroy */
+    velaMetaDestroy(&meta);
+    unlink(sp); unlink(mp);
+    vkCtxDestroy(&ctx);
+    return 0;
+}
+
 int main(void) {
     if (testStatsBasic() != 0)            { fprintf(stderr, "[FAIL] testStatsBasic\n"); return 1; }
     if (testStatsEdges() != 0)            { fprintf(stderr, "[FAIL] testStatsEdges\n"); return 1; }
@@ -203,6 +422,10 @@ int main(void) {
         return 1;
     }
     printf("[PASS] testBpfSharedAbi: passed\n");
-    printf("[PASS] testCore: 7/7 unit + live Vulkan/udmabuf/FD + BPF ABI tests passed\n");
+    if (testShaNiNist() != 0)             { fprintf(stderr, "[FAIL] testShaNiNist\n"); return 1; }
+    if (testMerkleRfc9162() != 0)         { fprintf(stderr, "[FAIL] testMerkleRfc9162\n"); return 1; }
+    if (testFormatRoundTrip() != 0)       { fprintf(stderr, "[FAIL] testFormatRoundTrip\n"); return 1; }
+    if (testVelaRingLifecycle() != 0)     { fprintf(stderr, "[FAIL] testVelaRingLifecycle\n"); return 1; }
+    printf("[PASS] testCore: 11/11 unit + SHA-NI/RFC9162/Format/VelaRing/Vulkan/FD/BPF tests passed\n");
     return 0;
 }
