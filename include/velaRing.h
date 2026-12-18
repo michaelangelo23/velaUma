@@ -21,8 +21,8 @@ typedef struct {
 
 typedef struct {
     DmaArena        slabs[VELA_MAX_SLABS];
+    bool            slabCoherent[VELA_MAX_SLABS];
     pthread_mutex_t syncMu[VELA_MAX_SLABS];
-    uint32_t        syncReadRefs[VELA_MAX_SLABS];
     bool            syncMuInit[VELA_MAX_SLABS];
     uint32_t        nSlabs;
     size_t          slabBytes;
@@ -32,6 +32,8 @@ typedef struct {
     uint32_t        nSlots;
     SlotMeta       *meta;
     struct io_uring ring;
+    int             regShardFd;
+    bool            fileReg;
     bool            ringInit;
     bool            bufsReg;
     bool            initialized;
@@ -43,35 +45,31 @@ typedef struct {
     uint64_t        quarantineCnt;
 } VelaRing;
 
-#define VELA_RING_INIT { .slabs = { DMA_ARENA_INIT, DMA_ARENA_INIT } }
+#define VELA_RING_INIT { .slabs = { DMA_ARENA_INIT, DMA_ARENA_INIT }, .regShardFd = -1 }
 
 int  velaRingInit(const VkCtx *ctx, const VelaRingCfg *cfg, VelaRing *out);
 void velaRingDestroy(const VkCtx *ctx, VelaRing *r);
 
+/* Optional IOSQE_FIXED_FILE registration for a shard FD (reduces per-I/O kernel fdget overhead). */
+int  velaRingRegisterFile(VelaRing *r, int shardFd);
+void velaRingUnregisterFile(VelaRing *r);
+
 uint8_t *velaRingSlotPtr(const VelaRing *r, uint32_t slotIdx);
 
-/* State machine transitions:
-   FREE -> IO_INFLIGHT -> VERIFYING -> GPU_READY -> GPU_INFLIGHT -> FREE (or QUARANTINED). */
 int velaRingAcquireSlot(VelaRing *r, uint32_t *outSlot);
 int velaRingPrepRead(VelaRing *r, uint32_t slotIdx, int shardFd, uint64_t startPage, uint32_t nPages);
 int velaRingSubmitAll(VelaRing *r, uint32_t expectedSqes, uint32_t *outSubmitted);
 int velaRingReapOne(VelaRing *r, uint32_t *outSlot, int *outOk);
+int velaRingReapBatch(VelaRing *r, uint32_t *outSlots, int *outOks, uint32_t maxBatch, uint32_t *outCnt);
 
-/* Verify all nPages in slotIdx against RFC 9162 Merkle tree + rootHash using SHA-NI. */
+/* Verify all nPages in slotIdx against RFC 9162 Merkle tree + rootHash using 64-page subtree batching when aligned. */
 int velaRingVerifySlot(VelaRing *r, uint32_t slotIdx, const MerkleTree *tree,
                        const uint8_t rootHash[VELA_HASH_BYTES], bool doDmaSync);
 
-/* Enforce proof-gated GPU admission: refuses unverified or quarantined slots. */
 int velaRingMarkGpuInflight(VelaRing *r, uint32_t slotIdx, uint64_t tlTarget);
 int velaRingMarkGpuInflightUnverified(VelaRing *r, uint32_t slotIdx, uint64_t tlTarget);
-
-/* Release verified slot back to FREE (requires tlCompleted >= tlTarget when GPU_INFLIGHT). */
 int velaRingReleaseSlot(VelaRing *r, uint32_t slotIdx, uint64_t tlCompleted);
-
-/* Release an unverified VERIFYING slot directly to FREE (raw I/O benchmark path; never sets verified). */
 int velaRingReleaseUnverified(VelaRing *r, uint32_t slotIdx);
-
-/* Reclaim a QUARANTINED slot after all outstanding CQEs/fences have drained. */
 int velaRingQuarantineSlot(VelaRing *r, uint32_t slotIdx);
 int velaRingCopyVerifiedSlot(VelaRing *r, uint32_t slotIdx, void *dst, size_t len);
 int velaRingReclaimQuarantined(VelaRing *r, uint32_t slotIdx);

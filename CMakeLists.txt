@@ -48,6 +48,8 @@ add_spirv_shader(velaG3Shader      ${CMAKE_SOURCE_DIR}/shaders/g3ReadBw.comp    
 add_spirv_shader(velaG4Fp32Shader  ${CMAKE_SOURCE_DIR}/shaders/g4Int8Fp32.comp    ${CMAKE_BINARY_DIR}/shaders/g4Int8Fp32.spv)
 add_spirv_shader(velaG4Fp16Shader  ${CMAKE_SOURCE_DIR}/shaders/g4Int8Fp16x2.comp  ${CMAKE_BINARY_DIR}/shaders/g4Int8Fp16x2.spv)
 add_spirv_shader(velaG4Int4Shader  ${CMAKE_SOURCE_DIR}/shaders/g4Int4Fp16x2.comp  ${CMAKE_BINARY_DIR}/shaders/g4Int4Fp16x2.spv)
+add_spirv_shader(velaInt4Shader    ${CMAKE_SOURCE_DIR}/shaders/velaInt4.comp      ${CMAKE_BINARY_DIR}/shaders/velaInt4.spv)
+add_spirv_shader(velaInt8Shader    ${CMAKE_SOURCE_DIR}/shaders/velaInt8.comp      ${CMAKE_BINARY_DIR}/shaders/velaInt8.spv)
 
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/bpf)
 add_custom_command(
@@ -94,16 +96,16 @@ target_link_libraries(benchPhase1Scan PRIVATE velaCore)
 add_executable(benchPhase2Rerank gates/benchPhase2Rerank.c)
 target_compile_definitions(benchPhase2Rerank PRIVATE VELA_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
 target_link_libraries(benchPhase2Rerank PRIVATE velaCore)
-add_dependencies(benchPhase2Rerank velaG4Int4Shader velaG4Fp32Shader)
+add_dependencies(benchPhase2Rerank velaInt4Shader velaInt8Shader)
 
 add_executable(benchPhase4Ablate gates/benchPhase4Ablate.c)
 target_compile_definitions(benchPhase4Ablate PRIVATE VELA_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders" VELA_BPF_OBJ_PATH="${CMAKE_BINARY_DIR}/bpf/scxVela.bpf.o")
 target_link_libraries(benchPhase4Ablate PRIVATE velaCore)
-add_dependencies(benchPhase4Ablate velaG4Int4Shader velaG4Fp32Shader velaBpfObj)
+add_dependencies(benchPhase4Ablate velaInt4Shader velaInt8Shader velaBpfObj)
 
 enable_testing()
 add_executable(testCore tests/testCore.c)
 target_compile_definitions(testCore PRIVATE VELA_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
 target_link_libraries(testCore PRIVATE velaCore)
-add_dependencies(testCore velaG4Int4Shader velaG4Fp32Shader)
+add_dependencies(testCore velaInt4Shader velaInt8Shader)
 add_test(NAME testCore COMMAND testCore)

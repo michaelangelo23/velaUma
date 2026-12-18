@@ -346,12 +346,12 @@ static int testFormatRoundTrip(void) {
     if (pst.nPages != 3 || pst.shardBytes != 3 * VELA_PAGE_BYTES) { unlink(sp); unlink(mp); return -1; }
 
     VelaMeta meta = {0};
-    uint8_t badRoot[32]; memcpy(badRoot, pst.rootHash, 32); badRoot[0] ^= 1u;
+    uint8_t badRoot[32]; memcpy(badRoot, pst.anchorHash, 32); badRoot[0] ^= 1u;
     if (velaMetaLoad(mp, badRoot, &meta) == 0) { velaMetaDestroy(&meta); unlink(sp); unlink(mp); return -1; }
-    if (velaMetaLoad(mp, pst.rootHash, &meta) != 0 || velaShardCheckSize(sp, &meta) != 0) {
+    if (velaMetaLoad(mp, pst.anchorHash, &meta) != 0 || velaShardCheckSize(sp, &meta) != 0) {
         unlink(sp); unlink(mp); return -1;
     }
-    if (!sha256Equal(meta.hdr.rootHash, pst.rootHash)) {
+    if (!sha256Equal(meta.hdr.anchorHash, pst.anchorHash)) {
         velaMetaDestroy(&meta); unlink(sp); unlink(mp); return -1;
     }
     velaMetaDestroy(&meta);
@@ -492,7 +492,7 @@ static int testVelaVkAndReplay(void) {
     int fd = -1, rc = -1;
 
     if (velaPackGenerate(pre, VELA_FMT_INT4, 500, 12345, &pst) != 0 ||
-        velaMetaLoad(mp, pst.rootHash, &meta) != 0) goto out;
+        velaMetaLoad(mp, pst.anchorHash, &meta) != 0) goto out;
 
     VelaRingCfg rcfg = {
         .nSlabs = 1, .slabBytes = 4 * 1024 * 1024, .pagesPerSlot = 4, .queueDepth = 16,
@@ -535,13 +535,13 @@ static int testVelaVkAndReplay(void) {
     if (velaPipeCandRerank(&vk, &ring, fd, &meta, dupCands, 4, q, 8, NULL, &candGot) == 0) goto out;
 
     VelaProofReport rep = {0};
-    if (velaProofVerifyOffline(prf, pst.rootHash, q, VELA_BYTES_VEC_INT4, 8, &rep) != 0 || rep.nVecsScored != 500) goto out;
+    if (velaProofVerifyOffline(prf, pst.anchorHash, q, VELA_BYTES_VEC_INT4, 8, &rep) != 0 || rep.nVecsScored != 500) goto out;
     /* Wrong expectedK or wrong expectedQuery must fail offline verification. */
-    if (velaProofVerifyOffline(prf, pst.rootHash, q, VELA_BYTES_VEC_INT4, 5, NULL) == 0) goto out;
+    if (velaProofVerifyOffline(prf, pst.anchorHash, q, VELA_BYTES_VEC_INT4, 5, NULL) == 0) goto out;
     uint8_t wrongQ[VELA_BYTES_VEC_INT4];
     memcpy(wrongQ, q, sizeof(wrongQ));
     wrongQ[0] ^= 0xFFu;
-    if (velaProofVerifyOffline(prf, pst.rootHash, wrongQ, VELA_BYTES_VEC_INT4, 8, NULL) == 0 || velaProofVerifyOffline(prf, pst.rootHash, q, 128, 8, NULL) == 0) goto out;
+    if (velaProofVerifyOffline(prf, pst.anchorHash, wrongQ, VELA_BYTES_VEC_INT4, 8, NULL) == 0 || velaProofVerifyOffline(prf, pst.anchorHash, q, 128, 8, NULL) == 0) goto out;
     rc = 0;
 
 out:
@@ -569,7 +569,7 @@ static int testVelaIndexCoarse(void) {
     int rc = -1;
 
     if (velaPackGenerate(pre, VELA_FMT_INT4, 4096, 555, &pst) != 0 ||
-        velaMetaLoad(mp, pst.rootHash, &meta) != 0) goto out;
+        velaMetaLoad(mp, pst.anchorHash, &meta) != 0) goto out;
     if (velaIndexBuildFromShard(sp, &meta, 16, &idx) != 0) goto out;
     if (idx.nBuckets != 16 || idx.nPages != meta.hdr.nPages || idx.ramBytes == 0) goto out;
 
@@ -588,6 +588,142 @@ out:
     velaIndexDestroy(&idx);
     velaMetaDestroy(&meta);
     unlink(sp); unlink(mp);
+    return rc;
+}
+
+
+static int testV2AnchorSubtreeAnd768d(void) {
+    /* 1. Test 64-page aligned subtree batch verify on nPages=130 (2 aligned 64-page subtrees + 2-page tail). */
+    uint8_t (*pages)[VELA_PAGE_BYTES] = malloc(130u * VELA_PAGE_BYTES);
+    uint8_t (*leaves)[VELA_HASH_BYTES] = malloc(130u * VELA_HASH_BYTES);
+    if (!pages || !leaves) { free(pages); free(leaves); return -1; }
+    for (uint64_t i = 0; i < 130; i++) {
+        memset(pages[i], (int)((i * 17 + 3) & 0xFF), VELA_PAGE_BYTES);
+        merkleLeafHash(i, pages[i], leaves[i]);
+    }
+    MerkleTree mt = {0};
+    int ok = (merkleBuild((const uint8_t (*)[VELA_HASH_BYTES])leaves, 130, &mt) == 0 &&
+              merkleVerifyAligned64(&mt, 0, pages[0], mt.root) &&
+              merkleVerifyAligned64(&mt, 64, pages[64], mt.root) &&
+              !merkleVerifyAligned64(&mt, 1, pages[1], mt.root));
+    /* Single-bit tamper inside aligned 64-page subtree must fail! */
+    pages[64 + 37][1234] ^= 0x04u;
+    if (merkleVerifyAligned64(&mt, 64, pages[64], mt.root)) ok = 0;
+    merkleDestroy(&mt);
+    free(pages);
+    free(leaves);
+    if (!ok) return -1;
+
+    /* 2. Test AVX2 Top-K scanner == scalar velaTopKPush parity on 4,096 scores with ties. */
+    int32_t scores[4096];
+    for (int i = 0; i < 4096; i++) scores[i] = ((i * 2654435761U) >> 20) - 2048;
+    VelaTopK tkSc = {0}, tkAvx = {0};
+    if (velaTopKInit(&tkSc, 10) != 0 || velaTopKInit(&tkAvx, 10) != 0) return -1;
+    for (int i = 0; i < 4096; i++) velaTopKPush(&tkSc, scores[i], 1000ULL + (uint64_t)i);
+    velaTopKScanContig(&tkAvx, scores, 4096, 1000ULL);
+    int scanOk = velaTopKEqual(&tkSc, &tkAvx);
+    velaTopKDestroy(&tkSc);
+    velaTopKDestroy(&tkAvx);
+    if (!scanOk) return -1;
+
+    /* 3. Test 768-d INT4 & INT8 .fvecs import + v2 anchorHash + GPU == AVX2 CPU bit-exact parity! */
+    const char *fvPath = "test768.fvecs";
+    const char *pre4   = "test768i4";
+    const char *pre8   = "test768i8";
+    char sp4[64], mp4[64], sp8[64], mp8[64], prf[64];
+    snprintf(sp4, sizeof(sp4), "%s.vshard", pre4); snprintf(mp4, sizeof(mp4), "%s.vmeta", pre4);
+    snprintf(sp8, sizeof(sp8), "%s.vshard", pre8); snprintf(mp8, sizeof(mp8), "%s.vmeta", pre8);
+    snprintf(prf, sizeof(prf), "%s.vprf",   pre4);
+
+    FILE *fp = fopen(fvPath, "wb");
+    if (!fp) return -1;
+    uint32_t dim768 = 768;
+    float fvec[768];
+    for (int n = 0; n < 75; n++) { /* 75 x 768-d -> 8 INT4 pages (10/pg) & 15 INT8 pages (5/pg) */
+        for (int d = 0; d < 768; d++) fvec[d] = (float)(((n * 31 + d * 17) % 101) - 50) * 0.02f;
+        if (fwrite(&dim768, 4, 1, fp) != 1 || fwrite(fvec, 4, 768, fp) != 768) { fclose(fp); unlink(fvPath); return -1; }
+    }
+    fclose(fp);
+
+    VelaPackStats ps4 = {0}, ps8 = {0};
+    VelaMeta m4 = {0}, m8 = {0};
+    VkCtx ctx = {0};
+    VelaRing ring = VELA_RING_INIT;
+    VelaVkEngine vk = {0};
+    VelaTopK g4[2] = {0}, o4[2] = {0}, g8[2] = {0}, o8[2] = {0}, c4 = {0};
+    int fd4 = -1, fd8 = -1, rc = -1;
+
+    if (velaPackFromFvecs(fvPath, pre4, VELA_FMT_INT4, 0, &ps4) != 0 ||
+        velaPackFromFvecs(fvPath, pre8, VELA_FMT_INT8, 0, &ps8) != 0 ||
+        velaMetaLoad(mp4, ps4.anchorHash, &m4) != 0 ||
+        velaMetaLoad(mp8, ps8.anchorHash, &m8) != 0) goto out768;
+
+    /* Format-confusion tamper test: cross-anchor (m4 anchor on m8 file) must fail! */
+    VelaMeta badM = {0};
+    if (velaMetaLoad(mp8, ps4.anchorHash, &badM) == 0) { velaMetaDestroy(&badM); goto out768; }
+
+    if (velaVkInitDevice(&ctx) != 0) goto out768;
+    VelaRingCfg rcfg = {
+        .nSlabs = 1, .slabBytes = 4 * 1024 * 1024, .pagesPerSlot = 16, .queueDepth = 16,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .sqPoll = false
+    };
+    if (velaRingInit(&ctx, &rcfg, &ring) != 0 ||
+        velaVkInit(&ctx, VELA_SHADER_DIR, 16, &vk) != 0) goto out768;
+
+    fd4 = open(sp4, O_RDONLY | O_DIRECT | O_CLOEXEC);
+    fd8 = open(sp8, O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (fd4 < 0 || fd8 < 0) goto out768;
+
+    uint8_t q4[2 * 384], q8[2 * 768];
+    for (size_t i = 0; i < sizeof(q4); i++) q4[i] = (uint8_t)((i * 41 + 7) & 0xFF);
+    for (size_t i = 0; i < sizeof(q8); i++) q8[i] = (uint8_t)((i * 23 + 11) & 0xFF);
+    for (int i = 0; i < 2; i++) {
+        if (velaTopKInit(&g4[i], 8) != 0 || velaTopKInit(&o4[i], 8) != 0 ||
+            velaTopKInit(&g8[i], 8) != 0 || velaTopKInit(&o8[i], 8) != 0) goto out768;
+    }
+    if (velaTopKInit(&c4, 8) != 0) goto out768;
+
+    /* CPU exact 768-d oracle */
+    int bf4 = open(sp4, O_RDONLY | O_CLOEXEC), bf8 = open(sp8, O_RDONLY | O_CLOEXEC);
+    if (bf4 < 0 || bf8 < 0) { if (bf4>=0) close(bf4); if (bf8>=0) close(bf8); goto out768; }
+    uint8_t pg[VELA_PAGE_BYTES];
+    for (uint64_t p = 0; p < m4.hdr.nPages; p++) {
+        if (pread(bf4, pg, VELA_PAGE_BYTES, (off_t)(p * VELA_PAGE_BYTES)) != VELA_PAGE_BYTES) { close(bf4); close(bf8); goto out768; }
+        velaCpuScorePageDim(VELA_FMT_INT4, 768, pg, p, m4.hdr.nVecs, q4, 2, g4);
+    }
+    for (uint64_t p = 0; p < m8.hdr.nPages; p++) {
+        if (pread(bf8, pg, VELA_PAGE_BYTES, (off_t)(p * VELA_PAGE_BYTES)) != VELA_PAGE_BYTES) { close(bf4); close(bf8); goto out768; }
+        velaCpuScorePageDim(VELA_FMT_INT8, 768, pg, p, m8.hdr.nVecs, q8, 2, g8);
+    }
+    close(bf4); close(bf8);
+
+    if (velaPipeScanRerank(&vk, &ring, fd4, &m4, q4, 2, 8, 2, true, o4, NULL) != 0 ||
+        !velaTopKEqual(&g4[0], &o4[0]) || !velaTopKEqual(&g4[1], &o4[1])) goto out768;
+    if (velaPipeScanRerank(&vk, &ring, fd8, &m8, q8, 2, 8, 2, true, o8, NULL) != 0 ||
+        !velaTopKEqual(&g8[0], &o8[0]) || !velaTopKEqual(&g8[1], &o8[1])) goto out768;
+
+    /* Coalesced batched candidate rerank + 768-d offline .vprf proof replay */
+    uint64_t cands[8] = { 7, 2, 5, 0, 6, 1, 4, 3 };
+    VelaProofReport rep = {0};
+    if (velaPipeCandRerank(&vk, &ring, fd4, &m4, cands, 8, q4, 8, prf, &c4) != 0 ||
+        !velaTopKEqual(&g4[0], &c4) ||
+        velaProofVerifyOffline(prf, ps4.anchorHash, q4, 384, 8, &rep) != 0 ||
+        rep.dim != 768 || rep.nVecsScored != 75) goto out768;
+    rc = 0;
+
+out768:
+    if (fd4 >= 0) close(fd4);
+    if (fd8 >= 0) close(fd8);
+    for (int i = 0; i < 2; i++) {
+        velaTopKDestroy(&g4[i]); velaTopKDestroy(&o4[i]);
+        velaTopKDestroy(&g8[i]); velaTopKDestroy(&o8[i]);
+    }
+    velaTopKDestroy(&c4);
+    velaVkDestroy(&vk);
+    velaRingDestroy(&ctx, &ring);
+    velaMetaDestroy(&m4); velaMetaDestroy(&m8);
+    vkCtxDestroy(&ctx);
+    unlink(fvPath); unlink(sp4); unlink(mp4); unlink(sp8); unlink(mp8); unlink(prf);
     return rc;
 }
 
@@ -611,6 +747,7 @@ int main(void) {
     if (testTopKAssociative() != 0)       { fprintf(stderr, "[FAIL] testTopKAssociative\n"); return 1; }
     if (testVelaVkAndReplay() != 0)       { fprintf(stderr, "[FAIL] testVelaVkAndReplay\n"); return 1; }
     if (testVelaIndexCoarse() != 0)       { fprintf(stderr, "[FAIL] testVelaIndexCoarse\n"); return 1; }
-    printf("[PASS] testCore: 14/14 unit + SHA-NI/RFC9162/Format/VelaRing/VelaVk/Pipe/Index/Replay/BPF tests passed\n");
+    if (testV2AnchorSubtreeAnd768d() != 0) { fprintf(stderr, "[FAIL] testV2AnchorSubtreeAnd768d\n"); return 1; }
+    printf("[PASS] testCore: 15/15 unit + v2 Anchor/Subtree64/AVX2/768d-GPU/fvecs/VelaRing/VelaVk/Pipe/Index/Replay/BPF tests passed\n");
     return 0;
 }

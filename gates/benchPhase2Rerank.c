@@ -206,6 +206,7 @@ static int runPosixPipelinedStagingVk(VelaVkEngine *vk, int fd, const VelaMeta *
                                       VkBufObj stagingBuf[2], void *stagingMap[2],
                                       VelaTopK *outTopK, double *outMs, double *outGmacS) {
     if (posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) != 0) return -1;
+    if (velaVkUploadQueries(vk, meta->hdr.fmt, meta->hdr.dim, queries, nQueries) != 0) return -1;
     for (uint32_t q = 0; q < nQueries; q++) velaTopKReset(&outTopK[q]);
 
     size_t chunkBytes = (size_t)P2_SLOT_PAGES * VELA_PAGE_BYTES;
@@ -250,7 +251,7 @@ static int runPosixPipelinedStagingVk(VelaVkEngine *vk, int fd, const VelaMeta *
         if (rdErr) { err = 1; break; }
         if (st == -1) break;
 
-        if (velaVkSubmitStaging(vk, cur, meta->hdr.fmt, &stagingBuf[cur], bDoc, nv, queries, nQueries) != 0) {
+        if (velaVkSubmitStaging(vk, cur, meta->hdr.fmt, meta->hdr.dim, &stagingBuf[cur], bDoc, nv / meta->hdr.vecsPerPage) != 0) {
             err = 1;
             break;
         }
@@ -409,8 +410,8 @@ int main(void) {
     VelaPackStats pk4 = {0}, pk8 = {0};
     if (velaPackGenerate(P2_INT4_PRE, VELA_FMT_INT4, P2_INT4_VECS, 1111, &pk4) != 0 ||
         velaPackGenerate(P2_INT8_PRE, VELA_FMT_INT8, P2_INT8_VECS, 2222, &pk8) != 0 ||
-        velaMetaLoad(mInt4, pk4.rootHash, &metaInt4) != 0 ||
-        velaMetaLoad(mInt8, pk8.rootHash, &metaInt8) != 0) {
+        velaMetaLoad(mInt4, pk4.anchorHash, &metaInt4) != 0 ||
+        velaMetaLoad(mInt8, pk8.anchorHash, &metaInt8) != 0) {
         fprintf(stderr, "[FAIL] Pack/load Phase 2 fixtures failed\n");
         goto cleanup;
     }
@@ -591,12 +592,12 @@ int main(void) {
 
     /* Offline no-GPU replay verification binding pinnedRoot + expectedQuery + expectedK */
     VelaProofReport prfRep = {0};
-    int offlineOk = (velaProofVerifyOffline(P2_PROOF_F, pk4.rootHash, qInt4, VELA_BYTES_VEC_INT4, P2_TOPK, &prfRep) == 0) ? 1 : 0;
+    int offlineOk = (velaProofVerifyOffline(P2_PROOF_F, pk4.anchorHash, qInt4, VELA_BYTES_VEC_INT4, P2_TOPK, &prfRep) == 0) ? 1 : 0;
     int prfTamperCaught = 0;
     /* 1. Wrong pinned root */
     {
         uint8_t badRoot[VELA_HASH_BYTES];
-        memcpy(badRoot, pk4.rootHash, VELA_HASH_BYTES);
+        memcpy(badRoot, pk4.anchorHash, VELA_HASH_BYTES);
         badRoot[0] ^= 0x01u;
         if (velaProofVerifyOffline(P2_PROOF_F, badRoot, qInt4, VELA_BYTES_VEC_INT4, P2_TOPK, NULL) != 0) prfTamperCaught++;
     }
@@ -605,31 +606,31 @@ int main(void) {
         uint8_t badQ[VELA_BYTES_VEC_INT4];
         memcpy(badQ, qInt4, sizeof(badQ));
         badQ[0] ^= 0x01u;
-        if (velaProofVerifyOffline(P2_PROOF_F, pk4.rootHash, badQ, sizeof(badQ), P2_TOPK, NULL) != 0) prfTamperCaught++;
+        if (velaProofVerifyOffline(P2_PROOF_F, pk4.anchorHash, badQ, sizeof(badQ), P2_TOPK, NULL) != 0) prfTamperCaught++;
     }
     /* 3. Flipped claimed Top-K score (checked restore + clean re-verify) */
-    if (flipBitInFile(P2_PROOF_F, 192, 0x01u) == 0) {
-        int badRc = velaProofVerifyOffline(P2_PROOF_F, pk4.rootHash, qInt4, VELA_BYTES_VEC_INT4, P2_TOPK, NULL);
-        if (flipBitInFile(P2_PROOF_F, 192, 0x01u) != 0) goto cleanup;
-        if (badRc != 0 && velaProofVerifyOffline(P2_PROOF_F, pk4.rootHash, qInt4, VELA_BYTES_VEC_INT4, P2_TOPK, NULL) == 0) prfTamperCaught++;
+    if (flipBitInFile(P2_PROOF_F, 256, 0x01u) == 0) {
+        int badRc = velaProofVerifyOffline(P2_PROOF_F, pk4.anchorHash, qInt4, VELA_BYTES_VEC_INT4, P2_TOPK, NULL);
+        if (flipBitInFile(P2_PROOF_F, 256, 0x01u) != 0) goto cleanup;
+        if (badRc != 0 && velaProofVerifyOffline(P2_PROOF_F, pk4.anchorHash, qInt4, VELA_BYTES_VEC_INT4, P2_TOPK, NULL) == 0) prfTamperCaught++;
     }
     /* 4. Flipped proof page byte (checked restore + clean re-verify) */
     struct stat pstStat;
     if (stat(P2_PROOF_F, &pstStat) == 0 && pstStat.st_size > 16) {
         if (flipBitInFile(P2_PROOF_F, pstStat.st_size - 1, 0x80u) == 0) {
-            int badRc = velaProofVerifyOffline(P2_PROOF_F, pk4.rootHash, qInt4, VELA_BYTES_VEC_INT4, P2_TOPK, NULL);
+            int badRc = velaProofVerifyOffline(P2_PROOF_F, pk4.anchorHash, qInt4, VELA_BYTES_VEC_INT4, P2_TOPK, NULL);
             if (flipBitInFile(P2_PROOF_F, pstStat.st_size - 1, 0x80u) != 0) goto cleanup;
-            if (badRc != 0 && velaProofVerifyOffline(P2_PROOF_F, pk4.rootHash, qInt4, VELA_BYTES_VEC_INT4, P2_TOPK, NULL) == 0) prfTamperCaught++;
+            if (badRc != 0 && velaProofVerifyOffline(P2_PROOF_F, pk4.anchorHash, qInt4, VELA_BYTES_VEC_INT4, P2_TOPK, NULL) == 0) prfTamperCaught++;
         }
     }
     /* 5. Truncated .vprf */
     if (copyFileWithDelta(P2_PROOF_F, P2_PROOF_T, -1) == 0) {
-        if (velaProofVerifyOffline(P2_PROOF_T, pk4.rootHash, qInt4, VELA_BYTES_VEC_INT4, P2_TOPK, NULL) != 0) prfTamperCaught++;
+        if (velaProofVerifyOffline(P2_PROOF_T, pk4.anchorHash, qInt4, VELA_BYTES_VEC_INT4, P2_TOPK, NULL) != 0) prfTamperCaught++;
         unlink(P2_PROOF_T);
     }
     /* 6. Trailing garbage byte in .vprf */
     if (copyFileWithDelta(P2_PROOF_F, P2_PROOF_T, +1) == 0) {
-        if (velaProofVerifyOffline(P2_PROOF_T, pk4.rootHash, qInt4, VELA_BYTES_VEC_INT4, P2_TOPK, NULL) != 0) prfTamperCaught++;
+        if (velaProofVerifyOffline(P2_PROOF_T, pk4.anchorHash, qInt4, VELA_BYTES_VEC_INT4, P2_TOPK, NULL) != 0) prfTamperCaught++;
         unlink(P2_PROOF_T);
     }
 
