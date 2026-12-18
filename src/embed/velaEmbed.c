@@ -2,6 +2,7 @@
 #include "velaEmbed.h"
 #include "velaTypes.h"
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -70,14 +71,22 @@ static uint64_t monoMs(void) {
 static bool hdrHasChunked(const char *hdrs, size_t hdrLen) {
     const char *needle = "transfer-encoding:";
     size_t nlen = strlen(needle);
-    for (size_t i = 0; i + nlen < hdrLen; i++) {
-        if (strncasecmp(hdrs + i, needle, nlen) == 0) {
-            const char *lineEnd = memchr(hdrs + i, '\r', hdrLen - i);
-            size_t lineLen = lineEnd ? (size_t)(lineEnd - (hdrs + i)) : (hdrLen - i);
+    size_t pos = 0;
+    while (pos < hdrLen) {
+        const char *cr = memchr(hdrs + pos, '\r', hdrLen - pos);
+        size_t lineLen = cr ? (size_t)(cr - (hdrs + pos)) : (hdrLen - pos);
+        if (lineLen >= nlen && strncasecmp(hdrs + pos, needle, nlen) == 0) {
             for (size_t j = nlen; j + 7u <= lineLen; j++) {
-                if (strncasecmp(hdrs + i + j, "chunked", 7) == 0) return true;
+                if (strncasecmp(hdrs + pos + j, "chunked", 7) == 0) {
+                    bool leftOk  = (j == nlen || hdrs[pos + j - 1] == ' ' || hdrs[pos + j - 1] == '\t' || hdrs[pos + j - 1] == ',');
+                    bool rightOk = (j + 7u == lineLen || hdrs[pos + j + 7u] == ' ' || hdrs[pos + j + 7u] == '\t' || hdrs[pos + j + 7u] == ',');
+                    if (leftOk && rightOk) return true;
+                }
             }
         }
+        if (!cr) break;
+        pos += lineLen + 1u;
+        if (pos < hdrLen && hdrs[pos] == '\n') pos++;
     }
     return false;
 }
@@ -114,7 +123,7 @@ static char *httpRequest(uint16_t port, const char *req, size_t reqLen, size_t *
     char *firstCr = memchr(buf, '\r', hdrLen);
     size_t statusLen = firstCr ? (size_t)(firstCr - buf) : hdrLen;
     if (statusLen < 12 || strncmp(buf, "HTTP/1.", 7) != 0 ||
-        (buf[7] != '0' && buf[7] != '1') || strncmp(buf + 8, " 200", 4) != 0) {
+        (buf[7] != '0' && buf[7] != '1') || strncmp(buf + 8, " 200", 4) != 0 || (statusLen > 12 && buf[12] != ' ')) {
         free(buf); return NULL;
     }
 
@@ -142,6 +151,7 @@ static char *httpRequest(uint16_t port, const char *req, size_t reqLen, size_t *
     while (p < end) {
         char *crlf = strstr(p, "\r\n");
         if (!crlf || crlf == p) { free(out); free(buf); return NULL; }
+        if (!isxdigit((unsigned char)*p)) { free(out); free(buf); return NULL; }
         errno = 0;
         char *hexEnd = NULL;
         unsigned long chunkSz = strtoul(p, &hexEnd, 16);
@@ -149,7 +159,13 @@ static char *httpRequest(uint16_t port, const char *req, size_t reqLen, size_t *
             free(out); free(buf); return NULL;
         }
         p = crlf + 2;
-        if (chunkSz == 0) { gotZero = true; break; }
+        if (chunkSz == 0) {
+            if ((size_t)(end - p) < 2u || p[0] != '\r' || p[1] != '\n') {
+                free(out); free(buf); return NULL;
+            }
+            gotZero = true;
+            break;
+        }
         if (chunkSz > (size_t)(end - p) || (size_t)(end - p) - chunkSz < 2u ||
             p[chunkSz] != '\r' || p[chunkSz + 1u] != '\n') {
             free(out); free(buf); return NULL;
@@ -234,7 +250,7 @@ int velaEmbedOpen(const char *urlOpt, const char *modelPathOpt,
 
     char portStr[16], ldEnv[560];
     snprintf(portStr, sizeof(portStr), "%u", spawnPort);
-    snprintf(ldEnv, sizeof(ldEnv), "LD_LIBRARY_PATH=%s", libDir);
+    if (snprintf(ldEnv, sizeof(ldEnv), "LD_LIBRARY_PATH=%s", libDir) >= (int)sizeof(ldEnv)) return -1;
     char *childEnvp[] = { ldEnv, "PATH=/usr/bin:/bin", NULL };
     char *childArgv[] = {
         (char *)binPath,
@@ -250,10 +266,12 @@ int velaEmbedOpen(const char *urlOpt, const char *modelPathOpt,
         NULL
     };
 
+    pid_t parentPid = getpid();
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
         (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (getppid() != parentPid) _exit(127);
         int devNull = open("/dev/null", O_RDWR);
         if (devNull >= 0) {
             dup2(devNull, STDIN_FILENO);
