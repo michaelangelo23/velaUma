@@ -1,7 +1,6 @@
 #define _GNU_SOURCE
 #include "velaTopK.h"
 #include "gateStats.h"
-#include <cpuid.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <immintrin.h>
@@ -17,9 +16,7 @@ static bool cpuHasAvx2(void) {
     static int cached = -1;
     int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
     if (v >= 0) return v != 0;
-    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-    int ok = 0;
-    if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && (ebx & bit_AVX2) != 0) ok = 1;
+    int ok = __builtin_cpu_supports("avx2") ? 1 : 0;
     __atomic_store_n(&cached, ok, __ATOMIC_RELAXED);
     return ok != 0;
 #else
@@ -112,7 +109,7 @@ static void scanContigAvx2(VelaTopK *tk, const int32_t *scores, uint32_t n, uint
     int32_t thresh = tk->items[tk->cap - 1u].score;
     /* Check score >= thresh via !(thresh > score) == (score > thresh - 1), safe when thresh > INT32_MIN. */
     __m256i vThresh = _mm256_set1_epi32(thresh);
-    for (; i + 8u <= n; i += 8u) {
+    for (; n >= 8u && i <= n - 8u; i += 8u) {
         __m256i v = _mm256_loadu_si256((const __m256i *)(scores + i));
         __m256i lt = _mm256_cmpgt_epi32(vThresh, v); /* 1 iff v < thresh */
         int mask = _mm256_movemask_ps(_mm256_castsi256_ps(lt));
@@ -366,6 +363,18 @@ int velaProofWrite(const char *path, const VelaMeta *meta, const uint8_t *queryV
     if (rc == 0 && fdatasync(fd) != 0) rc = -1;
     if (close(fd) != 0) rc = -1;
     if (rc == 0 && rename(tmpPath, path) != 0) rc = -1;
+    if (rc == 0) {
+        char dBuf[560];
+        const char *sl = strrchr(path, '/');
+        if (!sl) strcpy(dBuf, ".");
+        else if (sl == path) strcpy(dBuf, "/");
+        else { size_t dn = (size_t)(sl - path); if (dn < sizeof(dBuf)) { memcpy(dBuf, path, dn); dBuf[dn] = '\0'; } else dBuf[0] = '\0'; }
+        if (dBuf[0]) {
+            int dfd = open(dBuf, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (dfd < 0 || fsync(dfd) != 0) rc = -1;
+            if (dfd >= 0) close(dfd);
+        }
+    }
     if (rc != 0) unlink(tmpPath);
     return rc;
 }
@@ -390,7 +399,7 @@ int velaProofVerifyOffline(const char *path, const uint8_t pinnedAnchor[VELA_HAS
         hdr.nCandPages == 0 || hdr.nCandPages > VELA_MAX_PROOF_PAGES ||
         hdr.nVecsTotal == 0 || hdr.nPagesTotal == 0 ||
         hdr.nPagesTotal > VELA_MAX_MERKLE_PAGES ||
-        !isfinite(hdr.scale) || hdr.scale <= 0.0f ||
+        !isfinite(hdr.scale) || hdr.scale <= 0.0f || hdr.nProbe != 0 ||
         memcmp(hdr.reserved, zeroRes, sizeof(zeroRes)) != 0) {
         close(fd); return -1;
     }

@@ -40,7 +40,7 @@ static int readAll(int fd, void *buf, size_t len) {
     return 0;
 }
 
-static void fsyncParentDir(const char *path) {
+static int fsyncParentDir(const char *path) {
     char dirBuf[560];
     const char *slash = strrchr(path, '/');
     if (!slash) {
@@ -49,15 +49,15 @@ static void fsyncParentDir(const char *path) {
         strcpy(dirBuf, "/");
     } else {
         size_t n = (size_t)(slash - path);
-        if (n >= sizeof(dirBuf)) return;
+        if (n >= sizeof(dirBuf)) return -1;
         memcpy(dirBuf, path, n);
         dirBuf[n] = '\0';
     }
     int dfd = open(dirBuf, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd >= 0) {
-        (void)fsync(dfd);
-        close(dfd);
-    }
+    if (dfd < 0) return -1;
+    int rc = fsync(dfd);
+    int crc = close(dfd);
+    return (rc == 0 && crc == 0) ? 0 : -1;
 }
 
 static inline uint64_t splitMix64(uint64_t *s) {
@@ -75,7 +75,7 @@ uint32_t velaVecBytes(uint32_t fmt, uint32_t dim) {
 
 bool velaDimValid(uint32_t fmt, uint32_t dim) {
     if ((fmt != VELA_FMT_INT4 && fmt != VELA_FMT_INT8) ||
-        dim < 8u || dim > VELA_MAX_DIM || (dim % 8u) != 0) {
+        dim < 128u || dim > VELA_MAX_DIM || (dim % 8u) != 0) {
         return false;
     }
     uint32_t vb = velaVecBytes(fmt, dim);
@@ -115,14 +115,19 @@ void velaUnpackInt4Vec(const uint8_t src[VELA_BYTES_VEC_INT4], int8_t dst[VELA_V
     velaUnpackInt4VecDim(src, VELA_VEC_DIM, dst);
 }
 
+static inline float clampF(float x, float lo, float hi) {
+    if (!isfinite(x)) return 0.0f;
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
 void velaQuantizeF32ToInt4(const float *src, uint32_t dim, float scale, uint8_t *dst) {
     float inv = (scale > 1e-12f) ? (1.0f / scale) : 1.0f;
     uint32_t half = dim / 2u;
     for (uint32_t i = 0; i < half; i++) {
-        int v0 = (int)lrintf(src[2u * i] * inv);
-        int v1 = (int)lrintf(src[2u * i + 1u] * inv);
-        if (v0 < -8) v0 = -8; else if (v0 > 7) v0 = 7;
-        if (v1 < -8) v1 = -8; else if (v1 > 7) v1 = 7;
+        int v0 = (int)lrintf(clampF(src[2u * i] * inv, -8.0f, 7.0f));
+        int v1 = (int)lrintf(clampF(src[2u * i + 1u] * inv, -8.0f, 7.0f));
         dst[i] = (uint8_t)(((uint32_t)v0 & 0x0Fu) | (((uint32_t)v1 & 0x0Fu) << 4));
     }
 }
@@ -130,8 +135,7 @@ void velaQuantizeF32ToInt4(const float *src, uint32_t dim, float scale, uint8_t 
 void velaQuantizeF32ToInt8(const float *src, uint32_t dim, float scale, int8_t *dst) {
     float inv = (scale > 1e-12f) ? (1.0f / scale) : 1.0f;
     for (uint32_t i = 0; i < dim; i++) {
-        int v = (int)lrintf(src[i] * inv);
-        if (v < -127) v = -127; else if (v > 127) v = 127;
+        int v = (int)lrintf(clampF(src[i] * inv, -127.0f, 127.0f));
         dst[i] = (int8_t)v;
     }
 }
@@ -247,10 +251,8 @@ static int writeMetaAndRename(const char *shardPath, const char *shardTmp,
     if (close(mfd) != 0) rc = -1;
 
     if (rc == 0) {
-        if (rename(shardTmp, shardPath) != 0 || rename(metaTmp, metaPath) != 0) {
+        if (rename(shardTmp, shardPath) != 0 || rename(metaTmp, metaPath) != 0 || fsyncParentDir(metaPath) != 0) {
             rc = -1;
-        } else {
-            fsyncParentDir(metaPath);
         }
     }
 
@@ -286,6 +288,9 @@ int velaPackFromF32(const char *prefix, uint32_t fmt, uint32_t dim, const float 
         return -1;
     }
 
+    for (uint64_t i = 0; i < nVecs * (uint64_t)dim; i++) {
+        if (!isfinite(vecs[i])) return -1;
+    }
     float scale = (isfinite(scaleOpt) && scaleOpt > 0.0f)
         ? scaleOpt : velaCalibrateScaleF32(vecs, nVecs, dim, fmt);
 
@@ -359,7 +364,10 @@ int velaPackFromFvecs(const char *fvecsPath, const char *outPrefix, uint32_t fmt
 
     uint64_t nVecs = (uint64_t)st.st_size / (uint64_t)recBytes;
     if (maxVecsOpt > 0 && maxVecsOpt < nVecs) nVecs = maxVecsOpt;
-    if (nVecs == 0 || nVecs > (uint64_t)SIZE_MAX / ((size_t)dim * sizeof(float))) {
+    uint32_t vppChk = velaVecsPerPage(fmt, dim);
+    if (nVecs == 0 || vppChk == 0 ||
+        ((nVecs - 1ULL) / (uint64_t)vppChk + 1ULL) > VELA_MAX_MERKLE_PAGES ||
+        nVecs > (uint64_t)SIZE_MAX / ((size_t)dim * sizeof(float))) {
         close(fd); return -1;
     }
 
@@ -564,8 +572,7 @@ int velaMetaBindSidecars(const char *metaPath, const uint8_t *idxHashOpt,
     }
     if (close(fd) != 0) rc = -1;
     if (rc == 0) {
-        if (rename(tmpPath, metaPath) != 0) rc = -1;
-        else fsyncParentDir(metaPath);
+        if (rename(tmpPath, metaPath) != 0 || fsyncParentDir(metaPath) != 0) rc = -1;
     }
     if (rc != 0) unlink(tmpPath);
     if (rc == 0 && outAnchor) memcpy(outAnchor, hdr.anchorHash, VELA_HASH_BYTES);

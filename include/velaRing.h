@@ -30,6 +30,7 @@ typedef struct {
     uint32_t        slotBytes;
     uint32_t        slotsPerSlab;
     uint32_t        nSlots;
+    uint64_t        ringId;
     SlotMeta       *meta;
     struct io_uring ring;
     int             regShardFd;
