@@ -529,8 +529,18 @@ static int testVelaVkAndReplay(void) {
     if (velaPipeCandRerank(&vk, &ring, fd, &meta, cands, 8, q, 8, prf, &candGot) != 0 ||
         !velaTopKEqual(&gold[0], &candGot)) goto out;
 
+    /* Duplicate candidate page must be rejected up front before GPU scoring. */
+    uint64_t dupCands[4] = { 0, 2, 2, 5 };
+    if (velaPipeCandRerank(&vk, &ring, fd, &meta, dupCands, 4, q, 8, NULL, &candGot) == 0) goto out;
+
     VelaProofReport rep = {0};
-    if (velaProofVerifyOffline(prf, pst.rootHash, &rep) != 0 || rep.nVecsScored != 500) goto out;
+    if (velaProofVerifyOffline(prf, pst.rootHash, q, 8, &rep) != 0 || rep.nVecsScored != 500) goto out;
+    /* Wrong expectedK or wrong expectedQuery must fail offline verification. */
+    if (velaProofVerifyOffline(prf, pst.rootHash, q, 5, NULL) == 0) goto out;
+    uint8_t wrongQ[VELA_BYTES_VEC_INT4];
+    memcpy(wrongQ, q, sizeof(wrongQ));
+    wrongQ[0] ^= 0xFFu;
+    if (velaProofVerifyOffline(prf, pst.rootHash, wrongQ, 8, NULL) == 0) goto out;
     rc = 0;
 
 out:

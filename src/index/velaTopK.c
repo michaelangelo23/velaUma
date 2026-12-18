@@ -212,6 +212,7 @@ int velaProofWrite(const char *path, const VelaMeta *meta, const uint8_t *queryV
 }
 
 int velaProofVerifyOffline(const char *path, const uint8_t pinnedRoot[VELA_HASH_BYTES],
+                           const uint8_t *expectedQueryOpt, uint32_t expectedKOpt,
                            VelaProofReport *outReport) {
     if (!path || !pinnedRoot) return -1;
     uint64_t t0 = nowMonoNs();
@@ -250,6 +251,9 @@ int velaProofVerifyOffline(const char *path, const uint8_t pinnedRoot[VELA_HASH_
 
     uint8_t queryVec[VELA_BYTES_VEC_INT8] = {0};
     if (readAll(fd, queryVec, vBytes) != 0) { close(fd); return -1; }
+    if (expectedQueryOpt && memcmp(queryVec, expectedQueryOpt, vBytes) != 0) {
+        close(fd); return -1;
+    }
 
     VelaTopK claimed = {0}, recomputed = {0};
     if (velaTopKInit(&claimed, hdr.k) != 0 || velaTopKInit(&recomputed, hdr.k) != 0) {
@@ -310,12 +314,19 @@ int velaProofVerifyOffline(const char *path, const uint8_t pinnedRoot[VELA_HASH_
         velaCpuScorePage(hdr.fmt, page, pageIdx, hdr.nVecsTotal, queryVec, 1, &recomputed);
     }
 
-    /* Require exact EOF (no trailing unauthenticated bytes). */
+    /* Require exact EOF with EINTR retry. */
     uint8_t extra = 0;
-    ssize_t tail = read(fd, &extra, 1);
+    ssize_t tail;
+    do {
+        tail = read(fd, &extra, 1);
+    } while (tail < 0 && errno == EINTR);
     if (tail != 0) bad = 1;
     close(fd);
 
+    if (!bad && expectedKOpt > 0) {
+        uint64_t expCount = (vecsScored < expectedKOpt) ? vecsScored : (uint64_t)expectedKOpt;
+        if ((uint64_t)hdr.k != expCount) bad = 1;
+    }
     if (!bad && !velaTopKEqual(&claimed, &recomputed)) bad = 1;
 
     uint64_t t1 = nowMonoNs();

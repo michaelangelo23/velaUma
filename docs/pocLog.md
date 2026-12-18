@@ -111,3 +111,22 @@
   - **Page-Cache Bypass (`mincore` pre/post):** `INT4 = 0/0`, `INT8 = 0/0` cached pages `[PASS]`.
   - **Adversarial Tamper & Quarantine Proof:** Clean pre/post control scans `6/6`, shard attacks caught **`5/5`** (pages 0/512/1023 bit-flips + intra-slot swap + cross-slot swap), metadata attacks caught **`3/3`** (wrong pinned root, reserved byte flip, leaf byte flip), real quarantined GPU-gate refusals **`6`** `[PASS]`.
 - **Unit Tests:** `testCore` `11/11` (`+testShaNiNist` exhaustive `0..256 B` x 3 chunk splits + `2^61` overflow + cap, `+testMerkleRfc9162` exhaustive `n=1..65`, `+testFormatRoundTrip` w/ pinned root, `+testVelaRingLifecycle` w/ `slotClaiming`, timeline `-EBUSY`, & quarantine `[PASS]`).
+
+## Phase 2 - `velaVk` Timeline Reranker + 3-Stage `velaPipe` + Offline `velaReplay` (`[PASS]`, `2026-12-18`)
+- **Objective:** Wire `velaRing` zero-copy `memfd`/`udmabuf` slots directly into Vega 3 Vulkan 1.3 compute pipelines (`g4Int4Fp16x2.spv` + `g4Int8Fp32.spv`) via `VK_KHR_timeline_semaphore` + `VK_EXT_queue_family_foreign` acquire/release barriers (`velaVk`), overlap NVMe `O_DIRECT` + `4T` `SHA-NI` RFC 9162 + async Vega 3 compute (`velaPipe`), prove bit-exactness vs CPU oracle and 100-query randomized out-of-order determinism, and verify standalone `.vprf` proof bundles offline with zero GPU (`velaReplay`).
+- **Hardening Applied (`6bf2c61` -> Phase 2 Final):**
+  - Reordered `velaVkSubmitSlot` to record/validate command buffers before `velaRingMarkGpuInflight` and quarantine on `vkQueueSubmit` failure, added `velaVkDrainAbort` (`vkDeviceWaitIdle` + slot quarantine) and explicit `vkFreeCommandBuffers` in `velaVkDestroy`, guarded staging job slots against active pipeline jobs, upgraded POSIX+staging baseline to a fair **double-buffered 2-stage pipelined** `pread`+`memcpy`+async-Vulkan engine, switched `velaPipe` condvars to `CLOCK_MONOTONIC`, capped concurrent GPU jobs to `< ring->nSlots` (eliminating small-ring deadlock), quarantined all unsubmitted/aborted slots on error without leaks, rejected duplicate/out-of-range candidate pages up front in `velaPipeCandRerank` with synced `velaRingCopyVerifiedSlot`, added optional `expectedQueryOpt` and `expectedKOpt` + `EINTR`-safe EOF check to `velaProofVerifyOffline`, and added paired trial CIs + replicated `CPU 4T INT8` + pre/post `mincore` on both shards + 6 `.vprf` tamper tests.
+- **Final Verified Result (`results/phase2Rerank.json`, `Linux 6.14.0-37-generic`, `gov=performance`, `dpm=high`, `rotated_6x10_1warmup`, `N=10`, `tCrit95=2.262157`, `1,000,000` vecs, `Q=8`, `K=10`):**
+  - **CPU `4T` `INT4` Oracle (`61.04 MiB`):** `238.871 ms` mean (`CI [235.532, 242.210]`, `4.288 GMAC/s`)
+  - **CPU `4T` `INT8` Oracle (`122.07 MiB`):** `161.670 ms` mean (`CI [158.106, 165.234]`, `6.339 GMAC/s`)
+  - **Pipelined `2x` POSIX `pread` + Vulkan Staging (`INT4 Q=8`):** `88.800 ms` mean (`CI [86.177, 91.423]`, `11.549 GMAC/s`)
+  - **`Vela-UMA` Unverified `udmabuf` (`INT4 Q=8`):** `43.490 ms` mean (`CI [42.149, 44.831]`, `23.585 GMAC/s`)
+  - **`Vela-UMA` FULL Verified (`INT4 Q=8`, `61.04 MiB`):** **`49.445 ms`** mean / `49.155 ms` med (`CI [48.394, 50.496]`, **`20.726 GMAC/s`**, `1235.37 MiB/s`)
+  - **`Vela-UMA` FULL Verified (`INT8 Q=8`, `122.07 MiB`):** **`79.487 ms`** mean / `79.523 ms` med (`CI [79.380, 79.594]`, `12.883 GMAC/s`, **`1535.73 MiB/s`**)
+  - **Paired Trial Speedups & Verify Tax (`95%` Student-t CI):**
+    - `INT4` vs `CPU 4T`: **`4.83x`** (`CI [4.72x, 4.95x]`)
+    - `INT4` vs Pipelined `POSIX+staging`: **`1.80x`** (`CI [1.74x, 1.86x]`)
+    - `INT8` vs `CPU 4T`: **`2.03x`** (`CI [1.99x, 2.08x]`)
+    - `INT4` Verify Tax vs Unverified: **`+13.90%`** (`CI [+9.43%, +18.37%]`)
+  - **Exactness, Page-Cache Bypass & Offline Replay:** `60/60` bit-exact Top-10 scans, **`100/100`** randomized out-of-order candidate reranks (`256` pages = `16,384` vecs), offline no-GPU replay **`1/1`** (`3.252 ms`), `.vprf` tamper rejection **`6/6`** (bad root, bad query, score flip, page flip, truncation, trailing byte), `mincore` pre/post `INT4 = 0/0`, `INT8 = 0/0` `[PASS]`.
+- **Unit Tests:** `testCore` `13/13` (`+testTopKAssociative`, `+testVelaVkAndReplay` w/ duplicate-page & expectedQuery/K rejection `[PASS]`).

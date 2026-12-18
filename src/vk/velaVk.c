@@ -16,13 +16,8 @@ int velaVkInitDevice(VkCtx *ctx) {
         VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
         VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME
     };
-    VkPhysicalDevice16BitStorageFeatures feat16 = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
-        .storageBuffer16BitAccess = VK_TRUE
-    };
     VkPhysicalDeviceVulkan12Features feat12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-        .pNext = &feat16,
         .shaderFloat16 = VK_TRUE,
         .timelineSemaphore = VK_TRUE
     };
@@ -176,6 +171,7 @@ void velaVkDestroy(VelaVkEngine *e) {
         vkDeviceWaitIdle(dev);
         for (uint32_t i = 0; i < VELA_VK_MAX_INFLIGHT; i++) {
             VelaVkJob *j = &e->jobs[i];
+            if (j->cmd && e->ctx->cmdPool) vkFreeCommandBuffers(dev, e->ctx->cmdPool, 1, &j->cmd);
             if (j->qMap && j->qBuf.mem)     vkUnmapMemory(dev, j->qBuf.mem);
             if (j->outMap && j->outBuf.mem) vkUnmapMemory(dev, j->outBuf.mem);
             vkCtxFreeBuf(e->ctx, &j->outBuf);
@@ -205,6 +201,15 @@ int velaVkSubmitSlot(VelaVkEngine *e, VelaRing *r, uint32_t fmt, uint32_t slotId
     uint32_t vecBytes = (fmt == VELA_FMT_INT4) ? VELA_BYTES_VEC_INT4 : VELA_BYTES_VEC_INT8;
     uint32_t kWords   = (fmt == VELA_FMT_INT4) ? 16u : 32u;
     const SlotMeta *m = &r->meta[slotIdx];
+
+    /* Pre-check state before recording commands so caller sees refusal without touching VK objects. */
+    uint32_t curState = __atomic_load_n(&m->state, __ATOMIC_ACQUIRE);
+    if (requireVerified) {
+        if (curState != (uint32_t)slotGpuReady || m->verified != 1) return -1;
+    } else {
+        if (curState != (uint32_t)slotVerifying) return -1;
+    }
+
     size_t slotLen = (size_t)m->pageCnt * (size_t)VELA_PAGE_BYTES;
     if ((size_t)nVecs * (size_t)vecBytes > slotLen) return -1;
 
@@ -213,12 +218,6 @@ int velaVkSubmitSlot(VelaVkEngine *e, VelaRing *r, uint32_t fmt, uint32_t slotId
         if (!e->jobs[i].active) { jobIdx = i; break; }
     }
     if (jobIdx >= VELA_VK_MAX_INFLIGHT) return -1;
-
-    uint64_t tlTarget = e->nextTl++;
-    int gateRc = requireVerified
-        ? velaRingMarkGpuInflight(r, slotIdx, tlTarget)
-        : velaRingMarkGpuInflightUnverified(r, slotIdx, tlTarget);
-    if (gateRc != 0) return -1;
 
     VelaVkJob *j = &e->jobs[jobIdx];
     memcpy(j->qMap, queries, (size_t)nQueries * vecBytes);
@@ -287,7 +286,17 @@ int velaVkSubmitSlot(VelaVkEngine *e, VelaRing *r, uint32_t fmt, uint32_t slotId
     vkCmdPipelineBarrier(j->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                          0, 0, NULL, 2, rels, 0, NULL);
-    if (vkEndCommandBuffer(j->cmd) != VK_SUCCESS) return -1;
+    if (vkEndCommandBuffer(j->cmd) != VK_SUCCESS) {
+        (void)vkResetCommandBuffer(j->cmd, 0);
+        return -1;
+    }
+
+    /* Mark slot GPU-inflight only after command buffer recording succeeds; quarantine on vkQueueSubmit error. */
+    uint64_t tlTarget = e->nextTl++;
+    int gateRc = requireVerified
+        ? velaRingMarkGpuInflight(r, slotIdx, tlTarget)
+        : velaRingMarkGpuInflightUnverified(r, slotIdx, tlTarget);
+    if (gateRc != 0) return -1;
 
     VkTimelineSemaphoreSubmitInfo tlSi = {
         .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
@@ -303,6 +312,7 @@ int velaVkSubmitSlot(VelaVkEngine *e, VelaRing *r, uint32_t fmt, uint32_t slotId
         .pSignalSemaphores = &e->tlSem
     };
     if (vkQueueSubmit(e->ctx->queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) {
+        velaRingQuarantineSlot(r, slotIdx);
         return -1;
     }
 
@@ -349,30 +359,41 @@ int velaVkWaitAndMerge(VelaVkEngine *e, VelaRing *r, uint32_t jobIdx, uint64_t n
         }
     }
 
-    int relRc = velaRingReleaseSlot(r, j->ringSlotIdx, tlDone);
+    if (velaRingReleaseSlot(r, j->ringSlotIdx, tlDone) != 0) {
+        return -1;
+    }
     j->active = false;
-    return relRc;
+    return 0;
 }
 
-int velaVkScoreHostStaging(VelaVkEngine *e, uint32_t fmt, const uint8_t *hostVecs,
-                           uint64_t baseDocId, uint32_t nVecs, uint64_t nVecsTotal,
-                           const uint8_t *queries, uint32_t nQueries,
-                           VkBufObj *stagingBuf, void *stagingMap, VelaTopK *topKPerQ) {
-    if (!e || !e->initialized || !hostVecs || !queries || !stagingBuf || !stagingMap || !topKPerQ ||
+void velaVkDrainAbort(VelaVkEngine *e, VelaRing *r) {
+    if (!e || !e->initialized) return;
+    if (e->ctx && e->ctx->dev) vkDeviceWaitIdle(e->ctx->dev);
+    for (uint32_t i = 0; i < VELA_VK_MAX_INFLIGHT; i++) {
+        if (e->jobs[i].active) {
+            if (r && r->initialized) velaRingQuarantineSlot(r, e->jobs[i].ringSlotIdx);
+            e->jobs[i].active = false;
+        }
+    }
+}
+
+int velaVkSubmitStaging(VelaVkEngine *e, uint32_t jobSlot, uint32_t fmt,
+                        const VkBufObj *stagingBuf, uint64_t baseDocId, uint32_t nVecs,
+                        const uint8_t *queries, uint32_t nQueries) {
+    if (!e || !e->initialized || !stagingBuf || !queries ||
+        jobSlot >= VELA_VK_MAX_INFLIGHT || e->jobs[jobSlot].active ||
         (fmt != VELA_FMT_INT4 && fmt != VELA_FMT_INT8) ||
         nVecs == 0 || nVecs > e->maxVecsPerSlot ||
         nQueries == 0 || nQueries > VELA_VK_MAX_QUERIES) {
         return -1;
     }
+
     uint32_t vecBytes = (fmt == VELA_FMT_INT4) ? VELA_BYTES_VEC_INT4 : VELA_BYTES_VEC_INT8;
     uint32_t kWords   = (fmt == VELA_FMT_INT4) ? 16u : 32u;
     size_t dbBytes = (size_t)nVecs * vecBytes;
     if (dbBytes > stagingBuf->bytes) return -1;
 
-    /* Copy host POSIX pread payload into Vulkan staging buffer (mimics POSIX+staging baseline). */
-    memcpy(stagingMap, hostVecs, dbBytes);
-
-    VelaVkJob *j = &e->jobs[0];
+    VelaVkJob *j = &e->jobs[jobSlot];
     memcpy(j->qMap, queries, (size_t)nQueries * vecBytes);
 
     VkDescriptorBufferInfo dbInfo  = { .buffer = stagingBuf->buf, .offset = 0, .range = dbBytes };
@@ -411,7 +432,10 @@ int velaVkScoreHostStaging(VelaVkEngine *e, uint32_t fmt, const uint8_t *hostVec
     };
     vkCmdPipelineBarrier(j->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &outBar, 0, NULL);
-    if (vkEndCommandBuffer(j->cmd) != VK_SUCCESS) return -1;
+    if (vkEndCommandBuffer(j->cmd) != VK_SUCCESS) {
+        (void)vkResetCommandBuffer(j->cmd, 0);
+        return -1;
+    }
 
     uint64_t tlTarget = e->nextTl++;
     VkTimelineSemaphoreSubmitInfo tlSi = {
@@ -425,19 +449,34 @@ int velaVkScoreHostStaging(VelaVkEngine *e, uint32_t fmt, const uint8_t *hostVec
     };
     if (vkQueueSubmit(e->ctx->queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return -1;
 
+    j->nVecs     = nVecs;
+    j->nQueries  = nQueries;
+    j->baseDocId = baseDocId;
+    j->tlTarget  = tlTarget;
+    j->active    = true;
+    return 0;
+}
+
+int velaVkWaitStagingMerge(VelaVkEngine *e, uint32_t jobSlot, uint64_t nVecsTotal,
+                           VelaTopK *topKPerQ) {
+    if (!e || !e->initialized || jobSlot >= VELA_VK_MAX_INFLIGHT || !topKPerQ) return -1;
+    VelaVkJob *j = &e->jobs[jobSlot];
+    if (!j->active) return -1;
+
     VkSemaphoreWaitInfo wi = {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-        .semaphoreCount = 1, .pSemaphores = &e->tlSem, .pValues = &tlTarget
+        .semaphoreCount = 1, .pSemaphores = &e->tlSem, .pValues = &j->tlTarget
     };
     if (vkWaitSemaphores(e->ctx->dev, &wi, 10000000000ULL) != VK_SUCCESS) return -1;
 
-    uint64_t valid = (baseDocId < nVecsTotal) ? (nVecsTotal - baseDocId) : 0;
-    if (valid > nVecs) valid = nVecs;
-    for (uint32_t q = 0; q < nQueries; q++) {
-        const int32_t *scores = j->outMap + (size_t)q * nVecs;
+    uint64_t valid = (j->baseDocId < nVecsTotal) ? (nVecsTotal - j->baseDocId) : 0;
+    if (valid > j->nVecs) valid = j->nVecs;
+    for (uint32_t q = 0; q < j->nQueries; q++) {
+        const int32_t *scores = j->outMap + (size_t)q * j->nVecs;
         for (uint64_t v = 0; v < valid; v++) {
-            velaTopKPush(&topKPerQ[q], scores[v], baseDocId + v);
+            velaTopKPush(&topKPerQ[q], scores[v], j->baseDocId + v);
         }
     }
+    j->active = false;
     return 0;
 }

@@ -1,18 +1,29 @@
 #include "velaTopK.h"
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void usage(void) {
-    fprintf(stderr, "usage: velaReplay --proof FILE.vprf --root HEX64\n");
+    fprintf(stderr, "usage: velaReplay --proof FILE.vprf --root HEX64 [--k N]\n");
 }
 
 int main(int argc, char **argv) {
     const char *proofPath = NULL;
     const char *rootHex = NULL;
+    uint32_t expectedK = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--proof") == 0 && i + 1 < argc) proofPath = argv[++i];
         else if (strcmp(argv[i], "--root") == 0 && i + 1 < argc) rootHex = argv[++i];
-        else { usage(); return 1; }
+        else if (strcmp(argv[i], "--k") == 0 && i + 1 < argc) {
+            const char *s = argv[++i];
+            if (s[0] < '1' || s[0] > '9') { usage(); return 1; }
+            errno = 0;
+            char *end = NULL;
+            unsigned long v = strtoul(s, &end, 10);
+            if (errno != 0 || !end || *end != '\0' || v == 0 || v > VELA_MAX_TOPK) { usage(); return 1; }
+            expectedK = (uint32_t)v;
+        } else { usage(); return 1; }
     }
     if (!proofPath || !rootHex) { usage(); return 1; }
 
@@ -23,7 +34,7 @@ int main(int argc, char **argv) {
     }
 
     VelaProofReport rep = {0};
-    if (velaProofVerifyOffline(proofPath, root, &rep) != 0) {
+    if (velaProofVerifyOffline(proofPath, root, NULL, expectedK, &rep) != 0) {
         fprintf(stderr, "[FAIL] Offline replay verification FAILED on %s\n", proofPath);
         return 1;
     }
