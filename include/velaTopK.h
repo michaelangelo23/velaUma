@@ -36,6 +36,9 @@ typedef struct {
 
 _Static_assert(sizeof(VelaProofHdr) == 128, "VelaProofHdr must be 128B");
 _Static_assert(offsetof(VelaProofHdr, hdrHash) == 96, "VelaProofHdr.hdrHash must be at offset 96");
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "VelaProofHdr requires little-endian host");
+#endif
 
 typedef struct {
     uint32_t fmt;
@@ -45,7 +48,6 @@ typedef struct {
     double   elapsedMs;
 } VelaProofReport;
 
-/* Strict total order: score DESC, docId ASC. */
 bool velaRankBetter(const RankItem *a, const RankItem *b);
 
 int  velaTopKInit(VelaTopK *tk, uint32_t k);
@@ -55,22 +57,20 @@ void velaTopKPush(VelaTopK *tk, int32_t score, uint64_t docId);
 void velaTopKMerge(VelaTopK *dst, const VelaTopK *src);
 bool velaTopKEqual(const VelaTopK *a, const VelaTopK *b);
 
-/* Exact CPU reference dot products matching Gate G4 GPU shaders bit-for-bit. */
 int32_t velaCpuDotInt4(const uint8_t a[VELA_BYTES_VEC_INT4], const uint8_t b[VELA_BYTES_VEC_INT4]);
 int32_t velaCpuDotInt8(const int8_t a[VELA_BYTES_VEC_INT8], const int8_t b[VELA_BYTES_VEC_INT8]);
 
-/* Score all valid rows on one 4096B page for nQueries queries and merge into topKPerQ[]. */
 void velaCpuScorePage(uint32_t fmt, const uint8_t page[VELA_PAGE_BYTES], uint64_t pageIdx,
                       uint64_t nVecsTotal, const uint8_t *queries, uint32_t nQueries,
                       VelaTopK *topKPerQ);
 
-/* Write standalone .vprf bundle atomically via PID+seq tmp + rename (pages must be strictly ascending). */
 int velaProofWrite(const char *path, const VelaMeta *meta, const uint8_t *queryVec,
                    const uint64_t *sortedPages, const uint8_t (*pageData)[VELA_PAGE_BYTES],
                    uint32_t nCandPages, const VelaTopK *claimedTopK);
 
-/* Offline no-GPU replay verifier: checks pinned root, all Merkle proofs, and bit-exact Top-K. */
+/* Offline no-GPU replay verifier: checks pinned root, optional expected query & K, all Merkle proofs, and bit-exact Top-K. */
 int velaProofVerifyOffline(const char *path, const uint8_t pinnedRoot[VELA_HASH_BYTES],
+                           const uint8_t *expectedQueryOpt, uint32_t expectedKOpt,
                            VelaProofReport *outReport);
 
 #endif

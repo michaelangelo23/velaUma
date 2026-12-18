@@ -367,6 +367,27 @@ int velaRingReleaseUnverified(VelaRing *r, uint32_t slotIdx) {
     return 0;
 }
 
+int velaRingQuarantineSlot(VelaRing *r, uint32_t slotIdx) {
+    if (!r || !r->initialized || slotIdx >= r->nSlots) return -1;
+    SlotMeta *m = &r->meta[slotIdx];
+    m->gen++;
+    m->tlTarget = 0;
+    m->verified = 0;
+    __atomic_store_n(&m->state, (uint32_t)slotQuarantined, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&r->quarantineCnt, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+int velaRingCopyVerifiedSlot(VelaRing *r, uint32_t slotIdx, void *dst, size_t len) {
+    if (!r || !r->initialized || slotIdx >= r->nSlots || !dst || len == 0 || len > r->slotBytes) return -1;
+    SlotMeta *m = &r->meta[slotIdx];
+    if (__atomic_load_n(&m->state, __ATOMIC_ACQUIRE) != (uint32_t)slotGpuReady || m->verified != 1) return -1;
+    uint32_t slabIdx = m->slabIdx;
+    if (slabSyncReadEnter(r, slabIdx) != 0) return -1;
+    memcpy(dst, velaRingSlotPtr(r, slotIdx), len);
+    return slabSyncReadLeave(r, slabIdx);
+}
+
 int velaRingReclaimQuarantined(VelaRing *r, uint32_t slotIdx) {
     if (!r || !r->initialized || slotIdx >= r->nSlots) return -1;
     SlotMeta *m = &r->meta[slotIdx];

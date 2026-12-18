@@ -72,6 +72,8 @@ int velaRingReleaseSlot(VelaRing *r, uint32_t slotIdx, uint64_t tlCompleted);
 int velaRingReleaseUnverified(VelaRing *r, uint32_t slotIdx);
 
 /* Reclaim a QUARANTINED slot after all outstanding CQEs/fences have drained. */
+int velaRingQuarantineSlot(VelaRing *r, uint32_t slotIdx);
+int velaRingCopyVerifiedSlot(VelaRing *r, uint32_t slotIdx, void *dst, size_t len);
 int velaRingReclaimQuarantined(VelaRing *r, uint32_t slotIdx);
 
 #endif
