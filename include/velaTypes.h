@@ -6,13 +6,17 @@
 
 /* Hardware and layout constants for zero (Zen 1 + Vega 3 gfx902 + NVMe). */
 enum {
-    VELA_CACHE_LINE = 64,
-    VELA_PAGE_BYTES = 4096,
-    VELA_VEC_DIM    = 128,
-    VELA_ROWS_PAGE  = 32,
-    VELA_SLAB_BYTES = 64 * 1024 * 1024,
-    VELA_MAX_SLABS  = 2,
-    VELA_FP16_CHUNK = 32
+    VELA_CACHE_LINE     = 64,
+    VELA_PAGE_BYTES     = 4096,
+    VELA_VEC_DIM        = 128,
+    VELA_ROWS_PAGE      = 32,
+    VELA_ROWS_PAGE_INT8 = 32,
+    VELA_ROWS_PAGE_INT4 = 64,
+    VELA_BYTES_VEC_INT8 = 128,
+    VELA_BYTES_VEC_INT4 = 64,
+    VELA_SLAB_BYTES     = 64 * 1024 * 1024,
+    VELA_MAX_SLABS      = 2,
+    VELA_FP16_CHUNK     = 32
 };
 
 typedef enum {
@@ -32,11 +36,16 @@ typedef struct __attribute__((aligned(VELA_CACHE_LINE))) {
     int32_t  ioRes;
     uint32_t state;
     uint8_t  verified;
-    uint8_t  pad[23];
+    uint8_t  pad0[3];
+    uint32_t pageCnt;
+    uint32_t slabIdx;
+    uint32_t slotOff;
+    uint8_t  pad[16];
 } SlotMeta;
 
 _Static_assert(sizeof(SlotMeta) == VELA_CACHE_LINE, "SlotMeta must be 64B");
-_Static_assert(VELA_ROWS_PAGE * VELA_VEC_DIM == VELA_PAGE_BYTES, "Page layout must be 4096B");
+_Static_assert(VELA_ROWS_PAGE_INT8 * VELA_BYTES_VEC_INT8 == VELA_PAGE_BYTES, "INT8 page must be 4096B");
+_Static_assert(VELA_ROWS_PAGE_INT4 * VELA_BYTES_VEC_INT4 == VELA_PAGE_BYTES, "INT4 page must be 4096B");
 
 /* Exact ranked result pair: sort by score desc, docId asc. */
 typedef struct {
