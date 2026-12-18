@@ -79,7 +79,9 @@ typedef struct {
     u32 targetTgid;
     u32 nrCpus;
     u32 enableThrottle;
-    u32 pad;
+    u8  blanketMode;
+    u8  quietRing;
+    u8  pad2[2];
 } VelaConfig;
 
 #endif
