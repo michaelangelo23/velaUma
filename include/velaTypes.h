@@ -21,6 +21,7 @@ enum {
 
 typedef enum {
     slotFree = 0,
+    slotClaiming,
     slotIoInflight,
     slotVerifying,
     slotGpuReady,

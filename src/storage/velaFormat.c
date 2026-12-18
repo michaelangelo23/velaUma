@@ -133,13 +133,16 @@ int velaPackGenerate(const char *prefix, uint32_t fmt, uint64_t nVecs, uint64_t 
         return -1;
     }
 
-    char shardPath[512], metaPath[512], shardTmp[520], metaTmp[520];
-    if (snprintf(shardPath, sizeof(shardPath), "%s.vshard",     prefix) >= (int)sizeof(shardPath) ||
-        snprintf(metaPath,  sizeof(metaPath),  "%s.vmeta",      prefix) >= (int)sizeof(metaPath)  ||
-        snprintf(shardTmp,  sizeof(shardTmp),  "%s.vshard.tmp", prefix) >= (int)sizeof(shardTmp)  ||
-        snprintf(metaTmp,   sizeof(metaTmp),   "%s.vmeta.tmp",  prefix) >= (int)sizeof(metaTmp)) {
+    char shardPath[512], metaPath[512], shardTmp[544], metaTmp[544];
+    long pid = (long)getpid();
+    if (snprintf(shardPath, sizeof(shardPath), "%s.vshard",          prefix)      >= (int)sizeof(shardPath) ||
+        snprintf(metaPath,  sizeof(metaPath),  "%s.vmeta",           prefix)      >= (int)sizeof(metaPath)  ||
+        snprintf(shardTmp,  sizeof(shardTmp),  "%s.vshard.%ld.tmp",  prefix, pid) >= (int)sizeof(shardTmp)  ||
+        snprintf(metaTmp,   sizeof(metaTmp),   "%s.vmeta.%ld.tmp",   prefix, pid) >= (int)sizeof(metaTmp)) {
         return -1;
     }
+    unlink(shardTmp);
+    unlink(metaTmp);
 
     uint64_t t0 = nowMonoNs();
     uint8_t (*leaves)[VELA_HASH_BYTES] = malloc((size_t)nPages * VELA_HASH_BYTES);
@@ -148,7 +151,7 @@ int velaPackGenerate(const char *prefix, uint32_t fmt, uint64_t nVecs, uint64_t 
         free(leaves); free(chunk); return -1;
     }
 
-    int sfd = open(shardTmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int sfd = open(shardTmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (sfd < 0) {
         free(leaves); free(chunk); return -1;
     }
@@ -193,7 +196,7 @@ int velaPackGenerate(const char *prefix, uint32_t fmt, uint64_t nVecs, uint64_t 
     memcpy(hdr.rootHash, tree.root, VELA_HASH_BYTES);
     sha256Hash(&hdr, 96, hdr.hdrHash);
 
-    int mfd = open(metaTmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int mfd = open(metaTmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (mfd < 0) {
         merkleDestroy(&tree); free(leaves); unlink(shardTmp); return -1;
     }

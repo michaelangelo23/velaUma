@@ -30,6 +30,7 @@ typedef struct {
 } VelaMetaHdr;
 
 _Static_assert(sizeof(VelaMetaHdr) == 128, "VelaMetaHdr must be 128B");
+_Static_assert(offsetof(VelaMetaHdr, hdrHash) == 96, "hdrHash must follow bytes [0..95]");
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "velaUma format requires little-endian host");
 #endif

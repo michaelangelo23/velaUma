@@ -161,7 +161,7 @@ int velaRingAcquireSlot(VelaRing *r, uint32_t *outSlot) {
         uint32_t idx = (start + n) % r->nSlots;
         SlotMeta *m = &r->meta[idx];
         uint32_t expected = (uint32_t)slotFree;
-        if (__atomic_compare_exchange_n(&m->state, &expected, (uint32_t)slotIoInflight,
+        if (__atomic_compare_exchange_n(&m->state, &expected, (uint32_t)slotClaiming,
                                         false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             m->gen++;
             m->pageIdx  = 0;
@@ -169,6 +169,7 @@ int velaRingAcquireSlot(VelaRing *r, uint32_t *outSlot) {
             m->tlTarget = 0;
             m->ioRes    = 0;
             m->verified = 0;
+            __atomic_store_n(&m->state, (uint32_t)slotIoInflight, __ATOMIC_RELEASE);
             __atomic_store_n(&r->nextHint, (idx + 1u) % r->nSlots, __ATOMIC_RELAXED);
             *outSlot = idx;
             return 0;

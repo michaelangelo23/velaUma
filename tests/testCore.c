@@ -253,21 +253,37 @@ static int testShaNiNist(void) {
     sha256Scalar(flat, sizeof(flat), lRef);
     if (!sha256Equal(l0, lRef)) return -1;
 
-    /* Systematic SHA-256 block-padding boundary differential test (streaming SHA-NI vs scalar). */
-    const size_t lens[] = { 0, 1, 54, 55, 56, 57, 63, 64, 65, 119, 120, 128, 129, 256 };
+    /* Exhaustive 0..256B SHA-NI vs scalar differential test across 1B, 7B, and 31B chunk splits. */
     uint8_t msg[256];
     for (int i = 0; i < 256; i++) msg[i] = (uint8_t)((i * 73 + 19) & 0xFF);
-    for (size_t k = 0; k < sizeof(lens) / sizeof(lens[0]); k++) {
-        size_t n = lens[k];
-        uint8_t hSc[32], hHw[32], hStr[32];
+    const size_t steps[3] = { 1, 7, 31 };
+    for (size_t n = 0; n <= 256; n++) {
+        uint8_t hSc[32], hHw[32];
         sha256Scalar(msg, n, hSc);
         sha256Hash(msg, n, hHw);
-        Sha256Ctx st;
-        sha256Init(&st, true);
-        for (size_t j = 0; j < n; j++) sha256Update(&st, msg + j, 1);
-        if (sha256Final(&st, hStr) != 0) return -1;
-        if (!sha256Equal(hSc, hHw) || !sha256Equal(hSc, hStr)) return -1;
+        if (!sha256Equal(hSc, hHw)) return -1;
+        for (int s = 0; s < 3; s++) {
+            Sha256Ctx st;
+            uint8_t hStr[32];
+            sha256Init(&st, true);
+            for (size_t off = 0; off < n; ) {
+                size_t chunk = (n - off > steps[s]) ? steps[s] : (n - off);
+                sha256Update(&st, msg + off, chunk);
+                off += chunk;
+            }
+            if (sha256Final(&st, hStr) != 0 || !sha256Equal(hSc, hStr)) return -1;
+        }
     }
+
+    /* Verify 2^61-1 byte SHA-256 bit-length overflow guard and VELA_MAX_MERKLE_PAGES cap. */
+    Sha256Ctx ovf;
+    uint8_t dummyOut[32];
+    sha256Init(&ovf, true);
+    ovf.totalBytes = (UINT64_MAX >> 3) - 4ULL;
+    sha256Update(&ovf, msg, 8);
+    if (!ovf.overflow || sha256Final(&ovf, dummyOut) == 0) return -1;
+    MerkleTree capT = {0};
+    if (merkleBuild((const uint8_t (*)[32])msg, VELA_MAX_MERKLE_PAGES + 1ULL, &capT) == 0) return -1;
     return 0;
 }
 

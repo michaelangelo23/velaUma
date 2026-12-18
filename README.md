@@ -21,7 +21,7 @@ simple c11 + vulkan 1.4 + linux 6.14 storage-to-igpu compute runtime built for a
 
 
 ## measured runtime phases
-- phase 1 (`128 mib` `velaRing` + `sha-ni` rfc 9162 storage, rotated `n=10`): raw `io_uring` `O_DIRECT` `1566.33 mib/s` -> 4t `sha-ni` verified **`1551.89 mib/s`** (`1556.49` med, `ci [1543.47, 1560.30]`, paired auth tax `+0.92%`), `0/0` cached pages, `5/5` shard + `3/3` meta tamper caught `[PASS]`
+- phase 1 (`128 mib` `velaRing` + `sha-ni` rfc 9162 storage, `122.07 mib` `int8` / `61.04 mib` `int4`, rotated `n=10`): raw `io_uring` `O_DIRECT` `1563.28 mib/s` -> 4t `sha-ni` verified **`1551.23 mib/s`** (`1558.28` med, `ci [1541.39, 1561.07]`, paired auth tax `+0.77%` `ci [+0.01%, +1.53%]`), `0/0` cached pages, `6/6` clean controls, `5/5` shard + `3/3` meta tamper caught, `6` real gpu quarantine refusals `[PASS]`
 
 ## quick start
 ```bash
