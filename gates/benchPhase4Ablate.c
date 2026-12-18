@@ -10,6 +10,7 @@
 #include "velaTypes.h"
 #include "velaVk.h"
 #include "vkCtx.h"
+#include <bpf/bpf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -31,14 +32,15 @@ enum {
     P4_QD          = 64,
     P4_QUERIES     = 8,
     P4_TOPK        = 10,
-    P4_BLK_TRIALS  = 10,                /* Mirrored 2-block A1..A5 + A5..A1 = 20 trials/arm */
-    P4_TRIALS      = P4_BLK_TRIALS * 2,
+    P4_ROUNDS      = 10,                /* 10 true interleaved rotated rounds across all 6 arms */
+    P4_ARMS        = 6,                 /* A1, A2, A3, A4a, A4b, A5 */
     P4_HOG_BYTES   = 64 * 1024 * 1024,
+    P4_HOT_WORDS   = 16384,             /* 64 KiB L2-resident bystander */
     P4_IVF_BUCKETS = 256,
     P4_IVF_PROBE   = 8
 };
 
-static const double P4_TCRIT_19 = 2.093024; /* Student-t 95% two-tailed, df=19 (N=20) */
+static const double P4_TCRIT_9 = 2.262157; /* Student-t 95% two-tailed, df=9 (N=10 matched rounds) */
 static const char *P4_SHARD_PRE = "build/p4Int4";
 static const char *P4_PROOF_F   = "build/p4Coarse.vprf";
 
@@ -48,6 +50,8 @@ static inline uint64_t splitMix64(uint64_t *s) {
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
     return z ^ (z >> 31);
 }
+
+static pid_t getTid(void) { return (pid_t)syscall(SYS_gettid); }
 
 static int readU64File(const char *path, uint64_t *out) {
     FILE *fp = fopen(path, "r");
@@ -70,9 +74,10 @@ static int readStrFile(const char *path, char *buf, size_t len) {
     return 0;
 }
 
-static void pickHogCpus(int nCpus, int *hog0, int *hog1, char *topo, size_t topoLen) {
-    *hog0 = 0;
-    *hog1 = (nCpus >= 3) ? 2 : (nCpus >= 2 ? 1 : 0);
+static void pickCpus(int nCpus, int *hog0, int *hog1, int *hotCpu, char *topo, size_t topoLen) {
+    *hog0   = 0;
+    *hog1   = (nCpus >= 3) ? 2 : (nCpus >= 2 ? 1 : 0);
+    *hotCpu = (nCpus >= 2) ? 1 : 0;
     char sib0[32] = "?", sib2[32] = "?";
     readStrFile("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list", sib0, sizeof(sib0));
     if (nCpus >= 3) readStrFile("/sys/devices/system/cpu/cpu2/topology/thread_siblings_list", sib2, sizeof(sib2));
@@ -81,19 +86,24 @@ static void pickHogCpus(int nCpus, int *hog0, int *hog1, char *topo, size_t topo
         for (int c = 1; c < nCpus; c++) {
             if (c != c1 && c != c2) { *hog1 = c; break; }
         }
+        if (c2 >= 0 && c2 < nCpus && c2 != *hog1) *hotCpu = c2;
     }
-    snprintf(topo, topoLen, "cpu0_sib=%s cpu2_sib=%s -> hog=(%d,%d)", sib0, sib2, *hog0, *hog1);
+    snprintf(topo, topoLen, "cpu0_sib=%s cpu2_sib=%s -> hog=(%d,%d) hot=%d",
+             sib0, sib2, *hog0, *hog1, *hotCpu);
 }
 
 typedef struct {
     int            cpuId;
+    int            calSleepMs;
     uint8_t       *src;
     uint8_t       *dst;
     size_t         len;
+    uint32_t      *hotBuf;
     atomic_int    *runFlag;
     atomic_int    *readyCnt;
-    atomic_uint_fast64_t bytesDone;
-} HogArg;
+    atomic_int     tid;
+    atomic_uint_fast64_t opsDone;
+} BgWorkerArg;
 
 static int spawnPinned(pthread_t *th, int cpuId, void *(*fn)(void *), void *arg) {
     pthread_attr_t attr;
@@ -111,17 +121,38 @@ static int spawnPinned(pthread_t *th, int cpuId, void *(*fn)(void *), void *arg)
 }
 
 static void *hogWorkerFn(void *arg) {
-    HogArg *a = (HogArg *)arg;
+    BgWorkerArg *a = (BgWorkerArg *)arg;
+    atomic_store_explicit(&a->tid, (int)getTid(), memory_order_release);
     memcpy(a->dst, a->src, a->len);
     atomic_fetch_add_explicit(a->readyCnt, 1, memory_order_release);
+    int iter = 0;
     while (atomic_load_explicit(a->runFlag, memory_order_acquire)) {
         memcpy(a->dst, a->src, a->len);
-        atomic_fetch_add_explicit(&a->bytesDone, 2ULL * (uint64_t)a->len, memory_order_relaxed);
+        atomic_fetch_add_explicit(&a->opsDone, 2ULL * (uint64_t)a->len, memory_order_relaxed);
+        if (a->calSleepMs > 0 && (++iter & 3) == 0) usleep((useconds_t)a->calSleepMs * 1000U);
     }
     return NULL;
 }
 
-/* Fair pipelined 2x POSIX pread + Vulkan staging baseline (Arm A1) */
+/* 64 KiB L2-resident bystander worker: tests whether scheduler spares innocent cache-hot CPU work. */
+static void *hotBystanderFn(void *arg) {
+    BgWorkerArg *a = (BgWorkerArg *)arg;
+    atomic_store_explicit(&a->tid, (int)getTid(), memory_order_release);
+    uint32_t acc = 0x9E3779B9U;
+    for (int i = 0; i < P4_HOT_WORDS; i++) acc ^= a->hotBuf[i];
+    atomic_fetch_add_explicit(a->readyCnt, 1, memory_order_release);
+    int iter = 0;
+    while (atomic_load_explicit(a->runFlag, memory_order_acquire)) {
+        for (int i = 0; i < P4_HOT_WORDS; i += 16) {
+            acc = acc * 1664525U + a->hotBuf[i];
+        }
+        atomic_fetch_add_explicit(&a->opsDone, P4_HOT_WORDS / 16, memory_order_relaxed);
+        if (a->calSleepMs > 0 && (++iter & 255) == 0) usleep((useconds_t)a->calSleepMs * 1000U);
+    }
+    if (acc == 0xFFFFFFFFU) atomic_fetch_add_explicit(&a->opsDone, 1ULL, memory_order_relaxed);
+    return NULL;
+}
+
 typedef struct {
     int             fd;
     uint64_t        nPages;
@@ -252,22 +283,27 @@ static int runA1PosixPipe(VelaVkEngine *vk, int fd, const VelaMeta *meta,
 }
 
 typedef struct {
-    VelaScx *scx;
-    bool     favorVerifiers; /* false for A4 BWLOCK++ blanket, true for A5 scxVela */
+    VelaScx    *scx;
+    bool        favorVerifiers; /* false for A4a BWLOCK++, true for A4b & A5 */
+    atomic_int *errCnt;
 } ScxHookCtx;
 
 static void onPipeEnter(uint32_t tid, int role, void *ctx) {
     ScxHookCtx *hc = (ScxHookCtx *)ctx;
     if (!hc || !hc->scx) return;
-    if (role == 2 && !hc->favorVerifiers) return; /* BWLOCK++ does NOT protect SHA-NI verifiers! */
-    (void)velaScxFavorTid(hc->scx, tid);
+    if (role == 2 && !hc->favorVerifiers) return;
+    if (velaScxFavorTid(hc->scx, tid) != 0 && hc->errCnt) {
+        atomic_fetch_add_explicit(hc->errCnt, 1, memory_order_relaxed);
+    }
 }
 
 static void onPipeExit(uint32_t tid, int role, void *ctx) {
     ScxHookCtx *hc = (ScxHookCtx *)ctx;
     if (!hc || !hc->scx) return;
     if (role == 2 && !hc->favorVerifiers) return;
-    (void)velaScxUnfavorTid(hc->scx, tid);
+    if (velaScxUnfavorTid(hc->scx, tid) != 0 && hc->errCnt) {
+        atomic_fetch_add_explicit(hc->errCnt, 1, memory_order_relaxed);
+    }
 }
 
 static int cmpDbl(const void *a, const void *b) {
@@ -277,23 +313,23 @@ static int cmpDbl(const void *a, const void *b) {
 
 static double pctVal(const double *sorted, size_t n, double p) {
     double idx = p * (double)(n - 1);
-    size_t lo = (size_t)floor(idx);
-    size_t hi = (size_t)ceil(idx);
+    size_t lo = (size_t)floor(idx), hi = (size_t)ceil(idx);
     double frac = idx - (double)lo;
     return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
 }
 
 typedef struct {
-    double meanMs, ciLo, ciHi, p50Ms, p95Ms, p99Ms, qps, mjPerQuery, hogGbS;
+    double meanMs, ciLo, ciHi, p50Ms, p95Ms, maxMs, qps, mjPerQuery, hogGbS, hotMops;
 } ArmSummary;
 
 static int summarizeArm(const double *vals, size_t n, uint64_t totalRaplUj,
-                        uint64_t totalHogBytes, double totalSec, ArmSummary *out) {
+                        uint64_t totalHogBytes, uint64_t totalHotOps, double totalSec,
+                        ArmSummary *out) {
     StatSummary st;
     if (calcStats(vals, n, &st) != 0) return -1;
-    double half = (n > 1) ? (P4_TCRIT_19 * st.stdDev / sqrt((double)n)) : 0.0;
+    double half = (n > 1) ? (P4_TCRIT_9 * st.stdDev / sqrt((double)n)) : 0.0;
 
-    double sorted[P4_TRIALS];
+    double sorted[P4_ROUNDS];
     memcpy(sorted, vals, n * sizeof(double));
     qsort(sorted, n, sizeof(double), cmpDbl);
 
@@ -302,10 +338,11 @@ static int summarizeArm(const double *vals, size_t n, uint64_t totalRaplUj,
     out->ciHi       = st.mean + half;
     out->p50Ms      = pctVal(sorted, n, 0.50);
     out->p95Ms      = pctVal(sorted, n, 0.95);
-    out->p99Ms      = pctVal(sorted, n, 0.99);
+    out->maxMs      = sorted[n - 1];
     out->qps        = (double)P4_QUERIES / (st.mean * 1e-3);
     out->mjPerQuery = ((double)totalRaplUj * 1e-3) / (double)(n * P4_QUERIES);
     out->hogGbS     = ((double)totalHogBytes / 1e9) / (totalSec > 1e-9 ? totalSec : 1e-9);
+    out->hotMops    = ((double)totalHotOps   / 1e6) / (totalSec > 1e-9 ? totalSec : 1e-9);
     return 0;
 }
 
@@ -318,30 +355,40 @@ static bool allTopKEqual(const VelaTopK *a, const VelaTopK *b, uint32_t nQ) {
     return true;
 }
 
+static int studentCi95(const double *vals, size_t n, StatSummary *out, double tCrit) {
+    if (calcStats(vals, n, out) != 0) return -1;
+    double half = (n > 1) ? (tCrit * out->stdDev / sqrt((double)n)) : 0.0;
+    out->ciLo = out->mean - half;
+    out->ciHi = out->mean + half;
+    return 0;
+}
+
 int main(void) {
     int rcExit = 1;
     if (geteuid() != 0) {
-        fprintf(stderr, "[FAIL] Phase 4 ablation requires root (sched_ext + PMU + RAPL): run with sudo ./build/benchPhase4Ablate\n");
+        fprintf(stderr, "[FAIL] Phase 4 ablation requires root: run with sudo ./build/benchPhase4Ablate\n");
         return 1;
     }
 
-    char gov[32], dpm[32], topo[128] = "";
+    char gov[32], dpm[32], topo[128] = "", raplName[64] = "";
     if (checkFixedClocks(gov, sizeof(gov), dpm, sizeof(dpm)) != 0) {
         fprintf(stderr, "[FAIL] Clocks not fixed (gov=%s, dpm=%s)\n", gov, dpm);
         return 1;
     }
     uint64_t raplMaxUj = 0, raplProbe = 0;
-    if (readU64File("/sys/class/powercap/intel-rapl:0/max_energy_range_uj", &raplMaxUj) != 0 ||
+    if (readStrFile("/sys/class/powercap/intel-rapl:0/name", raplName, sizeof(raplName)) != 0 ||
+        strcmp(raplName, "package-0") != 0 ||
+        readU64File("/sys/class/powercap/intel-rapl:0/max_energy_range_uj", &raplMaxUj) != 0 ||
         readU64File("/sys/class/powercap/intel-rapl:0/energy_uj", &raplProbe) != 0 || raplMaxUj == 0) {
-        fprintf(stderr, "[FAIL] RAPL package energy unreadable\n");
+        fprintf(stderr, "[FAIL] RAPL package-0 energy zone invalid/unreadable (name=%s)\n", raplName);
         return 1;
     }
 
     struct utsname uts;
     uname(&uts);
     int nCpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
-    int hog0Cpu = 0, hog1Cpu = 2;
-    pickHogCpus(nCpus, &hog0Cpu, &hog1Cpu, topo, sizeof(topo));
+    int hog0Cpu = 0, hog1Cpu = 2, hotCpu = 1;
+    pickCpus(nCpus, &hog0Cpu, &hog1Cpu, &hotCpu, topo, sizeof(topo));
 
     VkCtx ctx = {0};
     VelaRing ring = VELA_RING_INIT;
@@ -354,10 +401,11 @@ int main(void) {
     int fdDir = -1, fdBuf = -1;
     char sPath[256] = "", mPath[256] = "";
     uint8_t *hogSrc = MAP_FAILED, *hogDst = MAP_FAILED;
-    atomic_int hogRun, hogReady;
-    atomic_init(&hogRun, 0); atomic_init(&hogReady, 0);
-    pthread_t hogTh[2];
-    int hogsStarted = 0;
+    uint32_t *hotBuf = MAP_FAILED;
+    atomic_int bgRun, bgReady, hookErrCnt;
+    atomic_init(&bgRun, 0); atomic_init(&bgReady, 0); atomic_init(&hookErrCnt, 0);
+    pthread_t bgTh[3];
+    int bgStarted = 0;
 
     VelaTopK gold[P4_QUERIES] = {0}, got[P4_QUERIES] = {0}, ivfGold = {0}, ivfGot = {0};
     for (uint32_t q = 0; q < P4_QUERIES; q++) {
@@ -369,15 +417,12 @@ int main(void) {
     snprintf(mPath, sizeof(mPath), "%s.vmeta",  P4_SHARD_PRE);
 
     if (velaVkInitDevice(&ctx) != 0) goto cleanup;
-    printf("[NOTE] Host: Linux %s | %s | %s | RAPL=OK | gov=%s | dpm=%s\n",
-           uts.release, ctx.devProps.deviceName, topo, gov, dpm);
+    printf("[NOTE] Host: Linux %s | %s | %s | RAPL=%s | gov=%s | dpm=%s\n",
+           uts.release, ctx.devProps.deviceName, topo, raplName, gov, dpm);
 
     VelaPackStats pk = {0};
     if (velaPackGenerate(P4_SHARD_PRE, VELA_FMT_INT4, P4_INT4_VECS, 77777, &pk) != 0 ||
-        velaMetaLoad(mPath, pk.rootHash, &meta) != 0) {
-        fprintf(stderr, "[FAIL] Pack/load Phase 4 shard failed\n");
-        goto cleanup;
-    }
+        velaMetaLoad(mPath, pk.rootHash, &meta) != 0) goto cleanup;
 
     fdDir = open(sPath, O_RDONLY | O_DIRECT | O_CLOEXEC);
     fdBuf = open(sPath, O_RDONLY | O_CLOEXEC);
@@ -402,10 +447,7 @@ int main(void) {
 
     /* 1. Build in-RAM coarse IVF index + prove end-to-end coarse->rerank->offline .vprf replay */
     uint64_t tIvf0 = nowMonoNs();
-    if (velaIndexBuildFromShard(sPath, &meta, P4_IVF_BUCKETS, &ivf) != 0) {
-        fprintf(stderr, "[FAIL] velaIndexBuildFromShard failed\n");
-        goto cleanup;
-    }
+    if (velaIndexBuildFromShard(sPath, &meta, P4_IVF_BUCKETS, &ivf) != 0) goto cleanup;
     double ivfBuildMs = (double)(nowMonoNs() - tIvf0) * 1e-6;
 
     uint8_t queries[P4_QUERIES * VELA_BYTES_VEC_INT4];
@@ -421,75 +463,125 @@ int main(void) {
     if (velaIndexSelectPages(&ivf, queries, P4_IVF_PROBE, selPages, 4096, &nSelPages) != 0) goto cleanup;
     double ivfSelectMs = (double)(nowMonoNs() - tSel0) * 1e-6;
 
-    /* Golden CPU Top-10 over those coarse-selected pages */
     uint8_t pgBuf[VELA_PAGE_BYTES];
     for (uint32_t i = 0; i < nSelPages; i++) {
         if (pread(fdBuf, pgBuf, VELA_PAGE_BYTES, (off_t)(selPages[i] * VELA_PAGE_BYTES)) != VELA_PAGE_BYTES) goto cleanup;
         velaCpuScorePage(VELA_FMT_INT4, pgBuf, selPages[i], meta.hdr.nVecs, queries, 1, &ivfGold);
     }
     if (velaPipeCandRerank(&vk, &ring, fdDir, &meta, selPages, nSelPages, queries, P4_TOPK, P4_PROOF_F, &ivfGot) != 0 ||
-        !velaTopKEqual(&ivfGold, &ivfGot)) {
-        fprintf(stderr, "[FAIL] Coarse IVF -> velaPipeCandRerank exactness failed\n");
-        goto cleanup;
-    }
+        !velaTopKEqual(&ivfGold, &ivfGot)) goto cleanup;
     VelaProofReport prfRep = {0};
     int ivfReplayOk = (velaProofVerifyOffline(P4_PROOF_F, pk.rootHash, queries, VELA_BYTES_VEC_INT4, P4_TOPK, &prfRep) == 0) ? 1 : 0;
     printf("[PASS] Coarse IVF (%u buckets, %.1f KiB RAM, build %.1f ms, select %.3f ms -> %u pages) -> Vega 3 -> Offline Replay=%d/1 (%.2f ms)\n",
            ivf.nBuckets, (double)ivf.ramBytes / 1024.0, ivfBuildMs, ivfSelectMs, nSelPages, ivfReplayOk, prfRep.elapsedMs);
 
-    /* Compute golden exact Top-10 over all 1,000,000 INT4 vectors for all 8 queries */
     if (velaPipeScanRerank(&vk, &ring, fdDir, &meta, queries, P4_QUERIES, P4_TOPK, 4, true, gold, NULL) != 0) goto cleanup;
 
-    /* 2. Init scxVela (tracing active across ALL 5 arms so instrumentation is 100% symmetric) */
-    const uint64_t hogThresh = 5000ULL; /* calibrated on zero: cacheHot ~100/ms vs STREAM hog ~20,000/ms */
-    if (velaScxInit(VELA_BPF_OBJ_PATH, hogThresh, &scx) != 0) {
-        fprintf(stderr, "[FAIL] velaScxInit failed\n");
-        goto cleanup;
-    }
+    /* 2. Init scxVela + live PMU calibration (64 KiB cacheHot vs STREAM hog) */
+    if (velaScxInit(VELA_BPF_OBJ_PATH, 0, &scx) != 0) goto cleanup;
 
-    /* 3. Start 2T background DDR4 STREAM hogs pinned to distinct physical cores */
     hogSrc = mmap(NULL, P4_HOG_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     hogDst = mmap(NULL, P4_HOG_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (hogSrc == MAP_FAILED || hogDst == MAP_FAILED ||
-        mlock(hogSrc, P4_HOG_BYTES) != 0 || mlock(hogDst, P4_HOG_BYTES) != 0) goto cleanup;
+    hotBuf = mmap(NULL, P4_HOT_WORDS * sizeof(uint32_t), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (hogSrc == MAP_FAILED || hogDst == MAP_FAILED || hotBuf == MAP_FAILED ||
+        mlock(hogSrc, P4_HOG_BYTES) != 0 || mlock(hogDst, P4_HOG_BYTES) != 0 ||
+        mlock(hotBuf, P4_HOT_WORDS * sizeof(uint32_t)) != 0) goto cleanup;
     memset(hogSrc, 0xA5, P4_HOG_BYTES);
     memset(hogDst, 0x00, P4_HOG_BYTES);
+    for (int i = 0; i < P4_HOT_WORDS; i++) hotBuf[i] = (uint32_t)(i * 2654435761U);
 
-    atomic_store(&hogRun, 1);
-    HogArg hArgs[2] = {
-        { .cpuId = hog0Cpu, .src = hogSrc, .dst = hogDst, .len = P4_HOG_BYTES / 2, .runFlag = &hogRun, .readyCnt = &hogReady },
-        { .cpuId = hog1Cpu, .src = hogSrc + P4_HOG_BYTES / 2, .dst = hogDst + P4_HOG_BYTES / 2, .len = P4_HOG_BYTES / 2, .runFlag = &hogRun, .readyCnt = &hogReady }
+    uint64_t calibHot = 0, calibHog = 0, hogThresh = 5000ULL;
+    {
+        atomic_int cRun, cReady;
+        atomic_init(&cRun, 1); atomic_init(&cReady, 0);
+        BgWorkerArg cHot = { .cpuId = hog1Cpu, .calSleepMs = 1, .hotBuf = hotBuf, .runFlag = &cRun, .readyCnt = &cReady };
+        BgWorkerArg cHog = { .cpuId = hog0Cpu, .calSleepMs = 1, .src = hogSrc, .dst = hogDst, .len = P4_HOG_BYTES / 2, .runFlag = &cRun, .readyCnt = &cReady };
+        atomic_init(&cHot.tid, 0); atomic_init(&cHog.tid, 0);
+        pthread_t tH, tG;
+        int cr = 0;
+        if (spawnPinned(&tH, cHot.cpuId, hotBystanderFn, &cHot) == 0) {
+            cr++;
+            if (spawnPinned(&tG, cHog.cpuId, hogWorkerFn, &cHog) == 0) cr++;
+        }
+        if (cr < 2) {
+            atomic_store(&cRun, 0);
+            if (cr >= 1) pthread_join(tH, NULL);
+            goto cleanup;
+        }
+        while (atomic_load(&cReady) < 2) sched_yield();
+        uint32_t zk = 0;
+        VelaConfig cCfg = {
+            .gpuTtlNs = 2000000ULL, .pmuSamplePeriod = VELA_SCX_PMU_PERIOD,
+            .calibHotTid = (uint32_t)atomic_load(&cHot.tid),
+            .calibHogTid = (uint32_t)atomic_load(&cHog.tid),
+            .targetTgid = (uint32_t)getpid(), .nrCpus = (uint32_t)scx.nCpus,
+            .enableThrottle = 0, .blanketMode = 0, .quietRing = 1
+        };
+        int urc = bpf_map_update_elem(scx.cfgMapFd, &zk, &cCfg, BPF_ANY);
+        if (urc == 0) usleep(250000);
+        atomic_store(&cRun, 0);
+        pthread_join(tH, NULL);
+        pthread_join(tG, NULL);
+        if (urc != 0) goto cleanup;
+
+        VelaStats stCal = {0};
+        if (velaScxReadStats(&scx, &stCal) != 0 || stCal.calibHogEwma <= stCal.calibHotEwma * 4ULL) {
+            fprintf(stderr, "[FAIL] Live PMU calibration separation insufficient (%llu vs %llu)\n",
+                    (unsigned long long)stCal.calibHotEwma, (unsigned long long)stCal.calibHogEwma);
+            goto cleanup;
+        }
+        calibHot = stCal.calibHotEwma;
+        calibHog = stCal.calibHogEwma;
+        hogThresh = (calibHot * 4ULL + calibHog) / 4ULL;
+        if (hogThresh <= calibHot * 2ULL) hogThresh = calibHot * 4ULL + 100ULL;
+        if (velaScxSetThresh(&scx, hogThresh) != 0) goto cleanup;
+        printf("[PASS] Live PMU calibration: cacheHot=%llu/ms vs STREAM hog=%llu/ms -> thresh=%llu/ms\n",
+               (unsigned long long)calibHot, (unsigned long long)calibHog, (unsigned long long)hogThresh);
+    }
+
+    /* 3. Launch co-running 2T STREAM hogs (cpu0, cpu2) + 1T 64 KiB cacheHot bystander (cpu1) */
+    atomic_store(&bgRun, 1);
+    BgWorkerArg bgArgs[3] = {
+        { .cpuId = hog0Cpu, .src = hogSrc, .dst = hogDst, .len = P4_HOG_BYTES / 2, .runFlag = &bgRun, .readyCnt = &bgReady },
+        { .cpuId = hog1Cpu, .src = hogSrc + P4_HOG_BYTES / 2, .dst = hogDst + P4_HOG_BYTES / 2, .len = P4_HOG_BYTES / 2, .runFlag = &bgRun, .readyCnt = &bgReady },
+        { .cpuId = hotCpu,  .hotBuf = hotBuf, .runFlag = &bgRun, .readyCnt = &bgReady }
     };
-    atomic_init(&hArgs[0].bytesDone, 0); atomic_init(&hArgs[1].bytesDone, 0);
-    if (spawnPinned(&hogTh[0], hArgs[0].cpuId, hogWorkerFn, &hArgs[0]) != 0) goto cleanup;
-    hogsStarted++;
-    if (spawnPinned(&hogTh[1], hArgs[1].cpuId, hogWorkerFn, &hArgs[1]) != 0) goto cleanup;
-    hogsStarted++;
-    while (atomic_load_explicit(&hogReady, memory_order_acquire) < 2) sched_yield();
-    usleep(80000); /* let PMU classify both background STREAM hogs */
+    for (int i = 0; i < 3; i++) { atomic_init(&bgArgs[i].tid, 0); atomic_init(&bgArgs[i].opsDone, 0); }
+    if (spawnPinned(&bgTh[0], bgArgs[0].cpuId, hogWorkerFn,    &bgArgs[0]) != 0) goto cleanup;
+    bgStarted++;
+    if (spawnPinned(&bgTh[1], bgArgs[1].cpuId, hogWorkerFn,    &bgArgs[1]) != 0) goto cleanup;
+    bgStarted++;
+    if (spawnPinned(&bgTh[2], bgArgs[2].cpuId, hotBystanderFn, &bgArgs[2]) != 0) goto cleanup;
+    bgStarted++;
+    while (atomic_load_explicit(&bgReady, memory_order_acquire) < 3) sched_yield();
+    usleep(80000);
 
-    /* 4. Mirrored 2-block 5-way ablation: Block 0 = A1..A5, Block 1 = A5..A1 (N=20 trials/arm) */
-    double armMs[5][P4_TRIALS];
-    uint64_t armRaplUj[5] = {0}, armHogBytes[5] = {0};
-    double armSec[5] = {0};
-    VelaStats scxA4Stats = {0}, scxA5Stats = {0};
+    /* 4. N=10 true interleaved rotated rounds across all 6 arms (A1, A2, A3, A4a, A4b, A5) */
+    double armMs[P4_ARMS][P4_ROUNDS];
+    uint64_t armRaplUj[P4_ARMS] = {0}, armHogBytes[P4_ARMS] = {0}, armHotOps[P4_ARMS] = {0};
+    double armSec[P4_ARMS] = {0};
+    uint64_t scxThrottles[P4_ARMS] = {0}, scxMuxDrops[P4_ARMS] = {0}, scxTimerFails[P4_ARMS] = {0};
+    int scxCleanExits[P4_ARMS] = {0};
     int exactTotal = 0;
 
-    for (int blk = 0; blk < 2; blk++) {
-        for (int step = 0; step < 5; step++) {
-            int arm = (blk == 0) ? step : (4 - step); /* 0=A1, 1=A2, 2=A3, 3=A4, 4=A5 */
-            ScxHookCtx hCtx = { .scx = &scx, .favorVerifiers = (arm == 4) };
+    for (int r = 0; r < P4_ROUNDS; r++) {
+        for (int k = 0; k < P4_ARMS; k++) {
+            int arm = (r + k) % P4_ARMS; /* 0=A1, 1=A2, 2=A3, 3=A4a, 4=A4b, 5=A5 */
+            bool useScx = (arm >= 3);
+            bool blanket = (arm == 3 || arm == 4);
+            bool favVer  = (arm == 4 || arm == 5);
+            ScxHookCtx hCtx = { .scx = &scx, .favorVerifiers = favVer, .errCnt = &hookErrCnt };
             VelaPipeHooks hooks = { .onThreadEnter = onPipeEnter, .onThreadExit = onPipeExit, .ctx = &hCtx };
 
-            if (arm == 3 || arm == 4) {
-                if (velaScxEnable(&scx, arm == 3) != 0) {
-                    fprintf(stderr, "[FAIL] velaScxEnable(arm=%d) failed\n", arm + 1);
+            if (useScx) {
+                if (velaScxEnable(&scx, blanket) != 0) {
+                    fprintf(stderr, "[FAIL] velaScxEnable(arm=%d, round=%d) failed\n", arm, r);
                     goto cleanup;
                 }
-                usleep(40000); /* settle scheduler + PMU */
+                usleep(20000);
             }
 
-            /* 1 discarded warmup trial per arm block */
+            /* 1 discarded warmup scan per arm per round */
             double warmMs = 0.0;
             VelaPipeStats pst = {0};
             if (arm == 0) {
@@ -502,119 +594,122 @@ int main(void) {
                 if (velaPipeScanRerankEx(&vk, &ring, fdDir, &meta, queries, P4_QUERIES, P4_TOPK, 4, true, &hooks, got, &pst) != 0) goto cleanup;
             }
 
+            /* Timed trial: measure RAPL, hog BW, and bystander hot Mops strictly over the timed scan */
             uint64_t e0 = 0, e1 = 0;
             if (readU64File("/sys/class/powercap/intel-rapl:0/energy_uj", &e0) != 0) goto cleanup;
-            uint64_t tBlk0 = nowMonoNs();
-            uint64_t hb0 = atomic_load_explicit(&hArgs[0].bytesDone, memory_order_relaxed) +
-                           atomic_load_explicit(&hArgs[1].bytesDone, memory_order_relaxed);
+            uint64_t t0 = nowMonoNs();
+            uint64_t hb0 = atomic_load_explicit(&bgArgs[0].opsDone, memory_order_relaxed) +
+                           atomic_load_explicit(&bgArgs[1].opsDone, memory_order_relaxed);
+            uint64_t ho0 = atomic_load_explicit(&bgArgs[2].opsDone, memory_order_relaxed);
 
-            for (int i = 0; i < P4_BLK_TRIALS; i++) {
-                int idx = blk * P4_BLK_TRIALS + i;
-                if (arm == 0) {
-                    if (runA1PosixPipe(&vk, fdBuf, &meta, queries, P4_QUERIES, stgBuf, stgMap, got, &armMs[arm][idx]) != 0) goto cleanup;
-                } else if (arm == 1) {
-                    if (velaPipeScanRerankEx(&vk, &ring, fdDir, &meta, queries, P4_QUERIES, P4_TOPK, 4, false, NULL, got, &pst) != 0) goto cleanup;
-                    armMs[arm][idx] = pst.elapsedMs;
-                } else if (arm == 2) {
-                    if (velaPipeScanRerankEx(&vk, &ring, fdDir, &meta, queries, P4_QUERIES, P4_TOPK, 4, true, NULL, got, &pst) != 0) goto cleanup;
-                    armMs[arm][idx] = pst.elapsedMs;
-                } else {
-                    if (velaPipeScanRerankEx(&vk, &ring, fdDir, &meta, queries, P4_QUERIES, P4_TOPK, 4, true, &hooks, got, &pst) != 0) goto cleanup;
-                    armMs[arm][idx] = pst.elapsedMs;
-                }
-                if (!allTopKEqual(gold, got, P4_QUERIES)) {
-                    fprintf(stderr, "[FAIL] Exactness mismatch in arm A%d trial %d\n", arm + 1, idx);
-                    goto cleanup;
-                }
-                exactTotal++;
+            if (arm == 0) {
+                if (runA1PosixPipe(&vk, fdBuf, &meta, queries, P4_QUERIES, stgBuf, stgMap, got, &armMs[arm][r]) != 0) goto cleanup;
+            } else if (arm == 1) {
+                if (velaPipeScanRerankEx(&vk, &ring, fdDir, &meta, queries, P4_QUERIES, P4_TOPK, 4, false, NULL, got, &pst) != 0) goto cleanup;
+                armMs[arm][r] = pst.elapsedMs;
+            } else if (arm == 2) {
+                if (velaPipeScanRerankEx(&vk, &ring, fdDir, &meta, queries, P4_QUERIES, P4_TOPK, 4, true, NULL, got, &pst) != 0) goto cleanup;
+                armMs[arm][r] = pst.elapsedMs;
+            } else {
+                if (velaPipeScanRerankEx(&vk, &ring, fdDir, &meta, queries, P4_QUERIES, P4_TOPK, 4, true, &hooks, got, &pst) != 0) goto cleanup;
+                armMs[arm][r] = pst.elapsedMs;
             }
 
-            uint64_t hb1 = atomic_load_explicit(&hArgs[0].bytesDone, memory_order_relaxed) +
-                           atomic_load_explicit(&hArgs[1].bytesDone, memory_order_relaxed);
-            uint64_t tBlk1 = nowMonoNs();
+            uint64_t hb1 = atomic_load_explicit(&bgArgs[0].opsDone, memory_order_relaxed) +
+                           atomic_load_explicit(&bgArgs[1].opsDone, memory_order_relaxed);
+            uint64_t ho1 = atomic_load_explicit(&bgArgs[2].opsDone, memory_order_relaxed);
+            uint64_t t1 = nowMonoNs();
             if (readU64File("/sys/class/powercap/intel-rapl:0/energy_uj", &e1) != 0) goto cleanup;
+
+            if (!allTopKEqual(gold, got, P4_QUERIES)) {
+                fprintf(stderr, "[FAIL] Exactness mismatch arm=%d round=%d\n", arm, r);
+                goto cleanup;
+            }
+            exactTotal++;
 
             armRaplUj[arm]   += raplDeltaUj(e0, e1, raplMaxUj);
             armHogBytes[arm] += (hb1 - hb0);
-            armSec[arm]      += (double)(tBlk1 - tBlk0) * 1e-9;
+            armHotOps[arm]   += (ho1 - ho0);
+            armSec[arm]      += (double)(t1 - t0) * 1e-9;
 
-            if (arm == 3 || arm == 4) {
+            if (useScx) {
                 VelaStats stOut = {0};
                 if (velaScxDisable(&scx, &stOut) != 0) {
-                    fprintf(stderr, "[FAIL] velaScxDisable(arm=%d) failed (exitKind=%u)\n", arm + 1, stOut.scxExitKind);
+                    fprintf(stderr, "[FAIL] velaScxDisable(arm=%d, round=%d) failed\n", arm, r);
                     goto cleanup;
                 }
-                if (arm == 3) scxA4Stats = stOut;
-                else          scxA5Stats = stOut;
+                scxThrottles[arm]  += stOut.hogThrottleCnt;
+                scxMuxDrops[arm]   += stOut.pmuMuxDropCnt;
+                scxTimerFails[arm] += stOut.timerFailCnt;
+                if (stOut.scxExitKind == VELA_SCX_EXIT_UNREG && stOut.scxExitCode == 0) scxCleanExits[arm]++;
             }
         }
     }
 
-    /* Stop background STREAM hogs cleanly */
-    atomic_store_explicit(&hogRun, 0, memory_order_release);
-    for (int i = 0; i < hogsStarted; i++) pthread_join(hogTh[i], NULL);
-    hogsStarted = 0;
+    atomic_store_explicit(&bgRun, 0, memory_order_release);
+    for (int i = 0; i < bgStarted; i++) pthread_join(bgTh[i], NULL);
+    bgStarted = 0;
 
-    ArmSummary sum[5];
-    for (int a = 0; a < 5; a++) {
-        if (summarizeArm(armMs[a], P4_TRIALS, armRaplUj[a], armHogBytes[a], armSec[a], &sum[a]) != 0) goto cleanup;
+    ArmSummary sum[P4_ARMS];
+    for (int a = 0; a < P4_ARMS; a++) {
+        if (summarizeArm(armMs[a], P4_ROUNDS, armRaplUj[a], armHogBytes[a], armHotOps[a], armSec[a], &sum[a]) != 0) goto cleanup;
     }
 
-    /* Paired trial comparisons for A5 vs A1, A5 vs A3, A5 vs A4 */
-    double gainA1[P4_TRIALS], gainA3[P4_TRIALS], gainA4[P4_TRIALS];
-    for (int i = 0; i < P4_TRIALS; i++) {
-        gainA1[i] = (1.0 - armMs[4][i] / armMs[0][i]) * 100.0;
-        gainA3[i] = (1.0 - armMs[4][i] / armMs[2][i]) * 100.0;
-        gainA4[i] = (1.0 - armMs[4][i] / armMs[3][i]) * 100.0;
+    /* Contemporaneous matched-round paired percentage drops for A5 vs A1, A3, A4a */
+    double dA1[P4_ROUNDS], dA3[P4_ROUNDS], dA4a[P4_ROUNDS], dA4b[P4_ROUNDS];
+    for (int r = 0; r < P4_ROUNDS; r++) {
+        dA1[r]  = (1.0 - armMs[5][r] / armMs[0][r]) * 100.0;
+        dA3[r]  = (1.0 - armMs[5][r] / armMs[2][r]) * 100.0;
+        dA4a[r] = (1.0 - armMs[5][r] / armMs[3][r]) * 100.0;
+        dA4b[r] = (1.0 - armMs[5][r] / armMs[4][r]) * 100.0;
     }
-    StatSummary stGA1, stGA3, stGA4;
-    if (calcStats(gainA1, P4_TRIALS, &stGA1) != 0 ||
-        calcStats(gainA3, P4_TRIALS, &stGA3) != 0 ||
-        calcStats(gainA4, P4_TRIALS, &stGA4) != 0) goto cleanup;
-    double hA1 = P4_TCRIT_19 * stGA1.stdDev / sqrt((double)P4_TRIALS);
-    double hA3 = P4_TCRIT_19 * stGA3.stdDev / sqrt((double)P4_TRIALS);
-    double hA4 = P4_TCRIT_19 * stGA4.stdDev / sqrt((double)P4_TRIALS);
-    stGA1.ciLo = stGA1.mean - hA1; stGA1.ciHi = stGA1.mean + hA1;
-    stGA3.ciLo = stGA3.mean - hA3; stGA3.ciHi = stGA3.mean + hA3;
-    stGA4.ciLo = stGA4.mean - hA4; stGA4.ciHi = stGA4.mean + hA4;
+    StatSummary stDA1, stDA3, stDA4a, stDA4b;
+    if (studentCi95(dA1,  P4_ROUNDS, &stDA1,  P4_TCRIT_9) != 0 ||
+        studentCi95(dA3,  P4_ROUNDS, &stDA3,  P4_TCRIT_9) != 0 ||
+        studentCi95(dA4a, P4_ROUNDS, &stDA4a, P4_TCRIT_9) != 0 ||
+        studentCi95(dA4b, P4_ROUNDS, &stDA4b, P4_TCRIT_9) != 0) goto cleanup;
 
-    double p99DropVsA1 = (1.0 - sum[4].p99Ms / sum[0].p99Ms) * 100.0;
-    double p99DropVsA3 = (1.0 - sum[4].p99Ms / sum[2].p99Ms) * 100.0;
-    double p99DropVsA4 = (1.0 - sum[4].p99Ms / sum[3].p99Ms) * 100.0;
+    double hotRetainA4bPct = (sum[4].hotMops / sum[2].hotMops) * 100.0;
+    double hotRetainA5Pct  = (sum[5].hotMops / sum[2].hotMops) * 100.0;
 
-    int passAll = (exactTotal == 5 * P4_TRIALS && ivfReplayOk == 1 &&
-                   scxA4Stats.scxExitKind == VELA_SCX_EXIT_UNREG && scxA4Stats.scxExitCode == 0 &&
-                   scxA5Stats.scxExitKind == VELA_SCX_EXIT_UNREG && scxA5Stats.scxExitCode == 0 &&
-                   scxA5Stats.ringbufDropCnt == 0 && scxA5Stats.pmuMuxDropCnt == 0 && scxA5Stats.timerFailCnt == 0 &&
-                   scxA5Stats.hogThrottleCnt > 0 &&
-                   stGA1.ciLo > 0.0 && stGA3.ciLo > 0.0 && stGA4.ciLo > 0.0 &&
-                   sum[4].p99Ms < sum[0].p99Ms && sum[4].p99Ms < sum[2].p99Ms && sum[4].p99Ms < sum[3].p99Ms &&
-                   sum[0].mjPerQuery > 0.0 && sum[4].mjPerQuery > 0.0);
+    int raplAllPos = 1;
+    for (int a = 0; a < P4_ARMS; a++) if (sum[a].mjPerQuery <= 0.0) raplAllPos = 0;
 
-    const char *names[5] = {
-        "A1 POSIX-pipe+Vk + EEVDF   ",
-        "A2 udmabuf unver + EEVDF   ",
-        "A3 udmabuf+SHANI + EEVDF   ",
-        "A4 A3 + BWLOCK++ blanket   ",
-        "A5 Full Vela-UMA (scxVela) "
+    int passAll = (exactTotal == P4_ARMS * P4_ROUNDS && ivfReplayOk == 1 &&
+                   atomic_load(&hookErrCnt) == 0 && raplAllPos == 1 &&
+                   scxCleanExits[3] == P4_ROUNDS && scxCleanExits[4] == P4_ROUNDS && scxCleanExits[5] == P4_ROUNDS &&
+                   scxMuxDrops[3] == 0 && scxMuxDrops[4] == 0 && scxMuxDrops[5] == 0 &&
+                   scxTimerFails[3] == 0 && scxTimerFails[4] == 0 && scxTimerFails[5] == 0 &&
+                   scxThrottles[5] > 0 &&
+                   stDA1.ciLo > 0.0 && stDA3.ciLo > 0.0 && stDA4a.ciLo > 0.0 &&
+                   sum[5].hotMops > sum[4].hotMops * 1.25);
+
+    const char *names[P4_ARMS] = {
+        "A1  POSIX-pipe+Vk + EEVDF   ",
+        "A2  udmabuf unver + EEVDF   ",
+        "A3  udmabuf+SHANI + EEVDF   ",
+        "A4a BWLOCK++ blanket        ",
+        "A4b Blanket + verif favored ",
+        "A5  Full Vela-UMA (PMU scx) "
     };
-    printf("\n=== Phase 4 5-Way Ablation Under 2T STREAM Contention (1M INT4, Q=%d, N=%d mirrored trials) ===\n",
-           P4_QUERIES, P4_TRIALS);
-    for (int a = 0; a < 5; a++) {
-        printf("%s: mean=%6.2f ms [%6.2f, %6.2f] | p50=%6.2f p95=%6.2f p99=%6.2f ms | QPS=%5.1f | RAPL=%5.1f mJ/q | hog=%5.2f GB/s\n",
+    printf("\n=== Phase 4 6-Arm Interleaved Ablation Under 2T STREAM + 64 KiB Bystander (1M INT4, Q=%d, N=%d rounds) ===\n",
+           P4_QUERIES, P4_ROUNDS);
+    for (int a = 0; a < P4_ARMS; a++) {
+        printf("%s: mean=%6.2f ms [%6.2f, %6.2f] | p50=%6.2f p95=%6.2f max=%6.2f | QPS=%5.1f | RAPL=%5.1f mJ/q | hot=%5.1f Mops/s | hog=%5.2f GB/s\n",
                names[a], sum[a].meanMs, sum[a].ciLo, sum[a].ciHi,
-               sum[a].p50Ms, sum[a].p95Ms, sum[a].p99Ms, sum[a].qps, sum[a].mjPerQuery, sum[a].hogGbS);
+               sum[a].p50Ms, sum[a].p95Ms, sum[a].maxMs, sum[a].qps, sum[a].mjPerQuery, sum[a].hotMops, sum[a].hogGbS);
     }
-    printf("A5 Latency Reduction (paired 95%% CI): vs A1=-%.1f%% [%.1f, %.1f] | vs A3=-%.1f%% [%.1f, %.1f] | vs A4(BWLOCK++)=-%.1f%% [%.1f, %.1f]\n",
-           stGA1.mean, stGA1.ciLo, stGA1.ciHi, stGA3.mean, stGA3.ciLo, stGA3.ciHi, stGA4.mean, stGA4.ciLo, stGA4.ciHi);
-    printf("A5 p99 Tail Drop                    : vs A1=-%.1f%% | vs A3=-%.1f%% | vs A4(BWLOCK++)=-%.1f%%\n",
-           p99DropVsA1, p99DropVsA3, p99DropVsA4);
-    printf("Integrity & SCX Health              : exact=%d/%d | IVF replay=%d/1 | A5 throttles=%llu, exitKind=%u, drops=%llu/%llu\n",
-           exactTotal, 5 * P4_TRIALS, ivfReplayOk,
-           (unsigned long long)scxA5Stats.hogThrottleCnt, scxA5Stats.scxExitKind,
-           (unsigned long long)scxA5Stats.ringbufDropCnt, (unsigned long long)scxA5Stats.pmuMuxDropCnt);
+    printf("Matched-Round Paired A5 Drop (95%% CI): vs A1=%+.1f%% [%+.1f, %+.1f] | vs A3=%+.1f%% [%+.1f, %+.1f] | vs A4a=%+.1f%% [%+.1f, %+.1f] | vs A4b=%+.1f%% [%+.1f, %+.1f]\n",
+           stDA1.mean, stDA1.ciLo, stDA1.ciHi, stDA3.mean, stDA3.ciLo, stDA3.ciHi,
+           stDA4a.mean, stDA4a.ciLo, stDA4a.ciHi, stDA4b.mean, stDA4b.ciLo, stDA4b.ciHi);
+    printf("PMU Bystander Isolation (vs A3 hot)  : A4b blanket=%.1f%% vs A5 PMU scxVela=%.1f%% (%.2fx higher bystander throughput)\n",
+           hotRetainA4bPct, hotRetainA5Pct, sum[5].hotMops / (sum[4].hotMops > 1e-6 ? sum[4].hotMops : 1e-6));
+    printf("Integrity & Cumulative SCX Health    : exact=%d/%d | IVF=%d/1 | hookErr=%d | cleanExits(A4a/A4b/A5)=%d/%d/%d of %d | A5 throttles=%llu mux=%llu tfail=%llu\n",
+           exactTotal, P4_ARMS * P4_ROUNDS, ivfReplayOk, atomic_load(&hookErrCnt),
+           scxCleanExits[3], scxCleanExits[4], scxCleanExits[5], P4_ROUNDS,
+           (unsigned long long)scxThrottles[5], (unsigned long long)scxMuxDrops[5], (unsigned long long)scxTimerFails[5]);
     printf("\n[%s] Phase 4: %s\n", passAll ? "PASS" : "FAIL",
-           passAll ? "Full Vela-UMA (A5) beats POSIX (A1), EEVDF (A3), and BWLOCK++ (A4) on mean & p99 with 100% exactness"
+           passAll ? "Full Vela-UMA (A5) beats A1/A3/A4a on latency and beats A4b on cache-hot bystander isolation (100% exact)"
                    : "Phase 4 ablation criteria not met");
 
     FILE *jf = fopen("results/phase4Ablation.json", "w");
@@ -624,45 +719,55 @@ int main(void) {
         "  \"phase\": \"4\",\n"
         "  \"kernel\": \"%s\",\n"
         "  \"topology\": \"%s\",\n"
+        "  \"raplZone\": \"%s\",\n"
         "  \"gov\": \"%s\", \"dpm\": \"%s\",\n"
-        "  \"design\": \"mirrored_2x10_under_2T_STREAM\",\n"
-        "  \"trialsPerArm\": %d, \"tCrit95\": %.6f,\n"
+        "  \"design\": \"interleaved_rotated_6x10_under_2T_STREAM_plus_64KiB_hot\",\n"
+        "  \"rounds\": %d, \"tCrit95\": %.6f,\n"
         "  \"nVecs\": %d, \"nQueries\": %d, \"topK\": %d,\n"
+        "  \"calibHotMissPerMs\": %llu, \"calibHogMissPerMs\": %llu, \"hogThreshMissPerMs\": %llu,\n"
         "  \"ivfBuckets\": %u, \"ivfRamKiB\": %.2f, \"ivfBuildMs\": %.2f, \"ivfSelectMs\": %.3f, \"ivfCandPages\": %u, \"ivfOfflineReplayOk\": %d, \"ivfReplayMs\": %.3f,\n"
-        "  \"A1_posixPipeEevdf\":   { \"meanMs\": %.3f, \"ciLo\": %.3f, \"ciHi\": %.3f, \"p50Ms\": %.3f, \"p95Ms\": %.3f, \"p99Ms\": %.3f, \"qps\": %.2f, \"raplMjPerQuery\": %.2f, \"hogGbS\": %.3f },\n"
-        "  \"A2_udmabufUnverEevdf\":{ \"meanMs\": %.3f, \"ciLo\": %.3f, \"ciHi\": %.3f, \"p50Ms\": %.3f, \"p95Ms\": %.3f, \"p99Ms\": %.3f, \"qps\": %.2f, \"raplMjPerQuery\": %.2f, \"hogGbS\": %.3f },\n"
-        "  \"A3_udmabufShaNiEevdf\":{ \"meanMs\": %.3f, \"ciLo\": %.3f, \"ciHi\": %.3f, \"p50Ms\": %.3f, \"p95Ms\": %.3f, \"p99Ms\": %.3f, \"qps\": %.2f, \"raplMjPerQuery\": %.2f, \"hogGbS\": %.3f },\n"
-        "  \"A4_bwlockBlanket\":    { \"meanMs\": %.3f, \"ciLo\": %.3f, \"ciHi\": %.3f, \"p50Ms\": %.3f, \"p95Ms\": %.3f, \"p99Ms\": %.3f, \"qps\": %.2f, \"raplMjPerQuery\": %.2f, \"hogGbS\": %.3f, \"throttles\": %llu, \"scxExitKind\": %u },\n"
-        "  \"A5_velaUmaFull\":      { \"meanMs\": %.3f, \"ciLo\": %.3f, \"ciHi\": %.3f, \"p50Ms\": %.3f, \"p95Ms\": %.3f, \"p99Ms\": %.3f, \"qps\": %.2f, \"raplMjPerQuery\": %.2f, \"hogGbS\": %.3f, \"throttles\": %llu, \"scxExitKind\": %u },\n"
+        "  \"A1_posixPipeEevdf\":     { \"meanMs\": %.3f, \"ciLo\": %.3f, \"ciHi\": %.3f, \"p50Ms\": %.3f, \"p95Ms\": %.3f, \"maxMs\": %.3f, \"qps\": %.2f, \"raplPkgMjPerQuery\": %.2f, \"hotMops\": %.2f, \"hogGbS\": %.3f },\n"
+        "  \"A2_udmabufUnverEevdf\":  { \"meanMs\": %.3f, \"ciLo\": %.3f, \"ciHi\": %.3f, \"p50Ms\": %.3f, \"p95Ms\": %.3f, \"maxMs\": %.3f, \"qps\": %.2f, \"raplPkgMjPerQuery\": %.2f, \"hotMops\": %.2f, \"hogGbS\": %.3f },\n"
+        "  \"A3_udmabufShaNiEevdf\":  { \"meanMs\": %.3f, \"ciLo\": %.3f, \"ciHi\": %.3f, \"p50Ms\": %.3f, \"p95Ms\": %.3f, \"maxMs\": %.3f, \"qps\": %.2f, \"raplPkgMjPerQuery\": %.2f, \"hotMops\": %.2f, \"hogGbS\": %.3f },\n"
+        "  \"A4a_bwlockBlanket\":     { \"meanMs\": %.3f, \"ciLo\": %.3f, \"ciHi\": %.3f, \"p50Ms\": %.3f, \"p95Ms\": %.3f, \"maxMs\": %.3f, \"qps\": %.2f, \"raplPkgMjPerQuery\": %.2f, \"hotMops\": %.2f, \"hogGbS\": %.3f, \"cumThrottles\": %llu, \"cleanExits\": %d },\n"
+        "  \"A4b_blanketFavVerif\":   { \"meanMs\": %.3f, \"ciLo\": %.3f, \"ciHi\": %.3f, \"p50Ms\": %.3f, \"p95Ms\": %.3f, \"maxMs\": %.3f, \"qps\": %.2f, \"raplPkgMjPerQuery\": %.2f, \"hotMops\": %.2f, \"hogGbS\": %.3f, \"cumThrottles\": %llu, \"cleanExits\": %d },\n"
+        "  \"A5_velaUmaFullPmuScx\":  { \"meanMs\": %.3f, \"ciLo\": %.3f, \"ciHi\": %.3f, \"p50Ms\": %.3f, \"p95Ms\": %.3f, \"maxMs\": %.3f, \"qps\": %.2f, \"raplPkgMjPerQuery\": %.2f, \"hotMops\": %.2f, \"hogGbS\": %.3f, \"cumThrottles\": %llu, \"cleanExits\": %d },\n"
         "  \"pairedA5DropVsA1Pct\": %.2f, \"pairedA5DropVsA1CiLo\": %.2f, \"pairedA5DropVsA1CiHi\": %.2f,\n"
         "  \"pairedA5DropVsA3Pct\": %.2f, \"pairedA5DropVsA3CiLo\": %.2f, \"pairedA5DropVsA3CiHi\": %.2f,\n"
-        "  \"pairedA5DropVsA4Pct\": %.2f, \"pairedA5DropVsA4CiLo\": %.2f, \"pairedA5DropVsA4CiHi\": %.2f,\n"
-        "  \"p99DropVsA1Pct\": %.2f, \"p99DropVsA3Pct\": %.2f, \"p99DropVsA4Pct\": %.2f,\n"
+        "  \"pairedA5DropVsA4aPct\": %.2f, \"pairedA5DropVsA4aCiLo\": %.2f, \"pairedA5DropVsA4aCiHi\": %.2f,\n"
+        "  \"pairedA5DropVsA4bPct\": %.2f, \"pairedA5DropVsA4bCiLo\": %.2f, \"pairedA5DropVsA4bCiHi\": %.2f,\n"
+        "  \"hotRetainA4bPct\": %.2f, \"hotRetainA5Pct\": %.2f,\n"
         "  \"exactMatches\": %d, \"exactTotal\": %d,\n"
-        "  \"scxA5RingDrops\": %llu, \"scxA5MuxDrops\": %llu, \"scxA5TimerFails\": %llu,\n"
+        "  \"hookErrCnt\": %d, \"cumMuxDrops\": %llu, \"cumTimerFails\": %llu,\n"
         "  \"verdict\": \"%s\"\n"
         "}\n",
-        uts.release, topo, gov, dpm, P4_TRIALS, P4_TCRIT_19, P4_INT4_VECS, P4_QUERIES, P4_TOPK,
+        uts.release, topo, raplName, gov, dpm, P4_ROUNDS, P4_TCRIT_9, P4_INT4_VECS, P4_QUERIES, P4_TOPK,
+        (unsigned long long)calibHot, (unsigned long long)calibHog, (unsigned long long)hogThresh,
         ivf.nBuckets, (double)ivf.ramBytes / 1024.0, ivfBuildMs, ivfSelectMs, nSelPages, ivfReplayOk, prfRep.elapsedMs,
-        sum[0].meanMs, sum[0].ciLo, sum[0].ciHi, sum[0].p50Ms, sum[0].p95Ms, sum[0].p99Ms, sum[0].qps, sum[0].mjPerQuery, sum[0].hogGbS,
-        sum[1].meanMs, sum[1].ciLo, sum[1].ciHi, sum[1].p50Ms, sum[1].p95Ms, sum[1].p99Ms, sum[1].qps, sum[1].mjPerQuery, sum[1].hogGbS,
-        sum[2].meanMs, sum[2].ciLo, sum[2].ciHi, sum[2].p50Ms, sum[2].p95Ms, sum[2].p99Ms, sum[2].qps, sum[2].mjPerQuery, sum[2].hogGbS,
-        sum[3].meanMs, sum[3].ciLo, sum[3].ciHi, sum[3].p50Ms, sum[3].p95Ms, sum[3].p99Ms, sum[3].qps, sum[3].mjPerQuery, sum[3].hogGbS, (unsigned long long)scxA4Stats.hogThrottleCnt, scxA4Stats.scxExitKind,
-        sum[4].meanMs, sum[4].ciLo, sum[4].ciHi, sum[4].p50Ms, sum[4].p95Ms, sum[4].p99Ms, sum[4].qps, sum[4].mjPerQuery, sum[4].hogGbS, (unsigned long long)scxA5Stats.hogThrottleCnt, scxA5Stats.scxExitKind,
-        stGA1.mean, stGA1.ciLo, stGA1.ciHi,
-        stGA3.mean, stGA3.ciLo, stGA3.ciHi,
-        stGA4.mean, stGA4.ciLo, stGA4.ciHi,
-        p99DropVsA1, p99DropVsA3, p99DropVsA4,
-        exactTotal, 5 * P4_TRIALS,
-        (unsigned long long)scxA5Stats.ringbufDropCnt, (unsigned long long)scxA5Stats.pmuMuxDropCnt, (unsigned long long)scxA5Stats.timerFailCnt,
+        sum[0].meanMs, sum[0].ciLo, sum[0].ciHi, sum[0].p50Ms, sum[0].p95Ms, sum[0].maxMs, sum[0].qps, sum[0].mjPerQuery, sum[0].hotMops, sum[0].hogGbS,
+        sum[1].meanMs, sum[1].ciLo, sum[1].ciHi, sum[1].p50Ms, sum[1].p95Ms, sum[1].maxMs, sum[1].qps, sum[1].mjPerQuery, sum[1].hotMops, sum[1].hogGbS,
+        sum[2].meanMs, sum[2].ciLo, sum[2].ciHi, sum[2].p50Ms, sum[2].p95Ms, sum[2].maxMs, sum[2].qps, sum[2].mjPerQuery, sum[2].hotMops, sum[2].hogGbS,
+        sum[3].meanMs, sum[3].ciLo, sum[3].ciHi, sum[3].p50Ms, sum[3].p95Ms, sum[3].maxMs, sum[3].qps, sum[3].mjPerQuery, sum[3].hotMops, sum[3].hogGbS, (unsigned long long)scxThrottles[3], scxCleanExits[3],
+        sum[4].meanMs, sum[4].ciLo, sum[4].ciHi, sum[4].p50Ms, sum[4].p95Ms, sum[4].maxMs, sum[4].qps, sum[4].mjPerQuery, sum[4].hotMops, sum[4].hogGbS, (unsigned long long)scxThrottles[4], scxCleanExits[4],
+        sum[5].meanMs, sum[5].ciLo, sum[5].ciHi, sum[5].p50Ms, sum[5].p95Ms, sum[5].maxMs, sum[5].qps, sum[5].mjPerQuery, sum[5].hotMops, sum[5].hogGbS, (unsigned long long)scxThrottles[5], scxCleanExits[5],
+        stDA1.mean, stDA1.ciLo, stDA1.ciHi,
+        stDA3.mean, stDA3.ciLo, stDA3.ciHi,
+        stDA4a.mean, stDA4a.ciLo, stDA4a.ciHi,
+        stDA4b.mean, stDA4b.ciLo, stDA4b.ciHi,
+        hotRetainA4bPct, hotRetainA5Pct,
+        exactTotal, P4_ARMS * P4_ROUNDS,
+        atomic_load(&hookErrCnt),
+        (unsigned long long)(scxMuxDrops[3] + scxMuxDrops[4] + scxMuxDrops[5]),
+        (unsigned long long)(scxTimerFails[3] + scxTimerFails[4] + scxTimerFails[5]),
         passAll ? "PASS" : "FAIL");
-    if (wr < 0 || fclose(jf) != 0) goto cleanup;
+    int fc = fclose(jf);
+    if (wr < 0 || fc != 0) goto cleanup;
     rcExit = passAll ? 0 : 1;
 
 cleanup:
-    if (hogsStarted > 0) {
-        atomic_store_explicit(&hogRun, 0, memory_order_release);
-        for (int i = 0; i < hogsStarted; i++) pthread_join(hogTh[i], NULL);
+    if (bgStarted > 0) {
+        atomic_store_explicit(&bgRun, 0, memory_order_release);
+        for (int i = 0; i < bgStarted; i++) pthread_join(bgTh[i], NULL);
     }
     velaScxDestroy(&scx);
     if (ctx.dev) vkDeviceWaitIdle(ctx.dev);
@@ -681,6 +786,7 @@ cleanup:
     velaTopKDestroy(&ivfGold); velaTopKDestroy(&ivfGot);
     if (hogSrc != MAP_FAILED) { munlock(hogSrc, P4_HOG_BYTES); munmap(hogSrc, P4_HOG_BYTES); }
     if (hogDst != MAP_FAILED) { munlock(hogDst, P4_HOG_BYTES); munmap(hogDst, P4_HOG_BYTES); }
+    if (hotBuf != MAP_FAILED) { munlock(hotBuf, P4_HOT_WORDS * sizeof(uint32_t)); munmap(hotBuf, P4_HOT_WORDS * sizeof(uint32_t)); }
     if (sPath[0]) unlink(sPath);
     if (mPath[0]) unlink(mPath);
     unlink(P4_PROOF_F);

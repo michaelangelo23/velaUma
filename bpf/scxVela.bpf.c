@@ -9,8 +9,9 @@
 #define PF_KTHREAD_BIT     0x00200000u
 #define PF_EXEMPT_MASK     (PF_IO_WORKER_BIT | PF_WQ_WORKER_BIT | PF_KTHREAD_BIT)
 
-#define VELA_SLICE_FAST_NS SCX_SLICE_DFL
-#define VELA_SLICE_HOG_NS   250000ULL
+#define VELA_SLICE_FAST_NS  2000000ULL
+#define VELA_SLICE_NORM_NS  1000000ULL
+#define VELA_SLICE_HOG_NS    250000ULL
 #define VELA_HOG_PAUSE_NS  2000000ULL
 #define VELA_INFLIGHT_TTL  50000000ULL
 #define READ_ONCE(x)       (*(volatile typeof(x) *)&(x))
@@ -373,7 +374,9 @@ s32 BPF_PROG(scxVela_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_f
     u64 now = bpf_ktime_get_ns();
 
     if (isIdle && (!isHogTask(p) || !gpuBurstActive(now))) {
-        scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, VELA_SLICE_FAST_NS, 0);
+        bool fav = ((p->flags & PF_EXEMPT_MASK) != 0) || isFavoredTask(p);
+        u64 slice = fav ? VELA_SLICE_FAST_NS : VELA_SLICE_NORM_NS;
+        scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, 0);
         VelaStats *st = getStats();
         if (st) __sync_fetch_and_add(&st->fastEnqCnt, 1);
     }
@@ -386,9 +389,18 @@ void BPF_PROG(scxVela_enqueue, struct task_struct *p, u64 enq_flags) {
     VelaStats *st = getStats();
     struct HogGate *gate = getGate();
 
-    if ((p->flags & PF_EXEMPT_MASK) || isFavoredTask(p)) {
-        scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, VELA_SLICE_FAST_NS, enq_flags);
+    /* Per-CPU kernel/workqueue/io_uring threads stay on local DSQ with immediate priority. */
+    if (p->flags & PF_EXEMPT_MASK) {
+        scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, VELA_SLICE_FAST_NS, enq_flags | SCX_ENQ_PREEMPT);
         if (st) __sync_fetch_and_add(&st->fastEnqCnt, 1);
+        return;
+    }
+
+    /* Favored Vela pipeline + sshd tasks use work-conserving global VELA_DSQ_FAST across all free CPUs. */
+    if (isFavoredTask(p)) {
+        scx_bpf_dsq_insert(p, VELA_DSQ_FAST, VELA_SLICE_FAST_NS, enq_flags);
+        if (st) __sync_fetch_and_add(&st->fastEnqCnt, 1);
+        kickAllCpus(SCX_KICK_IDLE);
         return;
     }
 
@@ -399,12 +411,15 @@ void BPF_PROG(scxVela_enqueue, struct task_struct *p, u64 enq_flags) {
         return;
     }
 
-    scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, VELA_SLICE_FAST_NS, enq_flags);
+    scx_bpf_dsq_insert(p, VELA_DSQ_NORM, VELA_SLICE_NORM_NS, enq_flags);
     if (st) __sync_fetch_and_add(&st->fastEnqCnt, 1);
 }
 
 SEC("struct_ops/scxVela_dispatch")
 void BPF_PROG(scxVela_dispatch, s32 cpu, struct task_struct *prev) {
+    if (scx_bpf_dsq_move_to_local(VELA_DSQ_FAST)) return;
+    if (scx_bpf_dsq_move_to_local(VELA_DSQ_NORM)) return;
+
     u64 now = bpf_ktime_get_ns();
     struct HogGate *gate = getGate();
     VelaStats *st = getStats();
@@ -448,7 +463,11 @@ s32 BPF_PROG(scxVela_init) {
         err = bpf_timer_set_callback(&gate->timer, hogTimerCb);
         if (err) return err;
     }
-    return scx_bpf_create_dsq(VELA_DSQ_HOG, -1);
+    int err = scx_bpf_create_dsq(VELA_DSQ_HOG, -1);
+    if (err) return err;
+    err = scx_bpf_create_dsq(VELA_DSQ_FAST, -1);
+    if (err) return err;
+    return scx_bpf_create_dsq(VELA_DSQ_NORM, -1);
 }
 
 SEC("struct_ops.s/scxVela_exit")
