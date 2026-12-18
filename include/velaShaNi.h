@@ -7,8 +7,9 @@
 #include <stdint.h>
 
 enum {
-    VELA_HASH_BYTES = 32,
-    VELA_MAX_MERKLE_DEPTH = 64
+    VELA_HASH_BYTES       = 32,
+    VELA_MAX_MERKLE_DEPTH = 64,
+    VELA_MAX_MERKLE_PAGES = (1ULL << 26) /* 67M pages = 256 GiB shard cap */
 };
 
 typedef struct {
@@ -17,6 +18,7 @@ typedef struct {
     uint8_t  buf[64];
     uint32_t bufLen;
     bool     useHw;
+    bool     overflow;
 } Sha256Ctx;
 
 typedef struct {
@@ -42,15 +44,17 @@ bool sha256HasHw(void);
 void sha256Scalar(const void *data, size_t len, uint8_t out[VELA_HASH_BYTES]);
 void sha256Hash(const void *data, size_t len, uint8_t out[VELA_HASH_BYTES]);
 
-/* Streaming SHA-256 API. */
+/* Streaming SHA-256 API (sets ctx->overflow if message exceeds 2^61 - 1 bytes). */
 void sha256Init(Sha256Ctx *ctx, bool allowHw);
 void sha256Update(Sha256Ctx *ctx, const void *data, size_t len);
-void sha256Final(Sha256Ctx *ctx, uint8_t out[VELA_HASH_BYTES]);
+int  sha256Final(Sha256Ctx *ctx, uint8_t out[VELA_HASH_BYTES]);
 
 /* Constant-time 32-byte digest comparison (returns true if equal). */
 bool sha256Equal(const uint8_t a[VELA_HASH_BYTES], const uint8_t b[VELA_HASH_BYTES]);
 
-/* RFC 9162 domain-separated leaf and internal node hashes. */
+/* Position-bound leaf hash: SHA-256(0x00 || LE64(pageIdx) || page[4096]).
+   Note: intentionally binds pageIdx into the leaf to defeat page-swap attacks;
+   internal nodes follow RFC 9162 section 2.1: SHA-256(0x01 || left || right). */
 void merkleLeafHash(uint64_t pageIdx, const uint8_t page[VELA_PAGE_BYTES], uint8_t out[VELA_HASH_BYTES]);
 void merkleNodeHash(const uint8_t left[VELA_HASH_BYTES], const uint8_t right[VELA_HASH_BYTES], uint8_t out[VELA_HASH_BYTES]);
 
@@ -58,7 +62,10 @@ void merkleNodeHash(const uint8_t left[VELA_HASH_BYTES], const uint8_t right[VEL
 int  merkleBuild(const uint8_t (*leaves)[VELA_HASH_BYTES], uint64_t nPages, MerkleTree *out);
 void merkleDestroy(MerkleTree *tree);
 int  merkleExtractProof(const MerkleTree *tree, uint64_t leafIdx, MerkleProof *out);
-bool merkleVerifyProof(const uint8_t leafHash[VELA_HASH_BYTES], const MerkleProof *proof,
+
+/* Verify inclusion proof binding caller-supplied (expectedIdx, expectedNPages, expectedRoot). */
+bool merkleVerifyProof(const uint8_t leafHash[VELA_HASH_BYTES], uint64_t expectedIdx,
+                       uint64_t expectedNPages, const MerkleProof *proof,
                        const uint8_t expectedRoot[VELA_HASH_BYTES]);
 
 #endif

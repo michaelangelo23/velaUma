@@ -18,6 +18,10 @@ static int writeAll(int fd, const void *buf, size_t len) {
             if (errno == EINTR) continue;
             return -1;
         }
+        if (w == 0) {
+            errno = EIO;
+            return -1;
+        }
         p += (size_t)w;
         len -= (size_t)w;
     }
@@ -73,6 +77,24 @@ void velaHashToHex(const uint8_t hash[VELA_HASH_BYTES], char out[65]) {
     out[64] = '\0';
 }
 
+static int hexNibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+int velaHexToHash(const char *hex, uint8_t out[VELA_HASH_BYTES]) {
+    if (!hex || !out || strlen(hex) != 64) return -1;
+    for (int i = 0; i < VELA_HASH_BYTES; i++) {
+        int hi = hexNibble(hex[2 * i]);
+        int lo = hexNibble(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) return -1;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return 0;
+}
+
 static void fillPageDeterministic(uint8_t page[VELA_PAGE_BYTES], uint32_t fmt,
                                   uint64_t pageIdx, uint64_t nVecs, uint64_t seed) {
     memset(page, 0, VELA_PAGE_BYTES);
@@ -104,22 +126,31 @@ int velaPackGenerate(const char *prefix, uint32_t fmt, uint64_t nVecs, uint64_t 
     if (!prefix || nVecs == 0 || (fmt != VELA_FMT_INT4 && fmt != VELA_FMT_INT8)) return -1;
 
     uint32_t vpp = (fmt == VELA_FMT_INT4) ? VELA_ROWS_PAGE_INT4 : VELA_ROWS_PAGE_INT8;
-    uint64_t nPages = (nVecs + vpp - 1ULL) / vpp;
+    uint64_t nPages = (nVecs - 1ULL) / (uint64_t)vpp + 1ULL;
+    if (nPages == 0 || nPages > VELA_MAX_MERKLE_PAGES ||
+        nPages > (uint64_t)SIZE_MAX / VELA_HASH_BYTES ||
+        nPages > UINT64_MAX / (uint64_t)VELA_PAGE_BYTES) {
+        return -1;
+    }
 
-    char shardPath[512], metaPath[512];
-    if (snprintf(shardPath, sizeof(shardPath), "%s.vshard", prefix) >= (int)sizeof(shardPath) ||
-        snprintf(metaPath,  sizeof(metaPath),  "%s.vmeta",  prefix) >= (int)sizeof(metaPath)) {
+    char shardPath[512], metaPath[512], shardTmp[520], metaTmp[520];
+    if (snprintf(shardPath, sizeof(shardPath), "%s.vshard",     prefix) >= (int)sizeof(shardPath) ||
+        snprintf(metaPath,  sizeof(metaPath),  "%s.vmeta",      prefix) >= (int)sizeof(metaPath)  ||
+        snprintf(shardTmp,  sizeof(shardTmp),  "%s.vshard.tmp", prefix) >= (int)sizeof(shardTmp)  ||
+        snprintf(metaTmp,   sizeof(metaTmp),   "%s.vmeta.tmp",  prefix) >= (int)sizeof(metaTmp)) {
         return -1;
     }
 
     uint64_t t0 = nowMonoNs();
-    int sfd = open(shardPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (sfd < 0) return -1;
-
     uint8_t (*leaves)[VELA_HASH_BYTES] = malloc((size_t)nPages * VELA_HASH_BYTES);
     uint8_t *chunk = malloc(64u * VELA_PAGE_BYTES);
     if (!leaves || !chunk) {
-        free(leaves); free(chunk); close(sfd); unlink(shardPath); return -1;
+        free(leaves); free(chunk); return -1;
+    }
+
+    int sfd = open(shardTmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (sfd < 0) {
+        free(leaves); free(chunk); return -1;
     }
 
     int rc = 0;
@@ -140,12 +171,12 @@ int velaPackGenerate(const char *prefix, uint32_t fmt, uint64_t nVecs, uint64_t 
     free(chunk);
 
     if (rc != 0) {
-        free(leaves); unlink(shardPath); return -1;
+        free(leaves); unlink(shardTmp); return -1;
     }
 
     MerkleTree tree = {0};
     if (merkleBuild((const uint8_t (*)[VELA_HASH_BYTES])leaves, nPages, &tree) != 0) {
-        free(leaves); unlink(shardPath); return -1;
+        free(leaves); unlink(shardTmp); return -1;
     }
 
     VelaMetaHdr hdr;
@@ -160,11 +191,11 @@ int velaPackGenerate(const char *prefix, uint32_t fmt, uint64_t nVecs, uint64_t 
     hdr.nPages      = nPages;
     hdr.scale       = (fmt == VELA_FMT_INT4) ? (1.0f / 7.0f) : (1.0f / 127.0f);
     memcpy(hdr.rootHash, tree.root, VELA_HASH_BYTES);
-    sha256Hash(&hdr, 80, hdr.hdrHash);
+    sha256Hash(&hdr, 96, hdr.hdrHash);
 
-    int mfd = open(metaPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int mfd = open(metaTmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (mfd < 0) {
-        merkleDestroy(&tree); free(leaves); unlink(shardPath); return -1;
+        merkleDestroy(&tree); free(leaves); unlink(shardTmp); return -1;
     }
     if (writeAll(mfd, &hdr, sizeof(hdr)) != 0 ||
         writeAll(mfd, leaves, (size_t)nPages * VELA_HASH_BYTES) != 0 ||
@@ -172,6 +203,10 @@ int velaPackGenerate(const char *prefix, uint32_t fmt, uint64_t nVecs, uint64_t 
         rc = -1;
     }
     if (close(mfd) != 0) rc = -1;
+
+    if (rc == 0) {
+        if (rename(shardTmp, shardPath) != 0 || rename(metaTmp, metaPath) != 0) rc = -1;
+    }
 
     uint64_t t1 = nowMonoNs();
     if (rc == 0 && outStats) {
@@ -186,11 +221,11 @@ int velaPackGenerate(const char *prefix, uint32_t fmt, uint64_t nVecs, uint64_t 
 
     merkleDestroy(&tree);
     free(leaves);
-    if (rc != 0) { unlink(shardPath); unlink(metaPath); }
+    if (rc != 0) { unlink(shardTmp); unlink(metaTmp); }
     return rc;
 }
 
-int velaMetaLoad(const char *metaPath, VelaMeta *out) {
+int velaMetaLoad(const char *metaPath, const uint8_t *expectedRootOpt, VelaMeta *out) {
     if (!metaPath || !out) return -1;
     memset(out, 0, sizeof(*out));
 
@@ -205,25 +240,37 @@ int velaMetaLoad(const char *metaPath, VelaMeta *out) {
     VelaMetaHdr hdr;
     if (readAll(fd, &hdr, sizeof(hdr)) != 0) { close(fd); return -1; }
 
+    uint8_t zeroRes[16] = {0};
     if (memcmp(hdr.magic, "VELA", 4) != 0 ||
         hdr.version != VELA_META_VERSION ||
         (hdr.fmt != VELA_FMT_INT4 && hdr.fmt != VELA_FMT_INT8) ||
         hdr.dim != VELA_VEC_DIM ||
-        hdr.nVecs == 0 || hdr.nPages == 0 ||
+        hdr.flags != 0 || hdr.pad0 != 0 ||
+        memcmp(hdr.reserved, zeroRes, sizeof(zeroRes)) != 0 ||
+        hdr.nVecs == 0 || hdr.nPages == 0 || hdr.nPages > VELA_MAX_MERKLE_PAGES ||
         !isfinite(hdr.scale) || hdr.scale <= 0.0f) {
         close(fd); return -1;
     }
+
     uint32_t expVpp = (hdr.fmt == VELA_FMT_INT4) ? VELA_ROWS_PAGE_INT4 : VELA_ROWS_PAGE_INT8;
-    if (hdr.vecsPerPage != expVpp || hdr.nPages != (hdr.nVecs + expVpp - 1ULL) / expVpp) {
+    uint64_t expPages = (hdr.nVecs - 1ULL) / (uint64_t)expVpp + 1ULL;
+    if (hdr.vecsPerPage != expVpp || hdr.nPages != expPages) {
         close(fd); return -1;
     }
 
     uint8_t expHdrHash[VELA_HASH_BYTES];
-    sha256Hash(&hdr, 80, expHdrHash);
+    sha256Hash(&hdr, 96, expHdrHash);
     if (!sha256Equal(expHdrHash, hdr.hdrHash)) {
         close(fd); return -1;
     }
+    if (expectedRootOpt && !sha256Equal(hdr.rootHash, expectedRootOpt)) {
+        close(fd); return -1;
+    }
 
+    if (hdr.nPages > (UINT64_MAX - (uint64_t)sizeof(VelaMetaHdr)) / (uint64_t)VELA_HASH_BYTES ||
+        hdr.nPages > (uint64_t)SIZE_MAX / VELA_HASH_BYTES) {
+        close(fd); return -1;
+    }
     uint64_t expSize = (uint64_t)sizeof(VelaMetaHdr) + hdr.nPages * (uint64_t)VELA_HASH_BYTES;
     if ((uint64_t)st.st_size != expSize) { close(fd); return -1; }
 
@@ -253,10 +300,22 @@ void velaMetaDestroy(VelaMeta *meta) {
     memset(&meta->hdr, 0, sizeof(meta->hdr));
 }
 
-int velaShardCheckSize(const char *shardPath, const VelaMeta *meta) {
-    if (!shardPath || !meta || meta->hdr.nPages == 0) return -1;
+int velaShardCheckFdSize(int shardFd, const VelaMeta *meta) {
+    if (shardFd < 0 || !meta || meta->hdr.nPages == 0 ||
+        meta->hdr.nPages > UINT64_MAX / (uint64_t)VELA_PAGE_BYTES) {
+        return -1;
+    }
     struct stat st;
-    if (stat(shardPath, &st) != 0) return -1;
+    if (fstat(shardFd, &st) != 0 || st.st_size < 0) return -1;
     uint64_t expBytes = meta->hdr.nPages * (uint64_t)VELA_PAGE_BYTES;
     return ((uint64_t)st.st_size == expBytes) ? 0 : -1;
+}
+
+int velaShardCheckSize(const char *shardPath, const VelaMeta *meta) {
+    if (!shardPath || !meta) return -1;
+    int fd = open(shardPath, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int rc = velaShardCheckFdSize(fd, meta);
+    close(fd);
+    return rc;
 }
