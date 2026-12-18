@@ -293,7 +293,7 @@ static int runA1bUringStaging(VelaVkEngine *vk, int fdDir, const VelaMeta *meta,
     if (velaVkUploadQueries(vk, meta->hdr.fmt, meta->hdr.dim, queries, nQueries) != 0) return -1;
     for (uint32_t q = 0; q < nQueries; q++) velaTopKReset(&outTopK[q]);
 
-    const uint32_t nSlots = 16;
+    const uint32_t nSlots = 48;
     const size_t slotBytes = (size_t)P4_SLOT_PAGES * VELA_PAGE_BYTES;
     void *slab = NULL;
     if (posix_memalign(&slab, VELA_PAGE_BYTES, (size_t)nSlots * slotBytes) != 0 || !slab) return -1;
@@ -317,9 +317,9 @@ static int runA1bUringStaging(VelaVkEngine *vk, int fdDir, const VelaMeta *meta,
 
     uint64_t t0 = nowMonoNs();
     uint64_t nextPage = 0, totalPages = meta->hdr.nPages;
-    uint64_t slotPage[16] = {0};
-    uint32_t slotCnt[16]  = {0};
-    uint8_t  slotBusy[16] = {0};
+    uint64_t slotPage[48] = {0};
+    uint32_t slotCnt[48]  = {0};
+    uint8_t  slotBusy[48] = {0};
     uint32_t inflightIo = 0;
     uint32_t curStg = 0;
     int inflightVk = -1;
@@ -345,9 +345,15 @@ static int runA1bUringStaging(VelaVkEngine *vk, int fdDir, const VelaMeta *meta,
             prepped++;
         }
         if (prepped > 0) {
-            int sub = io_uring_submit(&ring);
-            if (sub < (int)prepped) { err = 1; break; }
-            inflightIo += (uint32_t)sub;
+            uint32_t subDone = 0;
+            while (subDone < prepped) {
+                int sub = io_uring_submit(&ring);
+                if (sub == -EINTR) continue;
+                if (sub <= 0) { err = 1; break; }
+                subDone += (uint32_t)sub;
+                inflightIo += (uint32_t)sub;
+            }
+            if (err) break;
         }
         if (inflightIo > 0) {
             struct io_uring_cqe *cqe = NULL;
@@ -384,16 +390,18 @@ static int runA1bUringStaging(VelaVkEngine *vk, int fdDir, const VelaMeta *meta,
     if (err) velaVkDrainAbort(vk, NULL);
     while (inflightIo > 0) {
         struct io_uring_cqe *cqe = NULL;
-        if (io_uring_wait_cqe(&ring, &cqe) < 0 || !cqe) break;
+        int wrc = io_uring_wait_cqe(&ring, &cqe);
+        if (wrc == -EINTR) continue;
+        if (wrc < 0 || !cqe) { err = 1; break; }
         io_uring_cqe_seen(&ring, cqe);
         inflightIo--;
     }
     uint64_t t1 = nowMonoNs();
 
-    if (fixedFile) io_uring_unregister_files(&ring);
-    io_uring_unregister_buffers(&ring);
+    if (fixedFile) (void)io_uring_unregister_files(&ring);
+    int unregRc = io_uring_unregister_buffers(&ring);
     io_uring_queue_exit(&ring);
-    free(slab);
+    if (inflightIo == 0 && unregRc == 0) free(slab);
     if (err) return -1;
     *outMs = (double)(t1 - t0) * 1e-6;
     return 0;
@@ -674,7 +682,7 @@ int main(void) {
     while (atomic_load_explicit(&bgReady, memory_order_acquire) < 3) sched_yield();
     usleep(80000);
 
-    /* 4. N=10 true interleaved rotated rounds across all 6 arms (A1, A2, A3, A4a, A4b, A5) */
+    /* 4. N=10 true interleaved rotated rounds across all 7 arms (A1, A1b, A2, A3, A4a, A4b, A5) */
     double armMs[P4_ARMS][P4_ROUNDS];
     uint64_t armRaplUj[P4_ARMS] = {0}, armHogBytes[P4_ARMS] = {0}, armHotOps[P4_ARMS] = {0};
     double armSec[P4_ARMS] = {0};

@@ -66,7 +66,7 @@ static int loadIvecs(const char *path, uint64_t maxN, uint32_t *outK, uint64_t *
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 8) { close(fd); return -1; }
     uint32_t k = 0;
-    if (readAllFd(fd, &k, 4) != 0 || k == 0 || k > 1000u) { close(fd); return -1; }
+    if (readAllFd(fd, &k, 4) != 0 || k < 10u || k > 1000u) { close(fd); return -1; }
     size_t rec = 4u + (size_t)k * 4u;
     if ((uint64_t)st.st_size % (uint64_t)rec != 0) { close(fd); return -1; }
     uint64_t n = (uint64_t)st.st_size / (uint64_t)rec;
@@ -111,7 +111,7 @@ static int evalSiftPrefix(VelaVkEngine *vk, VelaRing *ring, const char *prefix,
     snprintf(sPath,   sizeof(sPath),   "%s.vshard", prefix);
     snprintf(mPath,   sizeof(mPath),   "%s.vmeta",  prefix);
     snprintf(iPath,   sizeof(iPath),   "%s.vidx",   prefix);
-    snprintf(prfPath, sizeof(prfPath), "/tmp/sift_probe_verify.vprf");
+    snprintf(prfPath, sizeof(prfPath), "/tmp/sift_probe_%ld.vprf", (long)getpid());
 
     VelaMeta meta = {0};
     VelaIndex idx = {0};
@@ -167,6 +167,7 @@ static int evalSiftPrefix(VelaVkEngine *vk, VelaRing *ring, const char *prefix,
             const char *pOut = (qi == 0) ? prfPath : NULL;
             if (velaPipeCandRerankEx(vk, ring, fd, &meta, pOut ? &idx : NULL, pOut ? np : 0,
                                      candPages, nCand, qQuant, 10, pOut, &tk) != 0) {
+                if (pOut) unlink(pOut);
                 rc = -1; break;
             }
             uint64_t t2 = nowMonoNs();
@@ -240,7 +241,8 @@ int main(void) {
     if (need8 || need4) {
         uint32_t dim = 0; uint64_t nBase = 0; float *baseVecs = NULL;
         printf("[NOTE] Loading SIFT-1M base vectors (1,000,000 x 128) for cluster-packed Lloyd's k-means (K=256)...\n");
-        if (loadFvecs(baseFvecs, 0, &dim, &nBase, &baseVecs) != 0 || dim != 128) {
+        if (loadFvecs(baseFvecs, 0, &dim, &nBase, &baseVecs) != 0 || dim != 128 || nBase == 0) {
+            free(baseVecs);
             fprintf(stderr, "[FAIL] Failed loading %s\n", baseFvecs);
             return 1;
         }
@@ -327,6 +329,7 @@ int main(void) {
            res8[2].recallAt10, res8[2].meanMs, res8[3].recallAt10, res8[3].meanMs,
            allReplay ? "YES" : "NO");
 
+    int jOk = 0;
     FILE *jf = fopen("results/v2Sift1m.json", "w");
     if (jf) {
         fprintf(jf,
@@ -353,8 +356,9 @@ int main(void) {
                     (i < 3) ? "," : "");
         }
         fprintf(jf, "  ],\n  \"verdict\": \"%s\"\n}\n", pass ? "PASS" : "FAIL");
-        fclose(jf);
+        if (fclose(jf) == 0) jOk = 1;
     }
+    if (!jOk) pass = 0;
 
     velaVkDestroy(&vk);
     velaRingDestroy(&ctx, &ring);

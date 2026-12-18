@@ -288,6 +288,7 @@ int BPF_PROG(onSchedSwitch, bool preempt, struct task_struct *prev, struct task_
 
     struct bpf_perf_event_value ev = {};
     if (bpf_perf_event_read_value(&pmuArray, BPF_F_CURRENT_CPU, &ev, sizeof(ev)) != 0) {
+        pv->valid = 0;
         cs->pmuMuxDropCnt++;
         return 0;
     }
