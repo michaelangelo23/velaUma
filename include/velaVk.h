@@ -45,7 +45,7 @@ typedef struct {
     VkSemaphore           tlSem;
     uint64_t              nextTl;
     uint32_t              maxVecsPerSlot;
-    const VelaRing       *boundRing;
+    uint64_t              boundRingId;
     VelaVkJob             jobs[VELA_VK_MAX_INFLIGHT];
     bool                  initialized;
 } VelaVkEngine;

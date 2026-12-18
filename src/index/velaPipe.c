@@ -164,7 +164,7 @@ static void *ioProducerFn(void *arg) {
             }
             submittedInflight = (reaped >= submittedInflight) ? 0u : (submittedInflight - reaped);
             for (uint32_t i = 0; i < reaped; i++) {
-                if (!oks[i]) {
+                if (oks[i] <= 0) {
                     atomic_store_explicit(a->abortFlag, 1, memory_order_release);
                 } else if (atomic_load_explicit(a->abortFlag, memory_order_acquire) || !pqPush(a->dstQ, slots[i])) {
                     (void)velaRingReleaseUnverified(r, slots[i]);
@@ -186,7 +186,13 @@ static void *ioProducerFn(void *arg) {
         }
     }
 
-    for (uint32_t k = 0; k < pendingSubmit; k++) velaRingQuarantineSlot(r, preppedSlots[k]);
+    if (pendingSubmit > 0) {
+        uint32_t sub = 0;
+        (void)velaRingSubmitAll(r, pendingSubmit, &sub);
+        submittedInflight += sub;
+        for (uint32_t k = sub; k < pendingSubmit; k++) velaRingQuarantineSlot(r, preppedSlots[k]);
+        pendingSubmit = 0;
+    }
     while (submittedInflight > 0) {
         uint32_t s = 0;
         int ok = 0;
@@ -252,7 +258,7 @@ int velaPipeScanRerankEx(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Ve
         velaTopKReset(&outTopKPerQ[q]);
     }
 
-    if (vk->boundRing != ring && velaVkBindRing(vk, ring) != 0) return -1;
+    if (vk->boundRingId != ring->ringId && velaVkBindRing(vk, ring) != 0) return -1;
     if (velaVkUploadQueries(vk, meta->hdr.fmt, meta->hdr.dim, queries, nQueries) != 0) return -1;
     (void)velaRingRegisterFile(ring, shardFd);
 
@@ -381,6 +387,7 @@ int velaPipeScanRerankEx(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Ve
     pthread_join(ioTh, NULL);
     for (int i = 0; i < verStarted; i++) pthread_join(verTh[i], NULL);
 
+    velaRingUnregisterFile(ring);
     if (verify) pqDestroy(&verifyQ);
     pqDestroy(&gpuQ);
     pthread_cond_destroy(&availCv);
@@ -457,7 +464,7 @@ int velaPipeCandRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Vela
         }
     }
 
-    if (vk->boundRing != ring && velaVkBindRing(vk, ring) != 0) { free(sorted); return -1; }
+    if (vk->boundRingId != ring->ringId && velaVkBindRing(vk, ring) != 0) { free(sorted); return -1; }
     if (velaVkUploadQueries(vk, meta->hdr.fmt, meta->hdr.dim, queryVec, 1) != 0) { free(sorted); return -1; }
     (void)velaRingRegisterFile(ring, shardFd);
 
@@ -494,8 +501,10 @@ int velaPipeCandRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Vela
     int rc = 0;
     uint32_t savedCursor = 0;
 
-    for (uint32_t rBase = 0; rBase < nRuns && rc == 0; rBase += 32u) {
-        uint32_t rCnt = (nRuns - rBase > 32u) ? 32u : (nRuns - rBase);
+    uint32_t maxBatch = 32u;
+    if (ring->nSlots > 1u && ring->nSlots - 1u < maxBatch) maxBatch = ring->nSlots - 1u;
+    for (uint32_t rBase = 0; rBase < nRuns && rc == 0; rBase += maxBatch) {
+        uint32_t rCnt = (nRuns - rBase > maxBatch) ? maxBatch : (nRuns - rBase);
         uint32_t ioSlots[32];
         uint32_t prepped = 0;
 
@@ -528,8 +537,8 @@ int velaPipeCandRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Vela
 
             for (uint32_t bi = 0; bi < got; bi++) {
                 uint32_t s = rSlots[bi];
-                if (!rOks[bi] || rc != 0) {
-                    if (rOks[bi]) (void)velaRingReleaseUnverified(ring, s);
+                if (rOks[bi] <= 0 || rc != 0) {
+                    if (rOks[bi] > 0) (void)velaRingReleaseUnverified(ring, s);
                     rc = -1;
                     continue;
                 }
@@ -587,8 +596,10 @@ int velaPipeCandRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Vela
                     if (packedPages == ring->pagesPerSlot) {
                         ring->meta[gpuSlot].pageCnt = packedPages;
                         uint32_t jobIdx = 0;
-                        if (velaVkSubmitSlot(vk, ring, meta->hdr.fmt, meta->hdr.dim, gpuSlot, 0, packedPages, true, &jobIdx) != 0 ||
-                            velaVkWaitAndMergePages(vk, ring, jobIdx, packedIds, packedPages, meta->hdr.nVecs, outTopK) != 0) {
+                        if (velaVkSubmitSlot(vk, ring, meta->hdr.fmt, meta->hdr.dim, gpuSlot, 0, packedPages, true, &jobIdx) != 0) {
+                            (void)velaRingReleaseSlot(ring, gpuSlot, 0);
+                            rc = -1;
+                        } else if (velaVkWaitAndMergePages(vk, ring, jobIdx, packedIds, packedPages, meta->hdr.nVecs, outTopK) != 0) {
                             rc = -1;
                         }
                         haveGpuSlot = false;
@@ -605,8 +616,10 @@ int velaPipeCandRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Vela
         if (rc == 0 && packedPages > 0) {
             ring->meta[gpuSlot].pageCnt = packedPages;
             uint32_t jobIdx = 0;
-            if (velaVkSubmitSlot(vk, ring, meta->hdr.fmt, meta->hdr.dim, gpuSlot, 0, packedPages, true, &jobIdx) != 0 ||
-                velaVkWaitAndMergePages(vk, ring, jobIdx, packedIds, packedPages, meta->hdr.nVecs, outTopK) != 0) {
+            if (velaVkSubmitSlot(vk, ring, meta->hdr.fmt, meta->hdr.dim, gpuSlot, 0, packedPages, true, &jobIdx) != 0) {
+                (void)velaRingReleaseSlot(ring, gpuSlot, 0);
+                rc = -1;
+            } else if (velaVkWaitAndMergePages(vk, ring, jobIdx, packedIds, packedPages, meta->hdr.nVecs, outTopK) != 0) {
                 rc = -1;
             }
         } else {
@@ -633,6 +646,7 @@ int velaPipeCandRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Vela
         }
     }
 
+    velaRingUnregisterFile(ring);
     free(packedIds);
     free(runs);
     free(savedPages);

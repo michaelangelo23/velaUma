@@ -474,7 +474,7 @@ bool merkleVerifyProof(const uint8_t leafHash[VELA_HASH_BYTES], uint64_t expecte
 bool merkleVerifyAligned64(const MerkleTree *tree, uint64_t startPage,
                            const uint8_t *slotData, const uint8_t expectedRoot[VELA_HASH_BYTES]) {
     if (!tree || !slotData || !expectedRoot || tree->nPages < 64ULL ||
-        (startPage & 63ULL) != 0 || startPage + 64ULL > tree->nPages) {
+        (startPage & 63ULL) != 0 || startPage > tree->nPages - 64ULL) {
         return false;
     }
 

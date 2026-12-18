@@ -64,7 +64,9 @@ int velaRingInit(const VkCtx *ctx, const VelaRingCfg *cfg, VelaRing *out) {
     out->pagesPerSlot = cfg->pagesPerSlot;
     out->slotBytes    = (uint32_t)slotBytes;
     out->slotsPerSlab = slotsPerSlab;
+    static uint64_t nextRingId = 1;
     out->nSlots       = (uint32_t)totalSlots;
+    out->ringId       = __atomic_fetch_add(&nextRingId, 1, __ATOMIC_RELAXED);
     out->initialized  = true;
 
     const VkMemoryPropertyFlags cohMask =
@@ -334,20 +336,20 @@ int velaRingReapBatch(VelaRing *r, uint32_t *outSlots, int *outOks, uint32_t max
     io_uring_cq_advance(&r->ring, n);
 
     int protoErr = 0;
-    uint32_t good = 0;
     for (unsigned i = 0; i < n; i++) {
         uint32_t s = 0;
         int ok = 0;
         int prc = processCqe(r, uds[i], ress[i], &s, &ok);
         if (prc != 0) {
             protoErr = 1;
-            continue;
+            outSlots[i] = UINT32_MAX;
+            outOks[i]   = -1;
+        } else {
+            outSlots[i] = s;
+            outOks[i]   = ok;
         }
-        outSlots[good] = s;
-        outOks[good]   = ok;
-        good++;
     }
-    *outCnt = good;
+    *outCnt = (uint32_t)n; /* ALWAYS equals exact number of CQEs consumed from CQ */
     return protoErr ? -EPROTO : 0;
 }
 

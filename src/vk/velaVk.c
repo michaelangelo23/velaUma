@@ -185,6 +185,10 @@ int velaVkBindRing(VelaVkEngine *e, const VelaRing *r) {
         if (e->jobs[i].active) return -1;
     }
 
+    VkDeviceSize maxRange = e->ctx->devProps.limits.maxStorageBufferRange;
+    for (uint32_t s = 0; s < r->nSlabs; s++) {
+        if ((VkDeviceSize)r->slabs[s].logicalBytes > maxRange) return -1;
+    }
     VkDescriptorBufferInfo qInfo = { .buffer = e->qBuf.buf, .offset = 0, .range = e->qBuf.bytes };
     for (uint32_t s = 0; s < r->nSlabs; s++) {
         VkDescriptorBufferInfo dbInfo = {
@@ -201,7 +205,7 @@ int velaVkBindRing(VelaVkEngine *e, const VelaRing *r) {
             vkUpdateDescriptorSets(e->ctx->dev, 3, writes, 0, NULL);
         }
     }
-    e->boundRing = r;
+    e->boundRingId = r->ringId;
     return 0;
 }
 
@@ -246,7 +250,7 @@ void velaVkDestroy(VelaVkEngine *e) {
 int velaVkSubmitSlot(VelaVkEngine *e, VelaRing *r, uint32_t fmt, uint32_t dim, uint32_t slotIdx,
                      uint64_t baseDocId, uint32_t nPages, bool requireVerified, uint32_t *outJobIdx) {
     if (!e || !e->initialized || !r || !r->initialized || !outJobIdx ||
-        e->boundRing != r || e->qFmt != fmt || e->qDim != dim || e->qCount == 0 ||
+        e->boundRingId == 0 || e->boundRingId != r->ringId || e->qFmt != fmt || e->qDim != dim || e->qCount == 0 ||
         !velaDimValid(fmt, dim) || nPages == 0 || slotIdx >= r->nSlots) {
         return -1;
     }
@@ -265,7 +269,7 @@ int velaVkSubmitSlot(VelaVkEngine *e, VelaRing *r, uint32_t fmt, uint32_t dim, u
     }
 
     size_t slotLen = (size_t)nPages * (size_t)VELA_PAGE_BYTES;
-    if (slotLen > r->slotBytes || m->slabIdx >= r->nSlabs) return -1;
+    if (nPages > m->pageCnt || slotLen > r->slotBytes || m->slabIdx >= r->nSlabs) return -1;
 
     uint32_t jobIdx = VELA_VK_MAX_INFLIGHT;
     for (uint32_t i = 0; i < VELA_VK_MAX_INFLIGHT; i++) {
