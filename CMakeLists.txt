@@ -26,9 +26,11 @@ add_library(velaCore STATIC
     src/storage/velaFormat.c
     src/index/velaTopK.c
     src/index/velaPipe.c
+    src/index/velaIndex.c
+    src/bpf/velaScx.c
 )
-target_include_directories(velaCore PUBLIC include ${LIBURING_INCLUDE_DIRS})
-target_link_libraries(velaCore PUBLIC Vulkan::Vulkan m Threads::Threads ${LIBURING_LIBRARIES})
+target_include_directories(velaCore PUBLIC include ${LIBURING_INCLUDE_DIRS} ${LIBBPF_INCLUDE_DIRS})
+target_link_libraries(velaCore PUBLIC Vulkan::Vulkan m Threads::Threads ${LIBURING_LIBRARIES} ${LIBBPF_LIBRARIES})
 
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/shaders)
 function(add_spirv_shader targetName compFile spvOut)
@@ -93,6 +95,11 @@ add_executable(benchPhase2Rerank gates/benchPhase2Rerank.c)
 target_compile_definitions(benchPhase2Rerank PRIVATE VELA_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
 target_link_libraries(benchPhase2Rerank PRIVATE velaCore)
 add_dependencies(benchPhase2Rerank velaG4Int4Shader velaG4Fp32Shader)
+
+add_executable(benchPhase4Ablate gates/benchPhase4Ablate.c)
+target_compile_definitions(benchPhase4Ablate PRIVATE VELA_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders" VELA_BPF_OBJ_PATH="${CMAKE_BINARY_DIR}/bpf/scxVela.bpf.o")
+target_link_libraries(benchPhase4Ablate PRIVATE velaCore)
+add_dependencies(benchPhase4Ablate velaG4Int4Shader velaG4Fp32Shader velaBpfObj)
 
 enable_testing()
 add_executable(testCore tests/testCore.c)

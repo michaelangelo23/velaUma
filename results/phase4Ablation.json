@@ -1,0 +1,22 @@
+{
+  "phase": "4",
+  "kernel": "6.14.0-37-generic",
+  "topology": "cpu0_sib=0-1 cpu2_sib=2-3 -> hog=(0,2)",
+  "gov": "performance", "dpm": "high",
+  "design": "mirrored_2x10_under_2T_STREAM",
+  "trialsPerArm": 20, "tCrit95": 2.093024,
+  "nVecs": 1000000, "nQueries": 8, "topK": 10,
+  "ivfBuckets": 256, "ivfRamKiB": 251.07, "ivfBuildMs": 447.19, "ivfSelectMs": 0.063, "ivfCandPages": 125, "ivfOfflineReplayOk": 1, "ivfReplayMs": 1.557,
+  "A1_posixPipeEevdf":   { "meanMs": 238.386, "ciLo": 236.093, "ciHi": 240.679, "p50Ms": 237.327, "p95Ms": 246.383, "p99Ms": 247.345, "qps": 33.56, "raplMjPerQuery": 305.20, "hogGbS": 25.599 },
+  "A2_udmabufUnverEevdf":{ "meanMs": 67.677, "ciLo": 67.359, "ciHi": 67.996, "p50Ms": 67.511, "p95Ms": 68.877, "p99Ms": 69.002, "qps": 118.21, "raplMjPerQuery": 86.29, "hogGbS": 25.283 },
+  "A3_udmabufShaNiEevdf":{ "meanMs": 111.960, "ciLo": 105.710, "ciHi": 118.210, "p50Ms": 109.942, "p95Ms": 133.287, "p99Ms": 148.477, "qps": 71.45, "raplMjPerQuery": 136.73, "hogGbS": 25.442 },
+  "A4_bwlockBlanket":    { "meanMs": 199.034, "ciLo": 87.163, "ciHi": 310.905, "p50Ms": 101.432, "p95Ms": 644.409, "p99Ms": 983.936, "qps": 40.19, "raplMjPerQuery": 165.60, "hogGbS": 9.441, "throttles": 1101, "scxExitKind": 64 },
+  "A5_velaUmaFull":      { "meanMs": 70.689, "ciLo": 64.695, "ciHi": 76.684, "p50Ms": 71.102, "p95Ms": 87.078, "p99Ms": 93.380, "qps": 113.17, "raplMjPerQuery": 80.06, "hogGbS": 5.506, "throttles": 306, "scxExitKind": 64 },
+  "pairedA5DropVsA1Pct": 70.30, "pairedA5DropVsA1CiLo": 67.66, "pairedA5DropVsA1CiHi": 72.94,
+  "pairedA5DropVsA3Pct": 36.16, "pairedA5DropVsA3CiLo": 30.05, "pairedA5DropVsA3CiHi": 42.26,
+  "pairedA5DropVsA4Pct": 43.43, "pairedA5DropVsA4CiLo": 31.55, "pairedA5DropVsA4CiHi": 55.31,
+  "p99DropVsA1Pct": 62.25, "p99DropVsA3Pct": 37.11, "p99DropVsA4Pct": 90.51,
+  "exactMatches": 100, "exactTotal": 100,
+  "scxA5RingDrops": 0, "scxA5MuxDrops": 0, "scxA5TimerFails": 0,
+  "verdict": "PASS"
+}

@@ -6,7 +6,11 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <time.h>
+#include <unistd.h>
+
+static uint32_t curTid(void) { return (uint32_t)syscall(SYS_gettid); }
 
 typedef struct {
     uint32_t       *buf;
@@ -92,10 +96,13 @@ typedef struct {
     atomic_int     *abortFlag;
     pthread_mutex_t *slotAvailMu;
     pthread_cond_t  *slotAvailCv;
+    const VelaPipeHooks *hooks;
 } IoProdArg;
 
 static void *ioProducerFn(void *arg) {
     IoProdArg *a = (IoProdArg *)arg;
+    uint32_t tid = curTid();
+    if (a->hooks && a->hooks->onThreadEnter) a->hooks->onThreadEnter(tid, 1, a->hooks->ctx);
     VelaRing *r = a->ring;
     uint32_t maxInflight = (r->nSlots < 32u) ? r->nSlots : 32u;
 
@@ -196,6 +203,7 @@ static void *ioProducerFn(void *arg) {
     }
 
     pqClose(a->dstQ);
+    if (a->hooks && a->hooks->onThreadExit) a->hooks->onThreadExit(tid, 1, a->hooks->ctx);
     return NULL;
 }
 
@@ -206,10 +214,13 @@ typedef struct {
     PipeQueue      *outQ;
     atomic_int     *abortFlag;
     atomic_int     *activeWorkers;
+    const VelaPipeHooks *hooks;
 } VerifyPipeArg;
 
 static void *verifyPipeFn(void *arg) {
     VerifyPipeArg *a = (VerifyPipeArg *)arg;
+    uint32_t tid = curTid();
+    if (a->hooks && a->hooks->onThreadEnter) a->hooks->onThreadEnter(tid, 2, a->hooks->ctx);
     uint32_t slotIdx = 0;
     while (pqPop(a->inQ, &slotIdx)) {
         if (atomic_load_explicit(a->abortFlag, memory_order_acquire)) {
@@ -229,13 +240,15 @@ static void *verifyPipeFn(void *arg) {
     if (atomic_fetch_sub_explicit(a->activeWorkers, 1, memory_order_acq_rel) == 1) {
         pqClose(a->outQ);
     }
+    if (a->hooks && a->hooks->onThreadExit) a->hooks->onThreadExit(tid, 2, a->hooks->ctx);
     return NULL;
 }
 
-int velaPipeScanRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const VelaMeta *meta,
-                       const uint8_t *queries, uint32_t nQueries, uint32_t k,
-                       int nVerifyWorkers, bool verify,
-                       VelaTopK *outTopKPerQ, VelaPipeStats *outStats) {
+int velaPipeScanRerankEx(VelaVkEngine *vk, VelaRing *ring, int shardFd, const VelaMeta *meta,
+                         const uint8_t *queries, uint32_t nQueries, uint32_t k,
+                         int nVerifyWorkers, bool verify,
+                         const VelaPipeHooks *hooksOpt,
+                         VelaTopK *outTopKPerQ, VelaPipeStats *outStats) {
     if (!vk || !vk->initialized || !ring || !ring->initialized || shardFd < 0 || !meta ||
         !queries || !outTopKPerQ || nQueries == 0 || nQueries > VELA_VK_MAX_QUERIES ||
         k == 0 || k > VELA_MAX_TOPK) {
@@ -275,9 +288,11 @@ int velaPipeScanRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Vela
 
     pthread_t verTh[4];
     int verStarted = 0;
+    uint32_t gpuTid = curTid();
+    if (hooksOpt && hooksOpt->onThreadEnter) hooksOpt->onThreadEnter(gpuTid, 0, hooksOpt->ctx);
     VerifyPipeArg vArg = {
         .ring = ring, .meta = meta, .inQ = &verifyQ, .outQ = &gpuQ,
-        .abortFlag = &abortFlag, .activeWorkers = &activeWorkers
+        .abortFlag = &abortFlag, .activeWorkers = &activeWorkers, .hooks = hooksOpt
     };
     if (verify) {
         for (int i = 0; i < nVerifyWorkers; i++) {
@@ -287,6 +302,7 @@ int velaPipeScanRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Vela
                 for (int j = 0; j < verStarted; j++) pthread_join(verTh[j], NULL);
                 pthread_cond_destroy(&availCv); pthread_mutex_destroy(&availMu);
                 pqDestroy(&verifyQ); pqDestroy(&gpuQ);
+                if (hooksOpt && hooksOpt->onThreadExit) hooksOpt->onThreadExit(gpuTid, 0, hooksOpt->ctx);
                 return -1;
             }
             verStarted++;
@@ -296,7 +312,7 @@ int velaPipeScanRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Vela
     IoProdArg ioArg = {
         .ring = ring, .shardFd = shardFd, .nPages = meta->hdr.nPages,
         .dstQ = verify ? &verifyQ : &gpuQ,
-        .abortFlag = &abortFlag, .slotAvailMu = &availMu, .slotAvailCv = &availCv
+        .abortFlag = &abortFlag, .slotAvailMu = &availMu, .slotAvailCv = &availCv, .hooks = hooksOpt
     };
     pthread_t ioTh;
     if (pthread_create(&ioTh, NULL, ioProducerFn, &ioArg) != 0) {
@@ -308,6 +324,7 @@ int velaPipeScanRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Vela
         }
         pthread_cond_destroy(&availCv); pthread_mutex_destroy(&availMu);
         pqDestroy(&gpuQ);
+        if (hooksOpt && hooksOpt->onThreadExit) hooksOpt->onThreadExit(gpuTid, 0, hooksOpt->ctx);
         return -1;
     }
 
@@ -384,6 +401,7 @@ int velaPipeScanRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Vela
     pqDestroy(&gpuQ);
     pthread_cond_destroy(&availCv);
     pthread_mutex_destroy(&availMu);
+    if (hooksOpt && hooksOpt->onThreadExit) hooksOpt->onThreadExit(gpuTid, 0, hooksOpt->ctx);
 
     uint64_t t1 = nowMonoNs();
     int failed = atomic_load_explicit(&abortFlag, memory_order_acquire) || (pagesDone != meta->hdr.nPages);
@@ -408,6 +426,14 @@ int velaPipeScanRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Vela
         outStats->effectiveGmacS = (macs / 1e9) / (sec > 1e-9 ? sec : 1e-9);
     }
     return 0;
+}
+
+int velaPipeScanRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const VelaMeta *meta,
+                       const uint8_t *queries, uint32_t nQueries, uint32_t k,
+                       int nVerifyWorkers, bool verify,
+                       VelaTopK *outTopKPerQ, VelaPipeStats *outStats) {
+    return velaPipeScanRerankEx(vk, ring, shardFd, meta, queries, nQueries, k,
+                                nVerifyWorkers, verify, NULL, outTopKPerQ, outStats);
 }
 
 typedef struct {

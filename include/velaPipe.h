@@ -9,6 +9,12 @@
 #include <stdint.h>
 
 typedef struct {
+    void (*onThreadEnter)(uint32_t tid, int role, void *ctx); /* role: 0=gpu, 1=io, 2=verify */
+    void (*onThreadExit)(uint32_t tid, int role, void *ctx);
+    void *ctx;
+} VelaPipeHooks;
+
+typedef struct {
     uint64_t pagesProcessed;
     uint64_t vecsScored;
     double   elapsedMs;
@@ -17,6 +23,12 @@ typedef struct {
 } VelaPipeStats;
 
 /* 3-stage overlapped pipeline: NVMe io_uring O_DIRECT -> SHA-NI RFC 9162 -> Vega 3 Vulkan Top-K. */
+int velaPipeScanRerankEx(VelaVkEngine *vk, VelaRing *ring, int shardFd, const VelaMeta *meta,
+                         const uint8_t *queries, uint32_t nQueries, uint32_t k,
+                         int nVerifyWorkers, bool verify,
+                         const VelaPipeHooks *hooksOpt,
+                         VelaTopK *outTopKPerQ, VelaPipeStats *outStats);
+
 int velaPipeScanRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const VelaMeta *meta,
                        const uint8_t *queries, uint32_t nQueries, uint32_t k,
                        int nVerifyWorkers, bool verify,

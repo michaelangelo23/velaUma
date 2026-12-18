@@ -151,6 +151,8 @@ static __always_inline void armHogTimer(struct HogGate *gate) {
 }
 
 static __always_inline void emitEvt(VelaStats *st, u32 type, u64 ts, u64 aux) {
+    VelaConfig *cfg = getCfg();
+    if (cfg && READ_ONCE(cfg->quietRing)) return;
     VelaEvent *e = bpf_ringbuf_reserve(&evtRing, sizeof(*e), 0);
     if (!e) {
         if (st) __sync_fetch_and_add(&st->ringbufDropCnt, 1);
@@ -340,6 +342,8 @@ static __always_inline bool isFavoredTask(struct task_struct *p) {
 
 static __always_inline bool isHogTask(struct task_struct *p) {
     if ((p->flags & PF_EXEMPT_MASK) || isFavoredTask(p)) return false;
+    VelaConfig *cfg = getCfg();
+    if (cfg && READ_ONCE(cfg->blanketMode)) return true;
     VelaTaskMeta *tm = bpf_task_storage_get(&taskMetaMap, p, 0, 0);
     return (tm && READ_ONCE(tm->isHog));
 }
@@ -440,7 +444,7 @@ s32 BPF_PROG(scxVela_init) {
         WRITE_ONCE(gate->gpuInflight, 0);
         WRITE_ONCE(gate->timerArmed, 0);
         int err = bpf_timer_init(&gate->timer, &hogGateMap, 1);
-        if (err) return err;
+        if (err && err != -16 /* -EBUSY on clean re-attach */) return err;
         err = bpf_timer_set_callback(&gate->timer, hogTimerCb);
         if (err) return err;
     }

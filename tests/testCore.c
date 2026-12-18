@@ -9,6 +9,7 @@
 #include "velaTopK.h"
 #include "velaVk.h"
 #include "velaPipe.h"
+#include "velaIndex.h"
 #include <fcntl.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -555,6 +556,41 @@ out:
     return rc;
 }
 
+
+static int testVelaIndexCoarse(void) {
+    const char *pre = "testIvfTmp";
+    char sp[128], mp[128];
+    snprintf(sp, sizeof(sp), "%s.vshard", pre);
+    snprintf(mp, sizeof(mp), "%s.vmeta",  pre);
+
+    VelaPackStats pst = {0};
+    VelaMeta meta = {0};
+    VelaIndex idx = {0};
+    int rc = -1;
+
+    if (velaPackGenerate(pre, VELA_FMT_INT4, 4096, 555, &pst) != 0 ||
+        velaMetaLoad(mp, pst.rootHash, &meta) != 0) goto out;
+    if (velaIndexBuildFromShard(sp, &meta, 16, &idx) != 0) goto out;
+    if (idx.nBuckets != 16 || idx.nPages != meta.hdr.nPages || idx.ramBytes == 0) goto out;
+
+    uint8_t q[VELA_BYTES_VEC_INT4];
+    for (int i = 0; i < VELA_BYTES_VEC_INT4; i++) q[i] = (uint8_t)(i * 11 + 3);
+    uint64_t pages[128];
+    uint32_t cnt = 0;
+    if (velaIndexSelectPages(&idx, q, 4, pages, 128, &cnt) != 0 || cnt == 0 || cnt > meta.hdr.nPages) goto out;
+    /* Must be strictly ascending unique page indices. */
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (pages[i] >= meta.hdr.nPages) goto out;
+        if (i > 0 && pages[i] <= pages[i - 1]) goto out;
+    }
+    rc = 0;
+out:
+    velaIndexDestroy(&idx);
+    velaMetaDestroy(&meta);
+    unlink(sp); unlink(mp);
+    return rc;
+}
+
 int main(void) {
     if (testStatsBasic() != 0)            { fprintf(stderr, "[FAIL] testStatsBasic\n"); return 1; }
     if (testStatsEdges() != 0)            { fprintf(stderr, "[FAIL] testStatsEdges\n"); return 1; }
@@ -574,6 +610,7 @@ int main(void) {
     if (testVelaRingLifecycle() != 0)     { fprintf(stderr, "[FAIL] testVelaRingLifecycle\n"); return 1; }
     if (testTopKAssociative() != 0)       { fprintf(stderr, "[FAIL] testTopKAssociative\n"); return 1; }
     if (testVelaVkAndReplay() != 0)       { fprintf(stderr, "[FAIL] testVelaVkAndReplay\n"); return 1; }
-    printf("[PASS] testCore: 13/13 unit + SHA-NI/RFC9162/Format/VelaRing/VelaVk/Pipe/Replay/BPF tests passed\n");
+    if (testVelaIndexCoarse() != 0)       { fprintf(stderr, "[FAIL] testVelaIndexCoarse\n"); return 1; }
+    printf("[PASS] testCore: 14/14 unit + SHA-NI/RFC9162/Format/VelaRing/VelaVk/Pipe/Index/Replay/BPF tests passed\n");
     return 0;
 }
