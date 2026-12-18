@@ -202,7 +202,8 @@ int velaIndexSelectPages(const VelaIndex *idx, const uint8_t *queryVec, uint32_t
                          uint64_t *outPages, uint32_t maxPages, uint32_t *outCount) {
     if (!idx || !idx->centroids || !idx->bucketOff || !idx->pageIds ||
         idx->nBuckets == 0 || idx->nBuckets > VELA_INDEX_MAX_BUCKETS ||
-        idx->nPages == 0 || idx->bucketOff[idx->nBuckets] != (uint32_t)idx->nPages ||
+        idx->nPages == 0 || idx->nPages > VELA_MAX_MERKLE_PAGES || idx->nPages > (uint64_t)UINT32_MAX ||
+        idx->bucketOff[idx->nBuckets] != (uint32_t)idx->nPages ||
         !queryVec || !outPages || !outCount || nProbe == 0 || maxPages == 0) {
         return -1;
     }
