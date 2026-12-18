@@ -10,6 +10,7 @@
 #include "velaVk.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,8 +42,12 @@ static int parseU64Strict(const char *s, uint64_t *out) {
 static int readQueryFromFvecs(const char *path, uint64_t qIdx, uint32_t expectedDim, float *outVec) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return -1;
-    size_t recBytes = sizeof(uint32_t) + (size_t)expectedDim * sizeof(float);
-    off_t off = (off_t)(qIdx * (uint64_t)recBytes);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) { close(fd); return -1; }
+    uint64_t recBytes = (uint64_t)sizeof(uint32_t) + (uint64_t)expectedDim * (uint64_t)sizeof(float);
+    uint64_t maxRecs = (uint64_t)st.st_size / recBytes;
+    if (qIdx >= maxRecs) { close(fd); return -1; }
+    off_t off = (off_t)(qIdx * recBytes);
     uint32_t d = 0;
     if (pread(fd, &d, sizeof(d), off) != (ssize_t)sizeof(d) || d != expectedDim) {
         close(fd); return -1;
@@ -52,7 +57,17 @@ static int readQueryFromFvecs(const char *path, uint64_t qIdx, uint32_t expected
         close(fd); return -1;
     }
     close(fd);
+    for (uint32_t i = 0; i < expectedDim; i++) {
+        if (!isfinite(outVec[i])) return -1;
+    }
     return 0;
+}
+
+static void printSanitized(const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p >= 0x20u && *p != 0x7Fu) putchar((int)*p);
+        else putchar(' ');
+    }
 }
 
 int main(int argc, char **argv) {
@@ -241,7 +256,12 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
     } else {
-        if (proofPath && meta.hdr.nPages <= VELA_MAX_PROOF_PAGES) {
+        if (proofPath) {
+            if (meta.hdr.nPages > VELA_MAX_PROOF_PAGES) {
+                fprintf(stderr, "[FAIL] --proof exceeds %u page cap in full-scan mode (use IVF without --full-scan)\n",
+                        (unsigned)VELA_MAX_PROOF_PAGES);
+                goto cleanup;
+            }
             candPages = malloc((size_t)meta.hdr.nPages * sizeof(uint64_t));
             if (!candPages) goto cleanup;
             for (uint64_t p = 0; p < meta.hdr.nPages; p++) candPages[p] = p;
@@ -295,8 +315,7 @@ int main(int argc, char **argv) {
             }
             if (dup) continue;
             seenFiles[shown++] = fIdx;
-            printf("  #%u  score=%6d  %s:%u-%u  | %s\n",
-                   shown, tk.items[i].score, path, sLine, eLine, snip);
+            printf("  #%u  score=%6d  ", shown, tk.items[i].score); printSanitized(path); printf(":%u-%u  | ", sLine, eLine); printSanitized(snip); putchar('\n');
         }
     } else if (hasDocs) {
         uint32_t limit = (tk.count < topK) ? tk.count : (uint32_t)topK;
@@ -305,8 +324,7 @@ int main(int argc, char **argv) {
             uint32_t fIdx = 0, sLine = 0, eLine = 0;
             const char *path = NULL, *snip = NULL;
             if (velaDocsGetChunk(&docs, origId, &fIdx, &path, &sLine, &eLine, &snip) != 0) continue;
-            printf("  #%u  score=%6d  %s:%u-%u  | %s\n",
-                   i + 1u, tk.items[i].score, path, sLine, eLine, snip);
+            printf("  #%u  score=%6d  ", i + 1u, tk.items[i].score); printSanitized(path); printf(":%u-%u  | ", sLine, eLine); printSanitized(snip); putchar('\n');
         }
     } else {
         uint32_t limit = (tk.count < topK) ? tk.count : (uint32_t)topK;

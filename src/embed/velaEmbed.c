@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -60,15 +61,38 @@ static int sendAll(int fd, const void *buf, size_t len) {
     return 0;
 }
 
+static uint64_t monoMs(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static bool hdrHasChunked(const char *hdrs, size_t hdrLen) {
+    const char *needle = "transfer-encoding:";
+    size_t nlen = strlen(needle);
+    for (size_t i = 0; i + nlen < hdrLen; i++) {
+        if (strncasecmp(hdrs + i, needle, nlen) == 0) {
+            const char *lineEnd = memchr(hdrs + i, '\r', hdrLen - i);
+            size_t lineLen = lineEnd ? (size_t)(lineEnd - (hdrs + i)) : (hdrLen - i);
+            for (size_t j = nlen; j + 7u <= lineLen; j++) {
+                if (strncasecmp(hdrs + i + j, "chunked", 7) == 0) return true;
+            }
+        }
+    }
+    return false;
+}
+
 static char *httpRequest(uint16_t port, const char *req, size_t reqLen, size_t *outBodyLen) {
-    int fd = connectLoopback(port, 60);
+    int fd = connectLoopback(port, 30);
     if (fd < 0) return NULL;
     if (sendAll(fd, req, reqLen) != 0) { close(fd); return NULL; }
 
+    uint64_t deadlineMs = monoMs() + 120000ULL;
     size_t cap = 65536, len = 0;
     char *buf = malloc(cap);
     if (!buf) { close(fd); return NULL; }
     for (;;) {
+        if (monoMs() > deadlineMs) { free(buf); close(fd); return NULL; }
         if (len + 4096 >= cap) {
             if (cap >= 64u * 1024u * 1024u) { free(buf); close(fd); return NULL; }
             cap *= 2u;
@@ -84,13 +108,17 @@ static char *httpRequest(uint16_t port, const char *req, size_t reqLen, size_t *
     close(fd);
     buf[len] = '\0';
 
-    if (len < 12 || strncmp(buf, "HTTP/1.", 7) != 0 || strstr(buf, " 200 ") == NULL) {
-        free(buf); return NULL;
-    }
     char *sep = strstr(buf, "\r\n\r\n");
     if (!sep) { free(buf); return NULL; }
-    bool isChunked = (strstr(buf, "Transfer-Encoding: chunked") != NULL ||
-                      strstr(buf, "transfer-encoding: chunked") != NULL);
+    size_t hdrLen = (size_t)(sep - buf);
+    char *firstCr = memchr(buf, '\r', hdrLen);
+    size_t statusLen = firstCr ? (size_t)(firstCr - buf) : hdrLen;
+    if (statusLen < 12 || strncmp(buf, "HTTP/1.", 7) != 0 ||
+        (buf[7] != '0' && buf[7] != '1') || strncmp(buf + 8, " 200", 4) != 0) {
+        free(buf); return NULL;
+    }
+
+    bool isChunked = hdrHasChunked(buf, hdrLen);
     char *body = sep + 4;
     size_t bodyLen = len - (size_t)(body - buf);
 
@@ -104,24 +132,33 @@ static char *httpRequest(uint16_t port, const char *req, size_t reqLen, size_t *
         return out;
     }
 
-    /* Decode HTTP/1.1 chunked body cleanly. */
+    /* Strict HTTP/1.1 chunked body decoder (validates hex digits, payload CRLF, and final 0-chunk). */
     char *out = malloc(bodyLen + 1u);
     if (!out) { free(buf); return NULL; }
     size_t outPos = 0;
     char *p = body;
     char *end = body + bodyLen;
+    bool gotZero = false;
     while (p < end) {
         char *crlf = strstr(p, "\r\n");
-        if (!crlf) { free(out); free(buf); return NULL; }
-        unsigned long chunkSz = strtoul(p, NULL, 16);
+        if (!crlf || crlf == p) { free(out); free(buf); return NULL; }
+        errno = 0;
+        char *hexEnd = NULL;
+        unsigned long chunkSz = strtoul(p, &hexEnd, 16);
+        if (errno != 0 || !hexEnd || hexEnd == p || (*hexEnd != '\r' && *hexEnd != ';')) {
+            free(out); free(buf); return NULL;
+        }
         p = crlf + 2;
-        if (chunkSz == 0) break;
-        if (chunkSz > (size_t)(end - p)) { free(out); free(buf); return NULL; }
+        if (chunkSz == 0) { gotZero = true; break; }
+        if (chunkSz > (size_t)(end - p) || (size_t)(end - p) - chunkSz < 2u ||
+            p[chunkSz] != '\r' || p[chunkSz + 1u] != '\n') {
+            free(out); free(buf); return NULL;
+        }
         memcpy(out + outPos, p, chunkSz);
         outPos += chunkSz;
-        p += chunkSz;
-        if (p + 2 <= end && p[0] == '\r' && p[1] == '\n') p += 2;
+        p += chunkSz + 2u;
     }
+    if (!gotZero) { free(out); free(buf); return NULL; }
     out[outPos] = '\0';
     free(buf);
     if (outBodyLen) *outBodyLen = outPos;
@@ -133,7 +170,7 @@ static bool probeHealth(uint16_t port) {
     size_t blen = 0;
     char *resp = httpRequest(port, req, strlen(req), &blen);
     if (!resp) return false;
-    bool ok = (strstr(resp, "ok") != NULL);
+    bool ok = (strstr(resp, "\"status\":\"ok\"") != NULL || strstr(resp, "\"status\": \"ok\"") != NULL);
     free(resp);
     return ok;
 }
@@ -195,12 +232,28 @@ int velaEmbedOpen(const char *urlOpt, const char *modelPathOpt,
         strcpy(libDir, ".");
     }
 
-    char portStr[16];
+    char portStr[16], ldEnv[560];
     snprintf(portStr, sizeof(portStr), "%u", spawnPort);
+    snprintf(ldEnv, sizeof(ldEnv), "LD_LIBRARY_PATH=%s", libDir);
+    char *childEnvp[] = { ldEnv, "PATH=/usr/bin:/bin", NULL };
+    char *childArgv[] = {
+        (char *)binPath,
+        "-m", (char *)modPath,
+        "-t", "4",
+        "-c", "4096",
+        "-b", "4096",
+        "-ub", "4096",
+        "--embeddings",
+        "--pooling", "mean",
+        "--host", "127.0.0.1",
+        "--port", portStr,
+        NULL
+    };
 
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
+        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
         int devNull = open("/dev/null", O_RDWR);
         if (devNull >= 0) {
             dup2(devNull, STDIN_FILENO);
@@ -208,21 +261,7 @@ int velaEmbedOpen(const char *urlOpt, const char *modelPathOpt,
             dup2(devNull, STDERR_FILENO);
             if (devNull > 2) close(devNull);
         }
-        setenv("LD_LIBRARY_PATH", libDir, 1);
-        char *argv[] = {
-            (char *)binPath,
-            "-m", (char *)modPath,
-            "-t", "4",
-            "-c", "4096",
-            "-b", "4096",
-            "-ub", "4096",
-            "--embeddings",
-            "--pooling", "mean",
-            "--host", "127.0.0.1",
-            "--port", portStr,
-            NULL
-        };
-        execv(binPath, argv);
+        execve(binPath, childArgv, childEnvp);
         _exit(127);
     }
 
@@ -257,7 +296,7 @@ void velaEmbedClose(VelaEmbedClient *c) {
         }
         if (c->serverPid > 0) {
             kill(c->serverPid, SIGKILL);
-            waitpid(c->serverPid, &st, 0);
+            while (waitpid(c->serverPid, &st, 0) < 0 && errno == EINTR) {}
         }
     }
     memset(c, 0, sizeof(*c));
@@ -375,11 +414,12 @@ int velaEmbedBatch(VelaEmbedClient *c, const char *const *texts, uint32_t nTexts
         const char *idxKey = strstr(q, "\"index\"");
         if (idxKey && objEnd && idxKey < objEnd) {
             const char *col = strchr(idxKey, ':');
-            if (col && col < objEnd) {
-                char *end = NULL;
-                unsigned long v = strtoul(col + 1, &end, 10);
-                if (end && end != col + 1 && v < nTexts) idx = (uint32_t)v;
-            }
+            if (!col || col >= objEnd) { rc = -1; break; }
+            errno = 0;
+            char *end = NULL;
+            unsigned long v = strtoul(col + 1, &end, 10);
+            if (errno != 0 || !end || end == col + 1 || v >= nTexts) { rc = -1; break; }
+            idx = (uint32_t)v;
         }
         if (idx >= nTexts || seen[idx]) { rc = -1; break; }
         if (norm2 > 1e-12) {

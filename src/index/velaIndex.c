@@ -244,6 +244,10 @@ int velaIndexPackClusteredF32(const char *prefix, uint32_t fmt, uint32_t dim,
         ? scaleOpt : velaCalibrateScaleF32(vecs, nVecs, dim, fmt);
     if (!isfinite(scale) || scale <= 0.0f) return -1;
 
+    if (nVecs > (uint64_t)SIZE_MAX / ((size_t)dim * sizeof(float)) ||
+        nVecs > (uint64_t)SIZE_MAX / sizeof(uint32_t)) {
+        return -1;
+    }
     /* Run k-means on a subsample for very large nVecs to train centroids rapidly, then assign all vectors. */
     uint64_t trainN = (nVecs > 65536ULL) ? 65536ULL : nVecs;
     float *trainVecs = malloc((size_t)trainN * dim * sizeof(float));
@@ -291,10 +295,10 @@ int velaIndexPackClusteredF32(const char *prefix, uint32_t fmt, uint32_t dim,
     /* Multi-threaded Lloyd's iterations on trainVecs (up to 4 threads). */
     int nTh = (trainN >= 4096ULL) ? 4 : 1;
     KMeansWorkerArg wArgs[4];
+    memset(wArgs, 0, sizeof(wArgs));
     pthread_t th[4];
     int allocErr = 0;
     for (int t = 0; t < nTh; t++) {
-        memset(&wArgs[t], 0, sizeof(wArgs[t]));
         wArgs[t].partialSums = malloc((size_t)nBuckets * dim * sizeof(double));
         wArgs[t].partialCnts = malloc((size_t)nBuckets * sizeof(uint32_t));
         if (!wArgs[t].partialSums || !wArgs[t].partialCnts) allocErr = 1;
@@ -322,8 +326,18 @@ int velaIndexPackClusteredF32(const char *prefix, uint32_t fmt, uint32_t dim,
         if (nTh == 1) {
             kmeansAssignWorker(&wArgs[0]);
         } else {
-            for (int t = 0; t < nTh; t++) pthread_create(&th[t], NULL, kmeansAssignWorker, &wArgs[t]);
-            for (int t = 0; t < nTh; t++) pthread_join(th[t], NULL);
+            int created = 0, thErr = 0;
+            for (int t = 0; t < nTh; t++) {
+                if (pthread_create(&th[t], NULL, kmeansAssignWorker, &wArgs[t]) != 0) { thErr = 1; break; }
+                created++;
+            }
+            for (int t = 0; t < created; t++) pthread_join(th[t], NULL);
+            if (thErr) {
+                for (int t = 0; t < nTh; t++) { free(wArgs[t].partialSums); free(wArgs[t].partialCnts); }
+                free(trainAssign); free(totSums); free(totCnts);
+                free(trainVecs); free(centroids); free(assign);
+                return -1;
+            }
         }
 
         memset(totSums, 0, (size_t)nBuckets * dim * sizeof(double));
@@ -376,8 +390,17 @@ int velaIndexPackClusteredF32(const char *prefix, uint32_t fmt, uint32_t dim,
     if (nFullTh == 1) {
         kmeansAssignWorker(&wArgs[0]);
     } else {
-        for (int t = 0; t < nFullTh; t++) pthread_create(&th[t], NULL, kmeansAssignWorker, &wArgs[t]);
-        for (int t = 0; t < nFullTh; t++) pthread_join(th[t], NULL);
+        int created = 0, thErr = 0;
+        for (int t = 0; t < nFullTh; t++) {
+            if (pthread_create(&th[t], NULL, kmeansAssignWorker, &wArgs[t]) != 0) { thErr = 1; break; }
+            created++;
+        }
+        for (int t = 0; t < created; t++) pthread_join(th[t], NULL);
+        if (thErr) {
+            for (int t = 0; t < nTh; t++) { free(wArgs[t].partialSums); free(wArgs[t].partialCnts); }
+            free(totSums); free(totCnts); free(centroids); free(assign);
+            return -1;
+        }
     }
 
     memset(totSums, 0, (size_t)nBuckets * dim * sizeof(double));
@@ -785,30 +808,26 @@ int velaIndexSelectPages(const VelaIndex *idx, const uint8_t *queryVec, uint32_t
         if (nProbe > nPop) nProbe = nPop;
         qsort(scores, nPop, sizeof(BucketScore), cmpBucketDesc);
 
-        /* Collect unique sorted pages across top-nProbe contiguous ranges (handles shared boundary pages). */
-        uint64_t rawCnt = 0;
+        /* O(nPages/8) bitset deduplication: immune to overlapping-range alloc amplification and naturally sorted! */
+        size_t bmBytes = (size_t)((idx->hdr.nPages + 7ULL) >> 3);
+        uint8_t *bm = calloc(bmBytes, 1);
+        if (!bm) return -1;
+        uint32_t minP = (uint32_t)idx->hdr.nPages, maxP = 0;
         for (uint32_t i = 0; i < nProbe; i++) {
             uint32_t b = scores[i].bucket;
-            rawCnt += (uint64_t)(idx->ranges[b].endPage - idx->ranges[b].startPage);
+            uint32_t s = idx->ranges[b].startPage, e = idx->ranges[b].endPage;
+            if (s < minP) minP = s;
+            if (e > maxP) maxP = e;
+            for (uint32_t p = s; p < e; p++) bm[p >> 3] |= (uint8_t)(1u << (p & 7u));
         }
-        if (rawCnt == 0) return -1;
-        uint64_t *tmp = malloc((size_t)rawCnt * sizeof(uint64_t));
-        if (!tmp) return -1;
-        uint64_t pos = 0;
-        for (uint32_t i = 0; i < nProbe; i++) {
-            uint32_t b = scores[i].bucket;
-            for (uint32_t p = idx->ranges[b].startPage; p < idx->ranges[b].endPage; p++) {
-                tmp[pos++] = (uint64_t)p;
+        uint32_t uniq = 0;
+        for (uint32_t p = minP; p < maxP; p++) {
+            if (bm[p >> 3] & (uint8_t)(1u << (p & 7u))) {
+                if (uniq >= maxPages) { free(bm); return -ERANGE; }
+                outPages[uniq++] = (uint64_t)p;
             }
         }
-        qsort(tmp, (size_t)pos, sizeof(uint64_t), cmpU64Asc);
-        uint32_t uniq = 0;
-        for (uint64_t i = 0; i < pos; i++) {
-            if (i > 0 && tmp[i] == tmp[i - 1]) continue;
-            if (uniq >= maxPages) { free(tmp); return -ERANGE; }
-            outPages[uniq++] = tmp[i];
-        }
-        free(tmp);
+        free(bm);
         *outCount = uniq;
         return (uniq > 0) ? 0 : -1;
     }
