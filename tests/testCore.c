@@ -1,6 +1,7 @@
 #include "dmaArena.h"
 #include "gateStats.h"
 #include "velaTypes.h"
+#include "velaBpfShared.h"
 #include "vkCtx.h"
 #include <dirent.h>
 #include <linux/dma-buf.h>
@@ -196,6 +197,12 @@ int main(void) {
     if (testMemTypePicker() != 0)         { fprintf(stderr, "[FAIL] testMemTypePicker\n"); return 1; }
     if (testVkGuardAndAllocLoop() != 0)   { fprintf(stderr, "[FAIL] testVkGuardAndAllocLoop\n"); return 1; }
     if (testDmaArenaGuardsAndLoop() != 0) { fprintf(stderr, "[FAIL] testDmaArenaGuardsAndLoop\n"); return 1; }
-    printf("[PASS] testCore: 6/6 unit + live Vulkan/udmabuf/FD leak tests passed\n");
+    if (sizeof(VelaEvent) != 32 || sizeof(VelaTaskMeta) != 32 ||
+        sizeof(VelaConfig) != 32 || sizeof(VelaStats) != 144) {
+        fprintf(stderr, "[FAIL] testBpfSharedAbi\n");
+        return 1;
+    }
+    printf("[PASS] testBpfSharedAbi: passed\n");
+    printf("[PASS] testCore: 7/7 unit + live Vulkan/udmabuf/FD + BPF ABI tests passed\n");
     return 0;
 }
