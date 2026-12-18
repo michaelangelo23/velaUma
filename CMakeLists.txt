@@ -51,13 +51,7 @@ add_custom_command(
     COMMAND clang -O2 -g -target bpf -D__TARGET_ARCH_x86 -I${CMAKE_SOURCE_DIR}/include -I${CMAKE_BINARY_DIR}/bpf -c ${CMAKE_SOURCE_DIR}/bpf/scxVela.bpf.c -o ${CMAKE_BINARY_DIR}/bpf/scxVela.bpf.o
     DEPENDS ${CMAKE_SOURCE_DIR}/bpf/scxVela.bpf.c ${CMAKE_SOURCE_DIR}/include/velaBpfShared.h ${CMAKE_BINARY_DIR}/bpf/vmlinux.h
 )
-add_custom_command(
-    OUTPUT ${CMAKE_BINARY_DIR}/bpf/scxVela.skel.h
-    COMMAND ${BPFTOOL} gen skeleton ${CMAKE_BINARY_DIR}/bpf/scxVela.bpf.o > ${CMAKE_BINARY_DIR}/bpf/scxVela.skel.h
-    COMMAND python3 ${CMAKE_SOURCE_DIR}/cmake/fixSkel.py ${CMAKE_BINARY_DIR}/bpf/scxVela.skel.h
-    DEPENDS ${CMAKE_BINARY_DIR}/bpf/scxVela.bpf.o
-)
-add_custom_target(velaBpfSkel DEPENDS ${CMAKE_BINARY_DIR}/bpf/scxVela.skel.h)
+add_custom_target(velaBpfObj DEPENDS ${CMAKE_BINARY_DIR}/bpf/scxVela.bpf.o)
 
 add_executable(gateG1Bus gates/gateG1Bus.c)
 target_link_libraries(gateG1Bus PRIVATE velaCore)
@@ -75,9 +69,10 @@ target_link_libraries(gateG4Shader PRIVATE velaCore)
 add_dependencies(gateG4Shader velaG4Fp32Shader velaG4Fp16Shader velaG4Int4Shader)
 
 add_executable(gateG5Scx gates/gateG5Scx.c)
-target_include_directories(gateG5Scx PRIVATE ${CMAKE_BINARY_DIR}/bpf ${LIBBPF_INCLUDE_DIRS})
+target_compile_definitions(gateG5Scx PRIVATE VELA_BPF_OBJ_PATH="${CMAKE_BINARY_DIR}/bpf/scxVela.bpf.o")
+target_include_directories(gateG5Scx PRIVATE ${LIBBPF_INCLUDE_DIRS})
 target_link_libraries(gateG5Scx PRIVATE velaCore ${LIBBPF_LIBRARIES})
-add_dependencies(gateG5Scx velaBpfSkel)
+add_dependencies(gateG5Scx velaBpfObj)
 
 enable_testing()
 add_executable(testCore tests/testCore.c)

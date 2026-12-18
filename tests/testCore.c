@@ -198,7 +198,7 @@ int main(void) {
     if (testVkGuardAndAllocLoop() != 0)   { fprintf(stderr, "[FAIL] testVkGuardAndAllocLoop\n"); return 1; }
     if (testDmaArenaGuardsAndLoop() != 0) { fprintf(stderr, "[FAIL] testDmaArenaGuardsAndLoop\n"); return 1; }
     if (sizeof(VelaEvent) != 32 || sizeof(VelaTaskMeta) != 32 ||
-        sizeof(VelaConfig) != 32 || sizeof(VelaStats) != 144) {
+        sizeof(VelaConfig) != 48 || sizeof(VelaStats) != 176) {
         fprintf(stderr, "[FAIL] testBpfSharedAbi\n");
         return 1;
     }

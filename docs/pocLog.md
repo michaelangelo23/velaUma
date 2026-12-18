@@ -11,7 +11,7 @@
 - [PASS] `gpu_scheduler` tracepoints verified (`drm_run_job` ID 1975, `drm_sched_process_job` ID 1974), `io_uring_complete`, `sched_switch`
 - [PASS] BTF verified: `vmlinux`, `gpu_sched`, `amdgpu`
 - [PASS] Vulkan 1.4 extensions verified: `external_memory_dma_buf`, `external_memory_fd`, `external_memory_host`, `shader_float16_int8`, `pipeline_executable_properties`, `timeline_semaphore`, `buffer_device_address`
-- [NOTE] Gates `G1`-`G4` complete (`[PASS]`); Gate `G5` pending.
+- [PASS] All Phase 0 Gates `G1`-`G5` complete (`[PASS]`).
 
 ## 5-Bot Pre-Build Audit Reconciliation (`2026-12-18`)
 - [PASS] Reconciled across 5 brains (`claude sonnet`, `codex gpt-6.2-sol`, `nvidia super-vl-120b`, `opencode gemini-4-hydrogen`, primary `gemini-4-neon`).
@@ -80,3 +80,16 @@
     - `INT4_FP16x2`: Stream `Q=1` **`17.244 GMAC/s`** (`CI [17.002, 17.438]`) | Batch `Q=8` **`81.054 GMAC/s`** (`CI [80.231, 81.920]`, **`2.01x`** over `INT8_FP32`, **`2.96x`** over `INT8_FP16x2`)
   - *(Historical pre-fix runs prior to `d6e8df2` reported `Pre-Sched VGPRs` `18/110/34` due to substring matching and `79.20`/`82.98 GMAC/s` before crossed `6x2` counterbalancing.)*
 - **Lesson:** Empirical silicon confirms `claude`'s audit: for `INT8` reranking, exact `INT8_FP32` beats 4-way `INT8_FP16x2` (`40.27` vs `27.40 GMAC/s`, `20` vs `84` VGPRs), while native `INT4_FP16x2` with `v_pk_fma_f16` wins decisively (`81.05 GMAC/s`, `36` VGPRs, `7` subgroups/SIMD, `2x` less DDR4 traffic).
+
+## Gate G5 - `sched_ext` (`scxVela`) + `tp_btf` + PMU Task Storage (`[PASS]`, `2026-12-18`)
+- **Hypothesis:** A companion `tp_btf/sched_switch` + `PERF_EVENT_ARRAY` (`BPF_F_CURRENT_CPU`) + same-task `perf_event` overflow probe can classify high cache-miss STREAM hogs (`BPF_MAP_TYPE_TASK_STORAGE`) with negligible tracing overhead, and full `sched_ext` (`scxVela` with `SCX_OPS_ENQ_LAST` + `bpf_timer` pacing) recovers Vega 3 bandwidth under 2T STREAM contention without starving a `64 KiB` cache-hot worker.
+- **Hardening Applied (`44b2f79` -> Gate G5 Final):**
+  - Eliminated `cmake/fixSkel.py` by loading `scxVela.bpf.o` via `bpf_object__open_file` (zero `bpftool 7.6` vs `libbpf 1.3` skeleton ABI skew), fixed `pmuFds` double-close after `bpf_program__attach_perf_event`, added atomic CAS `gpuInflight` with `50 ms` stale-inflight cap, clean `WRITE_ONCE`/`READ_ONCE` timestamps, dynamic `nrCpus` kick loops, `PF_IO_WORKER | PF_WQ_WORKER | PF_KTHREAD` + `sshd` exemptions, `bpf_timer` error/cancel handling + `SCX_EXIT_UNREG` check (`scxVela_exit`), shared `pmuSamplePeriod` (`200000`) with same-task overflow streak isolation, `64 KiB` L1/L2 cache-hot worker, runtime SMT topology verification, `SCHED_IDLE` non-SCX control, and A-B-A-B counterbalanced `2x15` (`N=30`) blocks under identical tracing.
+- **Final Verified Result (`results/gateG5Scx.json`, `Linux 6.14.0-37-generic`, `cpu0_sib=0-1 cpu2_sib=2-3 -> hog=(0,2) hot=1`, `ABBA_2x15` `N=30`/sched, `95%` Student-t CI around mean):**
+  - **Phase A Tracing-only:** `drmRun=20/20`, `drmProc=20/20`, `uringDone=16`, `ringDrops=0`, `pmuSamples=455`, `muxDrops=0`, `clockAligned=true`, submit overhead **`+17.25 us`** (`4.31 -> 4.33 ms`).
+  - **PMU Calibration (`PERF_COUNT_HW_CACHE_MISSES`):** `64 KiB` `cacheHot = 105 misses/ms` (`176` samples) vs `STREAM hog = 18,597 misses/ms` (`4` samples), **`177x`** separation, `hogThresh = 4,754 misses/ms`.
+  - **Non-SCX `SCHED_IDLE` Control (`N=15`):** `GPU = 18.316 GB/s` mean | `hog = 14.822 GB/s` (proves Linux `SCHED_IDLE`/`nice` cannot throttle idle-core DRAM hogs).
+  - **`EEVDF` (`A1+A2`, `N=30`, identical tracing):** `GPU = 18.340 GB/s` med / **`18.201 GB/s`** mean (`CI [17.978, 18.425]`, `7.955 ms`) | `64 KiB` `cacheHot = 703.02 Mops/s` | `hog = 15.166 GB/s`.
+  - **`scxVela` (`B1+B2`, `N=30`, full SCX):** `GPU = 27.371 GB/s` med / **`27.219 GB/s`** mean (`CI [26.041, 28.397]`, `5.527 ms`, **`+49.55%`** mean GPU gain) | `64 KiB` `cacheHot = 726.29 Mops/s` (**`103.31%`** retained) | `hog = 5.252 GB/s` (`hogThrottles=116`, `tickHog=115`, `dispPark=170`, `timerFire=58`, `timerFail=0`, `ringDrops=0`, `muxDrops=0`, `scxExitKind=64` `SCX_EXIT_UNREG`, `scxExitCode=0`).
+- **Unit Tests:** `testCore` `7/7` (`+testBpfSharedAbi`, `[PASS]`).
+- **Lesson:** Standard Linux `EEVDF` and `SCHED_IDLE` cannot throttle DRAM-saturating background threads running on otherwise idle cores (`18.20–18.32 GB/s` GPU). Setting `SCX_OPS_ENQ_LAST` on `sched_ext` with `VELA_DSQ_HOG` + `2 ms` `bpf_timer` pacing cleanly enforces DRAM duty-cycling during active GPU bursts (`+49.55%` GPU BW recovery) while keeping `64 KiB` cache-hot compute unthrottled (`103.31%`).
