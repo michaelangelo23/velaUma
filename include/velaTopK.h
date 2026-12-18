@@ -70,7 +70,7 @@ int velaProofWrite(const char *path, const VelaMeta *meta, const uint8_t *queryV
 
 /* Offline no-GPU replay verifier: checks pinned root, optional expected query & K, all Merkle proofs, and bit-exact Top-K. */
 int velaProofVerifyOffline(const char *path, const uint8_t pinnedRoot[VELA_HASH_BYTES],
-                           const uint8_t *expectedQueryOpt, uint32_t expectedKOpt,
-                           VelaProofReport *outReport);
+                           const uint8_t *expectedQueryOpt, size_t expectedQueryLen,
+                           uint32_t expectedKOpt, VelaProofReport *outReport);
 
 #endif

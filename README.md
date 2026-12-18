@@ -23,7 +23,7 @@ simple c11 + vulkan 1.4 + linux 6.14 storage-to-igpu compute runtime built for a
 ## measured runtime phases
 - phase 1 (`128 mib` `velaRing` + `sha-ni` rfc 9162 storage, `122.07 mib` `int8` / `61.04 mib` `int4`, rotated `n=10`): raw `io_uring` `O_DIRECT` `1563.28 mib/s` -> 4t `sha-ni` verified **`1551.23 mib/s`** (`1558.28` med, `ci [1541.39, 1561.07]`, paired auth tax `+0.77%` `ci [+0.01%, +1.53%]`), `0/0` cached pages, `6/6` clean controls, `5/5` shard + `3/3` meta tamper caught, `6` real gpu quarantine refusals `[PASS]`
 
-- phase 2 (`velaVk` + `velaPipe` + `velaReplay`, `1m` vecs `q=8` `k=10`, rotated `6x10`): `int4` `61.04 mib` full verified **`49.45 ms`** (`20.73 gmac/s`, `1235.4 mib/s`, paired **`4.83x`** vs 4t cpu `238.87 ms`, **`1.80x`** vs pipelined posix+staging `88.80 ms`, verify tax `+13.90%` `ci [+9.43%, +18.37%]`); `int8` `122.07 mib` **`79.49 ms`** (`1535.7 mib/s`, `2.03x` vs 4t cpu); `60/60` bit-exact, `100/100` ooo replay, `6/6` `.vprf` tamper caught, `0/0` cached `[PASS]`
+- phase 2 (`velaVk` + `velaPipe` + `velaReplay`, `1m` vecs `q=8` `k=10`, rotated `6x10`): `int4` `61.04 mib` full verified **`49.27 ms`** (`20.79 gmac/s`, `1239.3 mib/s`, paired **`4.89x`** `ci [4.76, 5.02]` vs 4t cpu `240.58 ms`, **`1.75x`** `ci [1.70, 1.81]` vs pipelined posix+staging `86.31 ms`, verify tax `+14.97%` `ci [+11.87%, +18.07%]`); `int8` `122.07 mib` **`79.61 ms`** (`1533.4 mib/s`, `2.08x` `ci [2.04, 2.12]` vs 4t cpu); `60/60` bit-exact, `100/100` ooo replay, `6/6` `.vprf` tamper caught, `cached4=0/0`, `cached8=0/0` `[PASS]`
 
 ## quick start
 ```bash

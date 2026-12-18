@@ -26,6 +26,7 @@ typedef struct {
     uint64_t        baseDocId;
     uint64_t        tlTarget;
     bool            active;
+    bool            isStaging;
 } VelaVkJob;
 
 typedef struct {

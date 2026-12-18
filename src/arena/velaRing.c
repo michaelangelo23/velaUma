@@ -239,7 +239,7 @@ int velaRingReapOne(VelaRing *r, uint32_t *outSlot, int *outOk) {
 
     if (slotIdx >= r->nSlots) {
         __atomic_fetch_add(&r->ioFailCnt, 1, __ATOMIC_RELAXED);
-        return -1;
+        return -EPROTO;
     }
 
     SlotMeta *m = &r->meta[slotIdx];
@@ -247,7 +247,7 @@ int velaRingReapOne(VelaRing *r, uint32_t *outSlot, int *outOk) {
     /* Never mutate a slot if the CQE is stale or belongs to another state/generation. */
     if (curState != (uint32_t)slotIoInflight || (uint32_t)(m->gen & 0xFFFFFFFFu) != cqeGen) {
         __atomic_fetch_add(&r->ioFailCnt, 1, __ATOMIC_RELAXED);
-        return -1;
+        return -EPROTO;
     }
 
     m->ioRes = res;

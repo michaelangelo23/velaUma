@@ -212,8 +212,8 @@ int velaProofWrite(const char *path, const VelaMeta *meta, const uint8_t *queryV
 }
 
 int velaProofVerifyOffline(const char *path, const uint8_t pinnedRoot[VELA_HASH_BYTES],
-                           const uint8_t *expectedQueryOpt, uint32_t expectedKOpt,
-                           VelaProofReport *outReport) {
+                           const uint8_t *expectedQueryOpt, size_t expectedQueryLen,
+                           uint32_t expectedKOpt, VelaProofReport *outReport) {
     if (!path || !pinnedRoot) return -1;
     uint64_t t0 = nowMonoNs();
 
@@ -251,7 +251,7 @@ int velaProofVerifyOffline(const char *path, const uint8_t pinnedRoot[VELA_HASH_
 
     uint8_t queryVec[VELA_BYTES_VEC_INT8] = {0};
     if (readAll(fd, queryVec, vBytes) != 0) { close(fd); return -1; }
-    if (expectedQueryOpt && memcmp(queryVec, expectedQueryOpt, vBytes) != 0) {
+    if (expectedQueryOpt && (expectedQueryLen != (size_t)vBytes || memcmp(queryVec, expectedQueryOpt, vBytes) != 0)) {
         close(fd); return -1;
     }
 
