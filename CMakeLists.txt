@@ -110,6 +110,11 @@ target_compile_definitions(benchPhase4Ablate PRIVATE VELA_SHADER_DIR="${CMAKE_BI
 target_link_libraries(benchPhase4Ablate PRIVATE velaCore)
 add_dependencies(benchPhase4Ablate velaInt4Shader velaInt8Shader velaBpfObj)
 
+add_executable(benchV2Real gates/benchV2Real.c)
+target_compile_definitions(benchV2Real PRIVATE VELA_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
+target_link_libraries(benchV2Real PRIVATE velaCore)
+add_dependencies(benchV2Real velaInt4Shader velaInt8Shader)
+
 enable_testing()
 add_executable(testCore tests/testCore.c)
 target_compile_definitions(testCore PRIVATE VELA_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")

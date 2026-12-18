@@ -1,0 +1,21 @@
+{
+  "dataset": "SIFT-1M (1,000,000 x 128)",
+  "kernel": "6.14.0-37-generic",
+  "device": "AMD Radeon Vega 3 Graphics (RADV RAVEN)",
+  "uid": 1000,
+  "clusters": 256,
+  "evalQueries": 100,
+  "int8": [
+    { "nProbe": 4, "recallAt10Pct": 77.90, "meanMs": 5.241, "p95Ms": 7.652, "ivfMs": 0.072, "avgPages": 573.3, "fullIvfReplayOk": 1, "replayMs": 5.176 },
+    { "nProbe": 8, "recallAt10Pct": 86.30, "meanMs": 9.515, "p95Ms": 12.662, "ivfMs": 0.068, "avgPages": 1134.2, "fullIvfReplayOk": 1, "replayMs": 9.193 },
+    { "nProbe": 16, "recallAt10Pct": 88.20, "meanMs": 18.563, "p95Ms": 23.330, "ivfMs": 0.079, "avgPages": 2181.7, "fullIvfReplayOk": 1, "replayMs": 19.383 },
+    { "nProbe": 32, "recallAt10Pct": 88.60, "meanMs": 35.694, "p95Ms": 41.815, "ivfMs": 0.085, "avgPages": 4257.8, "fullIvfReplayOk": 1, "replayMs": 35.977 }
+  ],
+  "int4": [
+    { "nProbe": 4, "recallAt10Pct": 30.70, "meanMs": 3.036, "p95Ms": 4.137, "ivfMs": 0.055, "avgPages": 292.8, "fullIvfReplayOk": 1, "replayMs": 2.882 },
+    { "nProbe": 8, "recallAt10Pct": 31.60, "meanMs": 5.468, "p95Ms": 6.897, "ivfMs": 0.064, "avgPages": 573.7, "fullIvfReplayOk": 1, "replayMs": 5.127 },
+    { "nProbe": 16, "recallAt10Pct": 31.40, "meanMs": 9.775, "p95Ms": 11.899, "ivfMs": 0.070, "avgPages": 1109.7, "fullIvfReplayOk": 1, "replayMs": 10.789 },
+    { "nProbe": 32, "recallAt10Pct": 31.50, "meanMs": 19.001, "p95Ms": 21.958, "ivfMs": 0.072, "avgPages": 2154.0, "fullIvfReplayOk": 1, "replayMs": 20.206 }
+  ],
+  "verdict": "PASS"
+}

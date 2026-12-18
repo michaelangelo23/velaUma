@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <linux/perf_event.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -26,9 +27,10 @@ static int readStrFile(const char *path, char *buf, size_t len) {
 static void resetScx(VelaScx *s) {
     memset(s, 0, sizeof(*s));
     for (int i = 0; i < VELA_MAX_CPUS; i++) s->pmuFds[i] = -1;
-    s->statsMapFd = -1;
-    s->cfgMapFd   = -1;
-    s->favMapFd   = -1;
+    s->stateMapFd    = -1;
+    s->cpuStatsMapFd = -1;
+    s->cfgMapFd      = -1;
+    s->favMapFd      = -1;
 }
 
 static int clearFavoredMap(int favMapFd) {
@@ -45,6 +47,20 @@ static int clearFavoredMap(int favMapFd) {
     return rc;
 }
 
+int velaScxResetStats(const VelaScx *s) {
+    if (!s || !s->initialized || s->nPossibleCpus <= 0) return -1;
+    uint32_t zeroKey = 0;
+    VelaGlobalState zeroSt = {0};
+    if (bpf_map_update_elem(s->stateMapFd, &zeroKey, &zeroSt, BPF_ANY) != 0) return -1;
+
+    size_t stride = (sizeof(VelaCpuStats) + 7u) & ~7u;
+    uint8_t *zeros = calloc((size_t)s->nPossibleCpus, stride);
+    if (!zeros) return -1;
+    int rc = bpf_map_update_elem(s->cpuStatsMapFd, &zeroKey, zeros, BPF_ANY);
+    free(zeros);
+    return (rc == 0) ? 0 : -1;
+}
+
 int velaScxInit(const char *bpfObjPath, uint64_t hogThreshMissPerMs, VelaScx *out) {
     if (!out) return -1;
     resetScx(out);
@@ -58,13 +74,15 @@ int velaScxInit(const char *bpfObjPath, uint64_t hogThreshMissPerMs, VelaScx *ou
     }
 
     int nCpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
-    if (nCpus <= 0 || nCpus > VELA_MAX_CPUS) return -1;
+    int nPos  = libbpf_num_possible_cpus();
+    if (nCpus <= 0 || nCpus > VELA_MAX_CPUS || nPos <= 0 || nPos > 256) return -1;
 
     libbpf_set_print(libbpfQuiet);
-    out->nCpus = nCpus;
+    out->nCpus         = nCpus;
+    out->nPossibleCpus = nPos;
     out->hogThreshMissPerMs = hogThreshMissPerMs;
-    out->targetTgid = (uint32_t)getpid();
-    out->initialized = true;
+    out->targetTgid    = (uint32_t)getpid();
+    out->initialized   = true;
 
     out->obj = bpf_object__open_file(bpfObjPath, NULL);
     if (!out->obj || bpf_object__load(out->obj) != 0) {
@@ -73,7 +91,8 @@ int velaScxInit(const char *bpfObjPath, uint64_t hogThreshMissPerMs, VelaScx *ou
     }
 
     struct bpf_map *pmuMap   = bpf_object__find_map_by_name(out->obj, "pmuArray");
-    struct bpf_map *statsMap = bpf_object__find_map_by_name(out->obj, "statsMap");
+    struct bpf_map *stateMap = bpf_object__find_map_by_name(out->obj, "stateMap");
+    struct bpf_map *cpuStMap = bpf_object__find_map_by_name(out->obj, "cpuStatsMap");
     struct bpf_map *cfgMap   = bpf_object__find_map_by_name(out->obj, "cfgMap");
     struct bpf_map *favMap   = bpf_object__find_map_by_name(out->obj, "favoredPidMap");
     out->scxMap              = bpf_object__find_map_by_name(out->obj, "scxVelaOps");
@@ -82,16 +101,17 @@ int velaScxInit(const char *bpfObjPath, uint64_t hogThreshMissPerMs, VelaScx *ou
     struct bpf_program *prUring  = bpf_object__find_program_by_name(out->obj, "onUringDone");
     struct bpf_program *prSwitch = bpf_object__find_program_by_name(out->obj, "onSchedSwitch");
     struct bpf_program *prPmu    = bpf_object__find_program_by_name(out->obj, "onPmuOverflow");
-    if (!pmuMap || !statsMap || !cfgMap || !favMap || !out->scxMap ||
+    if (!pmuMap || !stateMap || !cpuStMap || !cfgMap || !favMap || !out->scxMap ||
         !prRun || !prProc || !prUring || !prSwitch || !prPmu) {
         velaScxDestroy(out);
         return -1;
     }
 
-    int pmuMapFd = bpf_map__fd(pmuMap);
-    out->statsMapFd = bpf_map__fd(statsMap);
-    out->cfgMapFd   = bpf_map__fd(cfgMap);
-    out->favMapFd   = bpf_map__fd(favMap);
+    int pmuMapFd       = bpf_map__fd(pmuMap);
+    out->stateMapFd    = bpf_map__fd(stateMap);
+    out->cpuStatsMapFd = bpf_map__fd(cpuStMap);
+    out->cfgMapFd      = bpf_map__fd(cfgMap);
+    out->favMapFd      = bpf_map__fd(favMap);
 
     struct perf_event_attr pe = {
         .type = PERF_TYPE_HARDWARE,
@@ -149,10 +169,14 @@ int velaScxSetThresh(VelaScx *s, uint64_t hogThreshMissPerMs) {
     return (bpf_map_update_elem(s->cfgMapFd, &zeroKey, &cfg, BPF_ANY) == 0) ? 0 : -1;
 }
 
+int velaScxFavorTidRole(VelaScx *s, uint32_t tid, uint8_t role) {
+    if (!s || !s->initialized || tid == 0 ||
+        (role != VELA_ROLE_CRIT && role != VELA_ROLE_VERIFY)) return -1;
+    return (bpf_map_update_elem(s->favMapFd, &tid, &role, BPF_ANY) == 0) ? 0 : -1;
+}
+
 int velaScxFavorTid(VelaScx *s, uint32_t tid) {
-    if (!s || !s->initialized || tid == 0) return -1;
-    uint8_t one = 1;
-    return (bpf_map_update_elem(s->favMapFd, &tid, &one, BPF_ANY) == 0) ? 0 : -1;
+    return velaScxFavorTidRole(s, tid, VELA_ROLE_CRIT);
 }
 
 int velaScxUnfavorTid(VelaScx *s, uint32_t tid) {
@@ -163,11 +187,9 @@ int velaScxUnfavorTid(VelaScx *s, uint32_t tid) {
 
 int velaScxEnable(VelaScx *s, bool blanketMode) {
     if (!s || !s->initialized || s->scxActive) return -1;
+    if (velaScxResetStats(s) != 0) return -1;
 
     uint32_t zeroKey = 0;
-    VelaStats zeroStats = {0};
-    if (bpf_map_update_elem(s->statsMapFd, &zeroKey, &zeroStats, BPF_ANY) != 0) return -1;
-
     VelaConfig cfg = {
         .gpuTtlNs = 2000000ULL,
         .hogMissPerMsThresh = s->hogThreshMissPerMs,
@@ -206,9 +228,52 @@ int velaScxEnable(VelaScx *s, bool blanketMode) {
 }
 
 int velaScxReadStats(const VelaScx *s, VelaStats *outStats) {
-    if (!s || !s->initialized || !outStats) return -1;
+    if (!s || !s->initialized || !outStats || s->nPossibleCpus <= 0) return -1;
+    memset(outStats, 0, sizeof(*outStats));
+
     uint32_t zeroKey = 0;
-    return (bpf_map_lookup_elem(s->statsMapFd, &zeroKey, outStats) == 0) ? 0 : -1;
+    VelaGlobalState gs = {0};
+    if (bpf_map_lookup_elem(s->stateMapFd, &zeroKey, &gs) != 0) return -1;
+
+    size_t stride = (sizeof(VelaCpuStats) + 7u) & ~7u;
+    uint8_t *buf = calloc((size_t)s->nPossibleCpus, stride);
+    if (!buf) return -1;
+    if (bpf_map_lookup_elem(s->cpuStatsMapFd, &zeroKey, buf) != 0) {
+        free(buf); return -1;
+    }
+
+    for (int c = 0; c < s->nPossibleCpus; c++) {
+        VelaCpuStats cs;
+        memcpy(&cs, buf + (size_t)c * stride, sizeof(cs));
+        outStats->drmRunCnt       += cs.drmRunCnt;
+        outStats->drmProcCnt      += cs.drmProcCnt;
+        outStats->uringDoneCnt    += cs.uringDoneCnt;
+        outStats->ringbufDropCnt  += cs.ringbufDropCnt;
+        outStats->pmuSampleCnt    += cs.pmuSampleCnt;
+        outStats->pmuOvfSampleCnt += cs.pmuOvfSampleCnt;
+        outStats->pmuMuxDropCnt   += cs.pmuMuxDropCnt;
+        outStats->hogThrottleCnt  += cs.hogThrottleCnt;
+        outStats->fastEnqCnt      += cs.fastEnqCnt;
+        outStats->normEnqCnt      += cs.normEnqCnt;
+        outStats->tickHogCnt      += cs.tickHogCnt;
+        outStats->dispParkCnt     += cs.dispParkCnt;
+        outStats->dispMoveCnt     += cs.dispMoveCnt;
+        outStats->timerFireCnt    += cs.timerFireCnt;
+        outStats->timerFailCnt    += cs.timerFailCnt;
+        outStats->antiStarveCnt   += cs.antiStarveCnt;
+    }
+    free(buf);
+
+    outStats->tsRunNs         = gs.tsRunNs;
+    outStats->tsDoneNs        = gs.tsDoneNs;
+    outStats->tsIoNs          = gs.tsIoNs;
+    outStats->calibHotEwma    = gs.calibHotEwma;
+    outStats->calibHogEwma    = gs.calibHogEwma;
+    outStats->calibHotSamples = gs.calibHotSamples;
+    outStats->calibHogSamples = gs.calibHogSamples;
+    outStats->scxExitKind     = gs.scxExitKind;
+    outStats->scxExitCode     = gs.scxExitCode;
+    return 0;
 }
 
 int velaScxDisable(VelaScx *s, VelaStats *outStats) {

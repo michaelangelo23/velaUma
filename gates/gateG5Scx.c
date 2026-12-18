@@ -118,9 +118,11 @@ static void *hogStreamWorker(void *arg) {
     memcpy(wa->dst, wa->src, wa->len);
     atomic_fetch_add_explicit(wa->readyCnt, 1, memory_order_release);
 
+    int iter = 0;
     while (atomic_load_explicit(wa->runFlag, memory_order_acquire)) {
         memcpy(wa->dst, wa->src, wa->len);
         atomic_fetch_add_explicit(&wa->opsDone, 2ULL * (uint64_t)wa->len, memory_order_relaxed);
+        if (wa->calSleepMs > 0 && (++iter & 3) == 0) usleep((useconds_t)wa->calSleepMs * 1000U);
     }
     return NULL;
 }
@@ -292,12 +294,12 @@ static int runConcurrentBlock(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPool
         return -1;
     }
 
+    /* Honest PMU isolation: enroll ONLY mainTid (GPU submitter) as VELA_ROLE_CRIT;
+       do NOT whitelist hotTid! The 64 KiB cache-hot bystander MUST survive purely via PMU classification. */
     u32 mainTid = (u32)getTid();
-    u32 hotTid  = (u32)atomic_load_explicit(&args[2].tid, memory_order_acquire);
     if (enrollSelf && favoredMapFd >= 0) {
-        u8 one = 1;
-        if (bpf_map_update_elem(favoredMapFd, &mainTid, &one, BPF_ANY) != 0 ||
-            bpf_map_update_elem(favoredMapFd, &hotTid,  &one, BPF_ANY) != 0) {
+        u8 roleCrit = VELA_ROLE_CRIT;
+        if (bpf_map_update_elem(favoredMapFd, &mainTid, &roleCrit, BPF_ANY) != 0) {
             atomic_store_explicit(&runFlag, 0, memory_order_release);
             for (int i = 0; i < 3; i++) pthread_join(tids[i], NULL);
             return -1;
@@ -329,7 +331,6 @@ static int runConcurrentBlock(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPool
 
     if (enrollSelf && favoredMapFd >= 0) {
         bpf_map_delete_elem(favoredMapFd, &mainTid);
-        bpf_map_delete_elem(favoredMapFd, &hotTid);
     }
     if (ok != 0) return -1;
 
@@ -345,6 +346,55 @@ static int studentCi95(const double *vals, size_t n, StatSummary *out, double tC
     out->ciLo = out->mean - half;
     out->ciHi = out->mean + half;
     return 0;
+}
+
+static int g5ReadStats(int stateFd, int cpuStFd, int nPos, VelaStats *out) {
+    memset(out, 0, sizeof(*out));
+    u32 zk = 0;
+    VelaGlobalState gs = {0};
+    if (bpf_map_lookup_elem(stateFd, &zk, &gs) != 0) return -1;
+    size_t stride = (sizeof(VelaCpuStats) + 7u) & ~7u;
+    uint8_t *buf = calloc((size_t)nPos, stride);
+    if (!buf) return -1;
+    if (bpf_map_lookup_elem(cpuStFd, &zk, buf) != 0) { free(buf); return -1; }
+    for (int c = 0; c < nPos; c++) {
+        VelaCpuStats cs;
+        memcpy(&cs, buf + (size_t)c * stride, sizeof(cs));
+        out->drmRunCnt       += cs.drmRunCnt;
+        out->drmProcCnt      += cs.drmProcCnt;
+        out->uringDoneCnt    += cs.uringDoneCnt;
+        out->ringbufDropCnt  += cs.ringbufDropCnt;
+        out->pmuSampleCnt    += cs.pmuSampleCnt;
+        out->pmuOvfSampleCnt += cs.pmuOvfSampleCnt;
+        out->pmuMuxDropCnt   += cs.pmuMuxDropCnt;
+        out->hogThrottleCnt  += cs.hogThrottleCnt;
+        out->fastEnqCnt      += cs.fastEnqCnt;
+        out->normEnqCnt      += cs.normEnqCnt;
+        out->tickHogCnt      += cs.tickHogCnt;
+        out->dispParkCnt     += cs.dispParkCnt;
+        out->dispMoveCnt     += cs.dispMoveCnt;
+        out->timerFireCnt    += cs.timerFireCnt;
+        out->timerFailCnt    += cs.timerFailCnt;
+        out->antiStarveCnt   += cs.antiStarveCnt;
+    }
+    free(buf);
+    out->tsRunNs = gs.tsRunNs; out->tsDoneNs = gs.tsDoneNs; out->tsIoNs = gs.tsIoNs;
+    out->calibHotEwma = gs.calibHotEwma; out->calibHogEwma = gs.calibHogEwma;
+    out->calibHotSamples = gs.calibHotSamples; out->calibHogSamples = gs.calibHogSamples;
+    out->scxExitKind = gs.scxExitKind; out->scxExitCode = gs.scxExitCode;
+    return 0;
+}
+
+static int g5ResetStats(int stateFd, int cpuStFd, int nPos) {
+    u32 zk = 0;
+    VelaGlobalState gs = {0};
+    if (bpf_map_update_elem(stateFd, &zk, &gs, BPF_ANY) != 0) return -1;
+    size_t stride = (sizeof(VelaCpuStats) + 7u) & ~7u;
+    uint8_t *buf = calloc((size_t)nPos, stride);
+    if (!buf) return -1;
+    int rc = bpf_map_update_elem(cpuStFd, &zk, buf, BPF_ANY);
+    free(buf);
+    return (rc == 0) ? 0 : -1;
 }
 
 int main(void) {
@@ -446,7 +496,8 @@ int main(void) {
     printf("[PASS] BPF verifier loaded scxVela (tp_btf/drm_run_job, drm_sched_process_job, io_uring_complete, sched_switch, perf_event + sched_ext_ops)\n");
 
     struct bpf_map *pmuMap    = bpf_object__find_map_by_name(obj, "pmuArray");
-    struct bpf_map *statsMap  = bpf_object__find_map_by_name(obj, "statsMap");
+    struct bpf_map *stateMap  = bpf_object__find_map_by_name(obj, "stateMap");
+    struct bpf_map *cpuStMap  = bpf_object__find_map_by_name(obj, "cpuStatsMap");
     struct bpf_map *cfgMap    = bpf_object__find_map_by_name(obj, "cfgMap");
     struct bpf_map *favMap    = bpf_object__find_map_by_name(obj, "favoredPidMap");
     struct bpf_map *ringMap   = bpf_object__find_map_by_name(obj, "evtRing");
@@ -456,11 +507,14 @@ int main(void) {
     struct bpf_program *prUring  = bpf_object__find_program_by_name(obj, "onUringDone");
     struct bpf_program *prSwitch = bpf_object__find_program_by_name(obj, "onSchedSwitch");
     struct bpf_program *prPmu    = bpf_object__find_program_by_name(obj, "onPmuOverflow");
-    if (!pmuMap || !statsMap || !cfgMap || !favMap || !ringMap || !scxMap ||
+    if (!pmuMap || !stateMap || !cpuStMap || !cfgMap || !favMap || !ringMap || !scxMap ||
         !prRun || !prProc || !prUring || !prSwitch || !prPmu) goto cleanup;
 
     int pmuMapFd   = bpf_map__fd(pmuMap);
-    int statsMapFd = bpf_map__fd(statsMap);
+    int stateMapFd = bpf_map__fd(stateMap);
+    int cpuStMapFd = bpf_map__fd(cpuStMap);
+    int nPosCpus   = libbpf_num_possible_cpus();
+    if (nPosCpus <= 0 || nPosCpus > 256) goto cleanup;
     int cfgMapFd   = bpf_map__fd(cfgMap);
     int favMapFd   = bpf_map__fd(favMap);
     int ringFd     = bpf_map__fd(ringMap);
@@ -504,7 +558,7 @@ int main(void) {
     atomic_int calRun, calReady;
     atomic_init(&calRun, 1); atomic_init(&calReady, 0);
     WorkerArg calHot = { .cpuId = hog1Cpu, .calSleepMs = 1, .hotBuf = hotBuf, .runFlag = &calRun, .readyCnt = &calReady };
-    WorkerArg calHog = { .cpuId = hog0Cpu, .src = hogSrc, .dst = hogDst, .len = G5_STREAM_BYTES / 2, .runFlag = &calRun, .readyCnt = &calReady };
+    WorkerArg calHog = { .cpuId = hog0Cpu, .calSleepMs = 1, .src = hogSrc, .dst = hogDst, .len = G5_STREAM_BYTES / 2, .runFlag = &calRun, .readyCnt = &calReady };
     atomic_init(&calHot.tid, 0); atomic_init(&calHog.tid, 0);
     pthread_t thHot, thHog;
     int calCreated = 0;
@@ -549,7 +603,7 @@ int main(void) {
     if (ring_buffer__consume(rb) < 0) goto cleanup;
 
     VelaStats stA = {0};
-    if (bpf_map_lookup_elem(statsMapFd, &zeroKey, &stA) != 0) goto cleanup;
+    if (g5ReadStats(stateMapFd, cpuStMapFd, nPosCpus, &stA) != 0) goto cleanup;
     StatSummary stSoloTrace, stSoloLatTrace;
     if (studentCi95(soloTraceGb, 20, &stSoloTrace, 2.0930) != 0 ||
         studentCi95(soloTraceLat, 20, &stSoloLatTrace, 2.0930) != 0) goto cleanup;
@@ -590,7 +644,7 @@ int main(void) {
     if (studentCi95(ctrlGpu, G5_BLOCK_TRIALS, &stCtrlGpu, 2.1448) != 0) goto cleanup;
 
     /* Phase B: Reset statsMap, set threshold, run ABBA (EEVDF -> scxVela -> scxVela -> EEVDF) w/ identical tracing */
-    u64 thresh = (stA.calibHotEwma * 4ULL + stA.calibHogEwma) / 4ULL;
+    u64 thresh = (stA.calibHotEwma * 2ULL + stA.calibHogEwma) / 3ULL;
     if (thresh <= stA.calibHotEwma * 2ULL) thresh = stA.calibHotEwma * 4ULL + 100ULL;
     cfg.hogMissPerMsThresh = thresh;
     cfg.calibHotTid = 0;
@@ -598,8 +652,7 @@ int main(void) {
     cfg.enableThrottle = 1;
     if (bpf_map_update_elem(cfgMapFd, &zeroKey, &cfg, BPF_ANY) != 0) goto cleanup;
 
-    VelaStats zeroStats = {0};
-    if (bpf_map_update_elem(statsMapFd, &zeroKey, &zeroStats, BPF_ANY) != 0) goto cleanup;
+    if (g5ResetStats(stateMapFd, cpuStMapFd, nPosCpus) != 0) goto cleanup;
     if (ring_buffer__consume(rb) < 0) goto cleanup;
 
     double eevdfGpu[G5_TOTAL_TRIALS], eevdfLat[G5_TOTAL_TRIALS];
@@ -621,7 +674,7 @@ int main(void) {
            scxState, scxOps, (unsigned long long)thresh);
 
     /* Reset statsMap right before scxVela blocks so stB reflects pure scxVela metrics */
-    if (bpf_map_update_elem(statsMapFd, &zeroKey, &zeroStats, BPF_ANY) != 0) goto cleanup;
+    if (g5ResetStats(stateMapFd, cpuStMapFd, nPosCpus) != 0) goto cleanup;
     if (runConcurrentBlock(&ctx, cmd, qPool, fence, srcBuf.buf, dstBuf.buf, hogSrc, hogDst, hotBuf,
                            hog0Cpu, hog1Cpu, hotCpu, 0, favMapFd, true,
                            &scxGpu[0], &scxLat[0], G5_BLOCK_TRIALS, &scxHotBlk[0], &scxHogBlk[0]) != 0) goto cleanup;
@@ -635,7 +688,7 @@ int main(void) {
 
     if (ring_buffer__consume(rb) < 0) goto cleanup;
     VelaStats stB = {0};
-    if (bpf_map_lookup_elem(statsMapFd, &zeroKey, &stB) != 0) goto cleanup;
+    if (g5ReadStats(stateMapFd, cpuStMapFd, nPosCpus, &stB) != 0) goto cleanup;
 
     /* Block 3: EEVDF (A2) */
     if (runConcurrentBlock(&ctx, cmd, qPool, fence, srcBuf.buf, dstBuf.buf, hogSrc, hogDst, hotBuf,
@@ -673,9 +726,9 @@ int main(void) {
            stEevdfGpu.median, stEevdfGpu.mean, stEevdfGpu.ciLo, stEevdfGpu.ciHi, stEevdfLat.mean, eevdfHotMops, eevdfHogGb);
     printf("scxVela (B1+B2) : GPU=%.2f GB/s med / %.2f mean (CI [%.2f, %.2f], %.2f ms) | hot=%.1f Mops/s | hog=%.2f GB/s\n",
            stScxGpu.median, stScxGpu.mean, stScxGpu.ciLo, stScxGpu.ciHi, stScxLat.mean, scxHotMops, scxHogGb);
-    printf("Delta           : GPU %+.1f%% (mean) | hot retained %.1f%% | throttles=%llu | fastEnq=%llu | tickHog=%llu | dispPark=%llu | timer=%llu | exitKind=%u\n",
+    printf("Delta           : GPU %+.1f%% (mean) | hot retained %.1f%% | throttles=%llu | fastEnq=%llu | normEnq=%llu | antiStv=%llu | tickHog=%llu | dispPark=%llu | timer=%llu | exitKind=%u\n",
            gpuGainPct, hotKeepPct, (unsigned long long)stB.hogThrottleCnt,
-           (unsigned long long)stB.fastEnqCnt, (unsigned long long)stB.tickHogCnt,
+           (unsigned long long)stB.fastEnqCnt, (unsigned long long)stB.normEnqCnt, (unsigned long long)stB.antiStarveCnt, (unsigned long long)stB.tickHogCnt,
            (unsigned long long)stB.dispParkCnt, (unsigned long long)stB.timerFireCnt, stB.scxExitKind);
     printf("\n[%s] Gate G5: %s\n", scxOk ? "PASS" : "FAIL",
            scxOk ? "tp_btf + PMU task storage + full sched_ext scxVela verified (clean SCX_EXIT_UNREG)"
