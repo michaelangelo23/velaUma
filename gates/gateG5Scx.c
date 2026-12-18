@@ -24,8 +24,8 @@
 enum {
     G5_GPU_COPY_BYTES = 64 * 1024 * 1024,
     G5_STREAM_BYTES   = 64 * 1024 * 1024,
-    G5_HOT_BUF_WORDS  = 16384,            /* 64 KiB: fits L2/L1D to genuinely test cache eviction */
-    G5_BLOCK_TRIALS   = 15,               /* A-B-A-B: 2 blocks x 15 = 30 trials per scheduler */
+    G5_HOT_BUF_WORDS  = 16384,            /* 64 KiB L2-resident working set (exceeds 32 KiB Zen 1 L1D) */
+    G5_BLOCK_TRIALS   = 15,               /* ABBA: 2 blocks x 15 = 30 trials per scheduler */
     G5_TOTAL_TRIALS   = G5_BLOCK_TRIALS * 2,
     G5_PMU_PERIOD     = 200000,
     G5_URING_BYTES    = 4 * 1024 * 1024,
@@ -36,7 +36,7 @@ enum {
 static const char *G5_PROBE_FILE = "build/g5UringProbe.bin";
 
 static int libbpfQuiet(enum libbpf_print_level lvl, const char *fmt, va_list args) {
-    if (lvl == LIBBPF_WARN || lvl == LIBBPF_INFO) return 0;
+    if (lvl == LIBBPF_DEBUG || lvl == LIBBPF_INFO) return 0;
     return vfprintf(stderr, fmt, args);
 }
 
@@ -82,6 +82,7 @@ typedef struct {
     atomic_int    *runFlag;
     atomic_int    *readyCnt;
     atomic_int     tid;
+    atomic_int     policyFail;
     atomic_uint_fast64_t opsDone;
 } WorkerArg;
 
@@ -108,7 +109,9 @@ static void *hogStreamWorker(void *arg) {
     WorkerArg *wa = (WorkerArg *)arg;
     if (wa->useSchedIdle) {
         struct sched_param sp = { .sched_priority = 0 };
-        sched_setscheduler(0, SCHED_IDLE, &sp);
+        if (sched_setscheduler(0, SCHED_IDLE, &sp) != 0) {
+            atomic_store_explicit(&wa->policyFail, 1, memory_order_release);
+        }
     }
     atomic_store_explicit(&wa->tid, (int)getTid(), memory_order_release);
 
@@ -126,7 +129,7 @@ static void *cacheHotWorker(void *arg) {
     WorkerArg *wa = (WorkerArg *)arg;
     atomic_store_explicit(&wa->tid, (int)getTid(), memory_order_release);
 
-    /* Warm 64 KiB working set into L1D/L2 before signaling ready. */
+    /* Warm 64 KiB L2-resident working set before signaling ready. */
     uint32_t acc = 0x9E3779B9U;
     for (int i = 0; i < G5_HOT_BUF_WORDS; i++) acc ^= wa->hotBuf[i];
     atomic_fetch_add_explicit(wa->readyCnt, 1, memory_order_release);
@@ -262,7 +265,7 @@ static int runConcurrentBlock(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPool
         { .cpuId = hog1Cpu, .useSchedIdle = useSchedIdle, .src = hSrc + G5_STREAM_BYTES / 2, .dst = hDst + G5_STREAM_BYTES / 2, .len = G5_STREAM_BYTES / 2, .runFlag = &runFlag, .readyCnt = &readyCnt },
         { .cpuId = hotCpu,  .hotBuf = hotBuf, .runFlag = &runFlag, .readyCnt = &readyCnt }
     };
-    for (int i = 0; i < 3; i++) { atomic_init(&args[i].tid, 0); atomic_init(&args[i].opsDone, 0); }
+    for (int i = 0; i < 3; i++) { atomic_init(&args[i].tid, 0); atomic_init(&args[i].policyFail, 0); atomic_init(&args[i].opsDone, 0); }
 
     pthread_t tids[3];
     int created = 0;
@@ -282,6 +285,12 @@ static int runConcurrentBlock(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPool
     }
 
     while (atomic_load_explicit(&readyCnt, memory_order_acquire) < 3) sched_yield();
+    if (atomic_load_explicit(&args[0].policyFail, memory_order_acquire) ||
+        atomic_load_explicit(&args[1].policyFail, memory_order_acquire)) {
+        atomic_store_explicit(&runFlag, 0, memory_order_release);
+        for (int i = 0; i < 3; i++) pthread_join(tids[i], NULL);
+        return -1;
+    }
 
     u32 mainTid = (u32)getTid();
     u32 hotTid  = (u32)atomic_load_explicit(&args[2].tid, memory_order_acquire);
@@ -295,12 +304,12 @@ static int runConcurrentBlock(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPool
         }
     }
 
-    /* Warmup 60 ms so PMU classifies hog vs hot before timed trials; snapshot opsDone cleanly at [tStart, tEnd]. */
+    /* Warmup 60 ms so PMU classifies hog vs hot; read opsDone strictly inside [tStart, tEnd]. */
     usleep(60000);
+    uint64_t tStart = nowMonoNs();
     uint64_t hogStart = atomic_load_explicit(&args[0].opsDone, memory_order_relaxed) +
                         atomic_load_explicit(&args[1].opsDone, memory_order_relaxed);
     uint64_t hotStart = atomic_load_explicit(&args[2].opsDone, memory_order_relaxed);
-    uint64_t tStart = nowMonoNs();
 
     int ok = 0;
     for (int t = 0; t < nTrials; t++) {
@@ -310,10 +319,10 @@ static int runConcurrentBlock(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPool
         }
     }
 
-    uint64_t tEnd = nowMonoNs();
     uint64_t hogEnd = atomic_load_explicit(&args[0].opsDone, memory_order_relaxed) +
                       atomic_load_explicit(&args[1].opsDone, memory_order_relaxed);
     uint64_t hotEnd = atomic_load_explicit(&args[2].opsDone, memory_order_relaxed);
+    uint64_t tEnd = nowMonoNs();
 
     atomic_store_explicit(&runFlag, 0, memory_order_release);
     for (int i = 0; i < 3; i++) pthread_join(tids[i], NULL);
@@ -330,11 +339,12 @@ static int runConcurrentBlock(const VkCtx *ctx, VkCommandBuffer cmd, VkQueryPool
     return 0;
 }
 
-static void studentCi95(const double *vals, size_t n, StatSummary *out, double tCrit) {
-    calcStats(vals, n, out);
+static int studentCi95(const double *vals, size_t n, StatSummary *out, double tCrit) {
+    if (calcStats(vals, n, out) != 0) return -1;
     double half = (n > 1) ? (tCrit * out->stdDev / sqrt((double)n)) : 0.0;
     out->ciLo = out->mean - half;
     out->ciHi = out->mean + half;
+    return 0;
 }
 
 int main(void) {
@@ -426,8 +436,8 @@ int main(void) {
         if (runGpuCopyOnce(&ctx, cmd, qPool, fence, srcBuf.buf, dstBuf.buf, &soloNoBpfGb[t], &soloNoBpfLat[t]) != 0) goto cleanup;
     }
     StatSummary stSoloNoBpf, stSoloLatNoBpf;
-    studentCi95(soloNoBpfGb, 20, &stSoloNoBpf, 2.0930);
-    studentCi95(soloNoBpfLat, 20, &stSoloLatNoBpf, 2.0930);
+    if (studentCi95(soloNoBpfGb, 20, &stSoloNoBpf, 2.0930) != 0 ||
+        studentCi95(soloNoBpfLat, 20, &stSoloLatNoBpf, 2.0930) != 0) goto cleanup;
 
     /* 2. Open & load scxVela BPF object directly (zero skeleton ABI skew) */
     obj = bpf_object__open_file(VELA_BPF_OBJ_PATH, NULL);
@@ -522,11 +532,12 @@ int main(void) {
         .nrCpus = (u32)nCpus,
         .enableThrottle = 0
     };
-    if (bpf_map_update_elem(cfgMapFd, &zeroKey, &cfg, BPF_ANY) != 0) goto cleanup;
-    usleep(250000);
+    int cfgRc = bpf_map_update_elem(cfgMapFd, &zeroKey, &cfg, BPF_ANY);
+    if (cfgRc == 0) usleep(250000);
     atomic_store(&calRun, 0);
     pthread_join(thHot, NULL);
     pthread_join(thHog, NULL);
+    if (cfgRc != 0) goto cleanup;
 
     double soloTraceLat[20], soloTraceGb[20];
     uint64_t tClkPre = nowMonoNs();
@@ -540,8 +551,8 @@ int main(void) {
     VelaStats stA = {0};
     if (bpf_map_lookup_elem(statsMapFd, &zeroKey, &stA) != 0) goto cleanup;
     StatSummary stSoloTrace, stSoloLatTrace;
-    studentCi95(soloTraceGb, 20, &stSoloTrace, 2.0930);
-    studentCi95(soloTraceLat, 20, &stSoloLatTrace, 2.0930);
+    if (studentCi95(soloTraceGb, 20, &stSoloTrace, 2.0930) != 0 ||
+        studentCi95(soloTraceLat, 20, &stSoloLatTrace, 2.0930) != 0) goto cleanup;
 
     int clkOk = (stA.tsRunNs >= tClkPre - 50000ULL && stA.tsDoneNs <= tClkPost + 50000ULL && stA.tsDoneNs >= stA.tsRunNs);
     double overheadUs = (stSoloLatTrace.median - stSoloLatNoBpf.median) * 1000.0;
@@ -564,15 +575,21 @@ int main(void) {
            overheadUs, stSoloLatNoBpf.median, stSoloLatTrace.median, clkOk ? "YES" : "NO");
     if (!traceOk) goto cleanup;
 
-    /* Non-sched_ext control: SCHED_IDLE on the 2 STREAM hogs (proves Linux nice/SCHED_IDLE fails on idle cores) */
+    /* Non-sched_ext control: verify SCX disabled, then run SCHED_IDLE on the 2 STREAM hogs. */
+    char preScxState[32] = "";
+    readStrFile("/sys/kernel/sched_ext/state", preScxState, sizeof(preScxState));
+    if (strcmp(preScxState, "disabled") != 0) {
+        fprintf(stderr, "[FAIL] sched_ext already active before control (%s)\n", preScxState);
+        goto cleanup;
+    }
     double ctrlGpu[G5_BLOCK_TRIALS], ctrlLat[G5_BLOCK_TRIALS], ctrlHotMops = 0.0, ctrlHogGb = 0.0;
     if (runConcurrentBlock(&ctx, cmd, qPool, fence, srcBuf.buf, dstBuf.buf, hogSrc, hogDst, hotBuf,
                            hog0Cpu, hog1Cpu, hotCpu, 1, -1, false,
                            ctrlGpu, ctrlLat, G5_BLOCK_TRIALS, &ctrlHotMops, &ctrlHogGb) != 0) goto cleanup;
     StatSummary stCtrlGpu;
-    studentCi95(ctrlGpu, G5_BLOCK_TRIALS, &stCtrlGpu, 2.1448);
+    if (studentCi95(ctrlGpu, G5_BLOCK_TRIALS, &stCtrlGpu, 2.1448) != 0) goto cleanup;
 
-    /* Phase B: Reset statsMap, set threshold, run A-B-A-B (EEVDF -> scxVela -> scxVela -> EEVDF) w/ identical tracing */
+    /* Phase B: Reset statsMap, set threshold, run ABBA (EEVDF -> scxVela -> scxVela -> EEVDF) w/ identical tracing */
     u64 thresh = (stA.calibHotEwma * 4ULL + stA.calibHogEwma) / 4ULL;
     if (thresh <= stA.calibHotEwma * 2ULL) thresh = stA.calibHotEwma * 4ULL + 100ULL;
     cfg.hogMissPerMsThresh = thresh;
@@ -626,10 +643,10 @@ int main(void) {
                            &eevdfGpu[G5_BLOCK_TRIALS], &eevdfLat[G5_BLOCK_TRIALS], G5_BLOCK_TRIALS, &eevdfHotBlk[1], &eevdfHogBlk[1]) != 0) goto cleanup;
 
     StatSummary stEevdfGpu, stEevdfLat, stScxGpu, stScxLat;
-    studentCi95(eevdfGpu, G5_TOTAL_TRIALS, &stEevdfGpu, 2.0452);
-    studentCi95(eevdfLat, G5_TOTAL_TRIALS, &stEevdfLat, 2.0452);
-    studentCi95(scxGpu,   G5_TOTAL_TRIALS, &stScxGpu,   2.0452);
-    studentCi95(scxLat,   G5_TOTAL_TRIALS, &stScxLat,   2.0452);
+    if (studentCi95(eevdfGpu, G5_TOTAL_TRIALS, &stEevdfGpu, 2.0452) != 0 ||
+        studentCi95(eevdfLat, G5_TOTAL_TRIALS, &stEevdfLat, 2.0452) != 0 ||
+        studentCi95(scxGpu,   G5_TOTAL_TRIALS, &stScxGpu,   2.0452) != 0 ||
+        studentCi95(scxLat,   G5_TOTAL_TRIALS, &stScxLat,   2.0452) != 0) goto cleanup;
 
     double eevdfHotMops = 0.5 * (eevdfHotBlk[0] + eevdfHotBlk[1]);
     double eevdfHogGb   = 0.5 * (eevdfHogBlk[0]  + eevdfHogBlk[1]);
@@ -674,12 +691,15 @@ int main(void) {
         "  \"nmiWatchdog\": \"%s\",\n"
         "  \"design\": \"ABBA_2x15\",\n"
         "  \"trialsPerSched\": %d,\n"
-        "  \"drmRunCnt\": %llu,\n"
-        "  \"drmProcCnt\": %llu,\n"
+        "  \"drmRunCntPhaseA\": %llu,\n"
+        "  \"drmProcCntPhaseA\": %llu,\n"
         "  \"uringDoneCntPhaseA\": %llu,\n"
+        "  \"pmuSampleCntPhaseA\": %llu,\n"
+        "  \"drmRunCntPhaseB\": %llu,\n"
+        "  \"drmProcCntPhaseB\": %llu,\n"
         "  \"ringbufDropCnt\": %llu,\n"
-        "  \"pmuSampleCnt\": %llu,\n"
-        "  \"pmuOvfSampleCnt\": %llu,\n"
+        "  \"pmuSampleCntPhaseB\": %llu,\n"
+        "  \"pmuOvfSampleCntPhaseB\": %llu,\n"
         "  \"pmuMuxDropCnt\": %llu,\n"
         "  \"calibHotMissPerMs\": %llu,\n"
         "  \"calibHogMissPerMs\": %llu,\n"
@@ -707,10 +727,11 @@ int main(void) {
         "  \"verdict\": \"%s\"\n"
         "}\n",
         uts.release, topoStr, nmiW, G5_TOTAL_TRIALS,
+        (unsigned long long)stA.drmRunCnt, (unsigned long long)stA.drmProcCnt,
+        (unsigned long long)stA.uringDoneCnt, (unsigned long long)stA.pmuSampleCnt,
         (unsigned long long)stB.drmRunCnt, (unsigned long long)stB.drmProcCnt,
-        (unsigned long long)stA.uringDoneCnt, (unsigned long long)stB.ringbufDropCnt,
-        (unsigned long long)stB.pmuSampleCnt, (unsigned long long)stB.pmuOvfSampleCnt,
-        (unsigned long long)stB.pmuMuxDropCnt,
+        (unsigned long long)stB.ringbufDropCnt, (unsigned long long)stB.pmuSampleCnt,
+        (unsigned long long)stB.pmuOvfSampleCnt, (unsigned long long)stB.pmuMuxDropCnt,
         (unsigned long long)stA.calibHotEwma, (unsigned long long)stA.calibHogEwma,
         stA.calibHotSamples, stA.calibHogSamples,
         (unsigned long long)thresh, overheadUs, clkOk ? "true" : "false",

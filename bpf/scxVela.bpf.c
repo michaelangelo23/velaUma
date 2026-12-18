@@ -121,8 +121,9 @@ static __always_inline struct HogGate *getGate(void) {
 
 static __always_inline void kickAllCpus(u64 flags) {
     VelaConfig *cfg = getCfg();
-    u32 nCpus = cfg ? cfg->nrCpus : 4;
-    if (nCpus == 0 || nCpus > VELA_MAX_CPUS) nCpus = VELA_MAX_CPUS;
+    u32 nCpus = cfg ? READ_ONCE(cfg->nrCpus) : 0;
+    if (nCpus == 0) return;
+    if (nCpus > VELA_MAX_CPUS) nCpus = VELA_MAX_CPUS;
     for (u32 i = 0; i < VELA_MAX_CPUS; i++) {
         if (i < nCpus) scx_bpf_kick_cpu((s32)i, flags);
     }
@@ -448,14 +449,16 @@ s32 BPF_PROG(scxVela_init) {
 
 SEC("struct_ops.s/scxVela_exit")
 void BPF_PROG(scxVela_exit, struct scx_exit_info *ei) {
+    VelaStats *st = getStats();
     struct HogGate *gate = getGate();
     if (gate) {
-        bpf_timer_cancel(&gate->timer);
+        if (bpf_timer_cancel(&gate->timer) < 0 && st) {
+            __sync_fetch_and_add(&st->timerFailCnt, 1);
+        }
         WRITE_ONCE(gate->timerArmed, 0);
         WRITE_ONCE(gate->allowUntilNs, 0);
         WRITE_ONCE(gate->gpuInflight, 0);
     }
-    VelaStats *st = getStats();
     if (st && ei) {
         st->scxExitKind = (u32)ei->kind;
         st->scxExitCode = (s64)ei->exit_code;
