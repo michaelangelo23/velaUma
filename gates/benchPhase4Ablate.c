@@ -525,7 +525,7 @@ int main(void) {
         if (urc != 0) goto cleanup;
 
         VelaStats stCal = {0};
-        if (velaScxReadStats(&scx, &stCal) != 0 || stCal.calibHogEwma <= stCal.calibHotEwma * 4ULL) {
+        if (velaScxReadStats(&scx, &stCal) != 0 || stCal.calibHotSamples == 0 || stCal.calibHogSamples == 0 || stCal.calibHogEwma <= stCal.calibHotEwma * 4ULL) {
             fprintf(stderr, "[FAIL] Live PMU calibration separation insufficient (%llu vs %llu)\n",
                     (unsigned long long)stCal.calibHotEwma, (unsigned long long)stCal.calibHogEwma);
             goto cleanup;
