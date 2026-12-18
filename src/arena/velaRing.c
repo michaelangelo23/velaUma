@@ -329,6 +329,18 @@ int velaRingMarkGpuInflight(VelaRing *r, uint32_t slotIdx, uint64_t tlTarget) {
     return 0;
 }
 
+int velaRingMarkGpuInflightUnverified(VelaRing *r, uint32_t slotIdx, uint64_t tlTarget) {
+    if (!r || !r->initialized || slotIdx >= r->nSlots || tlTarget == 0) return -1;
+    SlotMeta *m = &r->meta[slotIdx];
+    if (__atomic_load_n(&m->state, __ATOMIC_ACQUIRE) != (uint32_t)slotVerifying) {
+        return -1;
+    }
+    m->verified = 0;
+    m->tlTarget = tlTarget;
+    __atomic_store_n(&m->state, (uint32_t)slotGpuInflight, __ATOMIC_RELEASE);
+    return 0;
+}
+
 int velaRingReleaseSlot(VelaRing *r, uint32_t slotIdx, uint64_t tlCompleted) {
     if (!r || !r->initialized || slotIdx >= r->nSlots) return -1;
     SlotMeta *m = &r->meta[slotIdx];

@@ -19,10 +19,13 @@ add_compile_options(-O2 -Wall -Wextra -Werror)
 add_library(velaCore STATIC
     src/vk/vkCtx.c
     src/vk/gateStats.c
+    src/vk/velaVk.c
     src/arena/dmaArena.c
     src/arena/velaRing.c
     src/crypto/velaShaNi.c
     src/storage/velaFormat.c
+    src/index/velaTopK.c
+    src/index/velaPipe.c
 )
 target_include_directories(velaCore PUBLIC include ${LIBURING_INCLUDE_DIRS})
 target_link_libraries(velaCore PUBLIC Vulkan::Vulkan m Threads::Threads ${LIBURING_LIBRARIES})
@@ -80,10 +83,20 @@ add_dependencies(gateG5Scx velaBpfObj)
 add_executable(velaPack tools/velaPack.c)
 target_link_libraries(velaPack PRIVATE velaCore)
 
+add_executable(velaReplay tools/velaReplay.c)
+target_link_libraries(velaReplay PRIVATE velaCore)
+
 add_executable(benchPhase1Scan gates/benchPhase1Scan.c)
 target_link_libraries(benchPhase1Scan PRIVATE velaCore)
 
+add_executable(benchPhase2Rerank gates/benchPhase2Rerank.c)
+target_compile_definitions(benchPhase2Rerank PRIVATE VELA_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
+target_link_libraries(benchPhase2Rerank PRIVATE velaCore)
+add_dependencies(benchPhase2Rerank velaG4Int4Shader velaG4Fp32Shader)
+
 enable_testing()
 add_executable(testCore tests/testCore.c)
+target_compile_definitions(testCore PRIVATE VELA_SHADER_DIR="${CMAKE_BINARY_DIR}/shaders")
 target_link_libraries(testCore PRIVATE velaCore)
+add_dependencies(testCore velaG4Int4Shader velaG4Fp32Shader)
 add_test(NAME testCore COMMAND testCore)
