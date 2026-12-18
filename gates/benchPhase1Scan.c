@@ -20,62 +20,86 @@
 #include <unistd.h>
 
 enum {
-    P1_INT4_VECS   = 1000000,   /* 15,625 pages = 64,000,000 B (~61.04 MiB) */
-    P1_INT8_VECS   = 1000000,   /* 31,250 pages = 128,000,000 B (~122.07 MiB) */
+    P1_INT4_VECS   = 1000000,   /* 15,625 pages = 64,000,000 B (61.04 MiB) */
+    P1_INT8_VECS   = 1000000,   /* 31,250 pages = 128,000,000 B (122.07 MiB) */
     P1_TAMPER_VECS = 32768,     /* 1,024 pages = 4 MiB INT8 tamper fixture */
-    P1_SLOT_PAGES  = 64,        /* 256 KiB slots -> saturates NVMe PCIe 3.0 x2 */
+    P1_SLOT_PAGES  = 64,        /* 256 KiB slots */
     P1_QD          = 64,
     P1_TRIALS      = 10,
+    P1_SHA_TRIALS  = 5,
     P1_MAX_WORKERS = 4
 };
 
+static const double P1_TCRIT_9  = 2.262157; /* Student-t 95% two-tailed, df=9 (N=10) */
 static const char *P1_INT4_PRE   = "build/p1Int4";
 static const char *P1_INT8_PRE   = "build/p1Int8";
 static const char *P1_TAMPER_PRE = "build/p1Tamper";
 
 typedef struct {
-    uint32_t       buf[512];
-    uint32_t       head;
-    uint32_t       tail;
-    uint32_t       cnt;
-    bool           done;
+    uint32_t       *buf;
+    uint32_t        cap;
+    uint32_t        head;
+    uint32_t        tail;
+    uint32_t        cnt;
+    uint32_t        inVerify;
+    bool            done;
     pthread_mutex_t mu;
     pthread_cond_t  cvNotEmpty;
     pthread_cond_t  cvNotFull;
+    pthread_cond_t  cvVerifyDone;
 } SlotQueue;
 
-static int sqInit(SlotQueue *q) {
+static int sqInit(SlotQueue *q, uint32_t cap) {
     memset(q, 0, sizeof(*q));
-    if (pthread_mutex_init(&q->mu, NULL) != 0) return -1;
+    if (cap == 0) return -1;
+    q->buf = malloc((size_t)cap * sizeof(uint32_t));
+    if (!q->buf) return -1;
+    q->cap = cap;
+    if (pthread_mutex_init(&q->mu, NULL) != 0) { free(q->buf); return -1; }
     if (pthread_cond_init(&q->cvNotEmpty, NULL) != 0) {
-        pthread_mutex_destroy(&q->mu); return -1;
+        pthread_mutex_destroy(&q->mu); free(q->buf); return -1;
     }
     if (pthread_cond_init(&q->cvNotFull, NULL) != 0) {
-        pthread_cond_destroy(&q->cvNotEmpty); pthread_mutex_destroy(&q->mu); return -1;
+        pthread_cond_destroy(&q->cvNotEmpty); pthread_mutex_destroy(&q->mu); free(q->buf); return -1;
+    }
+    if (pthread_cond_init(&q->cvVerifyDone, NULL) != 0) {
+        pthread_cond_destroy(&q->cvNotFull); pthread_cond_destroy(&q->cvNotEmpty);
+        pthread_mutex_destroy(&q->mu); free(q->buf); return -1;
     }
     return 0;
 }
 
 static void sqDestroy(SlotQueue *q) {
+    pthread_cond_destroy(&q->cvVerifyDone);
     pthread_cond_destroy(&q->cvNotFull);
     pthread_cond_destroy(&q->cvNotEmpty);
     pthread_mutex_destroy(&q->mu);
+    free(q->buf);
+    q->buf = NULL;
 }
 
-static void sqPush(SlotQueue *q, uint32_t slotIdx) {
+static bool sqPush(SlotQueue *q, uint32_t slotIdx) {
     pthread_mutex_lock(&q->mu);
-    while (q->cnt == 512) pthread_cond_wait(&q->cvNotFull, &q->mu);
+    while (q->cnt == q->cap && !q->done) pthread_cond_wait(&q->cvNotFull, &q->mu);
+    if (q->done) {
+        pthread_mutex_unlock(&q->mu);
+        return false;
+    }
     q->buf[q->tail] = slotIdx;
-    q->tail = (q->tail + 1u) & 511u;
+    q->tail = (q->tail + 1u) % q->cap;
     q->cnt++;
+    q->inVerify++;
     pthread_cond_signal(&q->cvNotEmpty);
     pthread_mutex_unlock(&q->mu);
+    return true;
 }
 
 static void sqClose(SlotQueue *q) {
     pthread_mutex_lock(&q->mu);
     q->done = true;
     pthread_cond_broadcast(&q->cvNotEmpty);
+    pthread_cond_broadcast(&q->cvNotFull);
+    pthread_cond_broadcast(&q->cvVerifyDone);
     pthread_mutex_unlock(&q->mu);
 }
 
@@ -87,9 +111,31 @@ static bool sqPop(SlotQueue *q, uint32_t *outSlot) {
         return false;
     }
     *outSlot = q->buf[q->head];
-    q->head = (q->head + 1u) & 511u;
+    q->head = (q->head + 1u) % q->cap;
     q->cnt--;
     pthread_cond_signal(&q->cvNotFull);
+    pthread_mutex_unlock(&q->mu);
+    return true;
+}
+
+static void sqMarkDone(SlotQueue *q) {
+    pthread_mutex_lock(&q->mu);
+    if (q->inVerify > 0) q->inVerify--;
+    pthread_cond_signal(&q->cvVerifyDone);
+    pthread_mutex_unlock(&q->mu);
+}
+
+/* Wait until at least one verifier completes; returns false if none are active (avoids livelock). */
+static bool sqWaitAnyProgress(SlotQueue *q) {
+    pthread_mutex_lock(&q->mu);
+    if (q->inVerify == 0) {
+        pthread_mutex_unlock(&q->mu);
+        return false;
+    }
+    uint32_t before = q->inVerify;
+    while (q->inVerify == before && !q->done) {
+        pthread_cond_wait(&q->cvVerifyDone, &q->mu);
+    }
     pthread_mutex_unlock(&q->mu);
     return true;
 }
@@ -101,6 +147,7 @@ typedef struct {
     atomic_int     *failCnt;
     atomic_uint_fast64_t *doneSlots;
     bool            doDmaSync;
+    bool            keepQuarantined;
 } VerifyWorkerArg;
 
 static void *verifyWorker(void *arg) {
@@ -108,11 +155,14 @@ static void *verifyWorker(void *arg) {
     uint32_t slotIdx = 0;
     while (sqPop(va->q, &slotIdx)) {
         if (velaRingVerifySlot(va->ring, slotIdx, &va->meta->tree, va->meta->hdr.rootHash, va->doDmaSync) == 0) {
-            velaRingReleaseSlot(va->ring, slotIdx);
+            if (velaRingReleaseSlot(va->ring, slotIdx, 0) != 0) {
+                atomic_fetch_add_explicit(va->failCnt, 1, memory_order_relaxed);
+            }
         } else {
             atomic_fetch_add_explicit(va->failCnt, 1, memory_order_relaxed);
         }
         atomic_fetch_add_explicit(va->doneSlots, 1, memory_order_release);
+        sqMarkDone(va->q);
     }
     return NULL;
 }
@@ -135,14 +185,32 @@ static int countCachedPages(int fd, uint64_t nPages, uint64_t *outCached) {
     return 0;
 }
 
+static int checkDioAlign(const char *path, uint32_t *outMemAlign, uint32_t *outOffAlign) {
+    struct statx stx;
+    memset(&stx, 0, sizeof(stx));
+    if (statx(AT_FDCWD, path, 0, STATX_DIOALIGN, &stx) != 0) return -1;
+    if ((stx.stx_mask & STATX_DIOALIGN) == 0 || stx.stx_dio_mem_align == 0 ||
+        stx.stx_dio_offset_align == 0) {
+        return -1;
+    }
+    if ((VELA_PAGE_BYTES % stx.stx_dio_mem_align) != 0 ||
+        (VELA_PAGE_BYTES % stx.stx_dio_offset_align) != 0) {
+        return -1;
+    }
+    if (outMemAlign) *outMemAlign = stx.stx_dio_mem_align;
+    if (outOffAlign) *outOffAlign = stx.stx_dio_offset_align;
+    return 0;
+}
+
 static int runScanOnce(VelaRing *ring, int shardFd, const VelaMeta *meta,
-                       int nWorkers, bool verify, bool doDmaSync,
+                       int nWorkers, bool verify, bool doDmaSync, bool autoReclaim,
                        double *outMiBS, uint64_t *outQuarantined) {
     uint64_t nPages = meta->hdr.nPages;
     uint64_t totalSlots = (nPages + ring->pagesPerSlot - 1ULL) / ring->pagesPerSlot;
     uint32_t maxInflight = (ring->nSlots < 32u) ? ring->nSlots : 32u;
 
     SlotQueue q;
+    bool qInit = false;
     pthread_t th[P1_MAX_WORKERS];
     atomic_int failCnt;
     atomic_uint_fast64_t doneSlots;
@@ -151,12 +219,14 @@ static int runScanOnce(VelaRing *ring, int shardFd, const VelaMeta *meta,
 
     VerifyWorkerArg wa = {
         .ring = ring, .meta = meta, .q = &q,
-        .failCnt = &failCnt, .doneSlots = &doneSlots, .doDmaSync = doDmaSync
+        .failCnt = &failCnt, .doneSlots = &doneSlots,
+        .doDmaSync = doDmaSync, .keepQuarantined = !autoReclaim
     };
 
     int started = 0;
     if (verify && nWorkers > 0) {
-        if (sqInit(&q) != 0) return -1;
+        if (sqInit(&q, ring->nSlots) != 0) return -1;
+        qInit = true;
         for (int i = 0; i < nWorkers; i++) {
             if (pthread_create(&th[i], NULL, verifyWorker, &wa) != 0) {
                 sqClose(&q);
@@ -168,7 +238,7 @@ static int runScanOnce(VelaRing *ring, int shardFd, const VelaMeta *meta,
         }
     }
 
-    uint64_t qBefore = ring->quarantineCnt;
+    uint64_t qBefore = __atomic_load_n(&ring->quarantineCnt, __ATOMIC_RELAXED);
     uint64_t t0 = nowMonoNs();
 
     uint64_t nextPage = 0;
@@ -186,14 +256,19 @@ static int runScanOnce(VelaRing *ring, int shardFd, const VelaMeta *meta,
             uint64_t rem = nPages - nextPage;
             uint32_t cnt = (rem > ring->pagesPerSlot) ? ring->pagesPerSlot : (uint32_t)rem;
             int pr = velaRingPrepRead(ring, slotIdx, shardFd, nextPage, cnt);
-            if (pr != 0) {
-                /* Should not happen with QD=64 > maxInflight=32; flush submit first. */
-                if (pendingSubmit > 0) {
-                    if (velaRingSubmit(ring) != 0) { ioErr = 1; break; }
-                    pendingSubmit = 0;
+            if (pr == -EAGAIN && pendingSubmit > 0) {
+                if (velaRingSubmitAll(ring, pendingSubmit) != 0) {
+                    __atomic_store_n(&ring->meta[slotIdx].state, (uint32_t)slotQuarantined, __ATOMIC_RELEASE);
+                    ioErr = 1;
+                    break;
                 }
+                pendingSubmit = 0;
                 pr = velaRingPrepRead(ring, slotIdx, shardFd, nextPage, cnt);
-                if (pr != 0) { ioErr = 1; break; }
+            }
+            if (pr != 0) {
+                __atomic_store_n(&ring->meta[slotIdx].state, (uint32_t)slotQuarantined, __ATOMIC_RELEASE);
+                ioErr = 1;
+                break;
             }
             nextPage += cnt;
             ioInflight++;
@@ -201,7 +276,7 @@ static int runScanOnce(VelaRing *ring, int shardFd, const VelaMeta *meta,
         }
 
         if (pendingSubmit > 0) {
-            if (velaRingSubmit(ring) != 0) { ioErr = 1; break; }
+            if (velaRingSubmitAll(ring, pendingSubmit) != 0) { ioErr = 1; break; }
             pendingSubmit = 0;
         }
 
@@ -214,38 +289,62 @@ static int runScanOnce(VelaRing *ring, int shardFd, const VelaMeta *meta,
                 atomic_fetch_add_explicit(&failCnt, 1, memory_order_relaxed);
                 atomic_fetch_add_explicit(&doneSlots, 1, memory_order_release);
             } else if (!verify) {
-                /* Raw I/O benchmark: skip SHA-NI and return slot directly to FREE. */
-                ring->meta[slotIdx].verified = 1;
-                __atomic_store_n(&ring->meta[slotIdx].state, (uint32_t)slotGpuReady, __ATOMIC_RELEASE);
-                velaRingReleaseSlot(ring, slotIdx);
+                if (velaRingReleaseUnverified(ring, slotIdx) != 0) { ioErr = 1; break; }
                 atomic_fetch_add_explicit(&doneSlots, 1, memory_order_release);
             } else if (nWorkers == 0) {
                 if (velaRingVerifySlot(ring, slotIdx, &meta->tree, meta->hdr.rootHash, doDmaSync) == 0) {
-                    velaRingReleaseSlot(ring, slotIdx);
+                    if (velaRingReleaseSlot(ring, slotIdx, 0) != 0) { ioErr = 1; break; }
                 } else {
                     atomic_fetch_add_explicit(&failCnt, 1, memory_order_relaxed);
                 }
                 atomic_fetch_add_explicit(&doneSlots, 1, memory_order_release);
             } else {
-                sqPush(&q, slotIdx);
+                if (!sqPush(&q, slotIdx)) { ioErr = 1; break; }
+            }
+        } else if (nextPage < nPages) {
+            /* All slots busy: wait for a verifier or abort if all remaining slots are quarantined. */
+            if (!qInit || !sqWaitAnyProgress(&q)) {
+                ioErr = 1;
+                break;
             }
         }
         if (ioErr) break;
     }
 
-    if (verify && nWorkers > 0) {
+    /* Drain any in-flight CQEs before joining workers and tearing down. */
+    if (pendingSubmit > 0) {
+        (void)velaRingSubmitAll(ring, pendingSubmit);
+        pendingSubmit = 0;
+    }
+    while (ioInflight > 0) {
+        uint32_t s = 0;
+        int ok = 0;
+        if (velaRingReapOne(ring, &s, &ok) != 0) break;
+        if (ok) (void)velaRingReleaseUnverified(ring, s);
+        ioInflight--;
+    }
+
+    if (qInit) {
         sqClose(&q);
         for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
         sqDestroy(&q);
     }
 
     uint64_t t1 = nowMonoNs();
-    if (outQuarantined) *outQuarantined = ring->quarantineCnt - qBefore;
+    if (outQuarantined) {
+        *outQuarantined = __atomic_load_n(&ring->quarantineCnt, __ATOMIC_RELAXED) - qBefore;
+    }
 
-    /* Reclaim any quarantined slots so subsequent trials start clean. */
-    for (uint32_t i = 0; i < ring->nSlots; i++) {
-        if (__atomic_load_n(&ring->meta[i].state, __ATOMIC_ACQUIRE) == (uint32_t)slotQuarantined) {
-            velaRingReclaimQuarantined(ring, i);
+    if (autoReclaim) {
+        for (uint32_t i = 0; i < ring->nSlots; i++) {
+            uint32_t st = __atomic_load_n(&ring->meta[i].state, __ATOMIC_ACQUIRE);
+            if (st == (uint32_t)slotQuarantined) {
+                velaRingReclaimQuarantined(ring, i);
+            } else if (ioErr && st != (uint32_t)slotFree) {
+                ring->meta[i].gen++;
+                ring->meta[i].verified = 0;
+                __atomic_store_n(&ring->meta[i].state, (uint32_t)slotFree, __ATOMIC_RELEASE);
+            }
         }
     }
 
@@ -272,7 +371,7 @@ static void *pureShaWorker(void *arg) {
         merkleLeafHash(p, a->buf + p * VELA_PAGE_BYTES, leaf);
         MerkleProof proof;
         if (merkleExtractProof(&a->meta->tree, p, &proof) != 0 ||
-            !merkleVerifyProof(leaf, &proof, a->meta->hdr.rootHash)) {
+            !merkleVerifyProof(leaf, p, a->meta->hdr.nPages, &proof, a->meta->hdr.rootHash)) {
             atomic_fetch_add_explicit(a->badCnt, 1, memory_order_relaxed);
             return NULL;
         }
@@ -346,6 +445,23 @@ static int studentCi95(const double *vals, size_t n, StatSummary *out, double tC
     return 0;
 }
 
+/* Verify that a quarantined slot covers targetPage and rejects GPU admission, then reclaim all. */
+static int verifyQuarantinedTarget(VelaRing *ring, uint64_t targetPage, int *outGpuRefused) {
+    int hitTarget = 0;
+    for (uint32_t i = 0; i < ring->nSlots; i++) {
+        if (__atomic_load_n(&ring->meta[i].state, __ATOMIC_ACQUIRE) == (uint32_t)slotQuarantined) {
+            uint64_t p0 = ring->meta[i].pageIdx;
+            uint64_t p1 = p0 + (uint64_t)ring->meta[i].pageCnt;
+            if (targetPage >= p0 && targetPage < p1) hitTarget = 1;
+            if (velaRingMarkGpuInflight(ring, i, 1) != 0 && outGpuRefused) {
+                (*outGpuRefused)++;
+            }
+            velaRingReclaimQuarantined(ring, i);
+        }
+    }
+    return hitTarget;
+}
+
 int main(void) {
     int rcExit = 1;
     char gov[32], dpm[32];
@@ -383,7 +499,7 @@ int main(void) {
     printf("[NOTE] Host: Linux %s | %s | SHA-NI=YES | gov=%s | dpm=%s\n",
            uts.release, ctx.devProps.deviceName, gov, dpm);
 
-    /* 1. Pack 1M INT4 (64 MiB), 1M INT8 (128 MiB), and 4 MiB Tamper fixture */
+    /* 1. Pack 1M INT4, 1M INT8, and 4 MiB Tamper fixture (authenticated with pinned roots) */
     VelaPackStats pkInt4 = {0}, pkInt8 = {0}, pkTamper = {0};
     if (velaPackGenerate(P1_INT4_PRE,   VELA_FMT_INT4, P1_INT4_VECS,   101, &pkInt4)   != 0 ||
         velaPackGenerate(P1_INT8_PRE,   VELA_FMT_INT8, P1_INT8_VECS,   202, &pkInt8)   != 0 ||
@@ -391,24 +507,29 @@ int main(void) {
         fprintf(stderr, "[FAIL] velaPackGenerate failed\n");
         goto cleanup;
     }
-    if (velaMetaLoad(mInt4, &metaInt4) != 0 || velaShardCheckSize(sInt4, &metaInt4) != 0 ||
-        velaMetaLoad(mInt8, &metaInt8) != 0 || velaShardCheckSize(sInt8, &metaInt8) != 0 ||
-        velaMetaLoad(mTamper, &metaTamper) != 0 || velaShardCheckSize(sTamper, &metaTamper) != 0) {
-        fprintf(stderr, "[FAIL] velaMetaLoad / size check failed\n");
+    if (velaMetaLoad(mInt4, pkInt4.rootHash, &metaInt4) != 0 ||
+        velaMetaLoad(mInt8, pkInt8.rootHash, &metaInt8) != 0 ||
+        velaMetaLoad(mTamper, pkTamper.rootHash, &metaTamper) != 0) {
+        fprintf(stderr, "[FAIL] velaMetaLoad with pinned roots failed\n");
         goto cleanup;
     }
-    printf("[PASS] Packed & authenticated: INT4 1M (%.1f MiB @ %.1f MiB/s), INT8 1M (%.1f MiB @ %.1f MiB/s)\n",
-           (double)pkInt4.shardBytes / (1024.0 * 1024.0), pkInt4.packMiBS,
-           (double)pkInt8.shardBytes / (1024.0 * 1024.0), pkInt8.packMiBS);
 
-    /* Evict pack-time page cache before O_DIRECT scan benchmarks */
+    uint32_t dioMemAlign = 0, dioOffAlign = 0;
+    if (checkDioAlign(sInt8, &dioMemAlign, &dioOffAlign) != 0) {
+        fprintf(stderr, "[FAIL] STATX_DIOALIGN check failed on %s\n", sInt8);
+        goto cleanup;
+    }
+
     fdInt4 = open(sInt4, O_RDONLY | O_DIRECT | O_CLOEXEC);
     fdInt8 = open(sInt8, O_RDONLY | O_DIRECT | O_CLOEXEC);
-    if (fdInt4 < 0 || fdInt8 < 0) { perror("[FAIL] open O_DIRECT"); goto cleanup; }
-    posix_fadvise(fdInt4, 0, 0, POSIX_FADV_DONTNEED);
-    posix_fadvise(fdInt8, 0, 0, POSIX_FADV_DONTNEED);
+    if (fdInt4 < 0 || fdInt8 < 0 ||
+        velaShardCheckFdSize(fdInt4, &metaInt4) != 0 ||
+        velaShardCheckFdSize(fdInt8, &metaInt8) != 0) {
+        fprintf(stderr, "[FAIL] O_DIRECT open or FD size check failed\n");
+        goto cleanup;
+    }
 
-    /* 2. Init 128 MiB zero-copy VelaRing (2 x 64 MiB memfd/udmabuf slabs, 256 KiB slots) */
+    /* 2. Init 128 MiB zero-copy VelaRing */
     VelaRingCfg rcfg = {
         .nSlabs       = 2,
         .slabBytes    = VELA_SLAB_BYTES,
@@ -421,11 +542,11 @@ int main(void) {
         fprintf(stderr, "[FAIL] velaRingInit 128 MiB failed\n");
         goto cleanup;
     }
-    printf("[PASS] velaRingInit: %u x %zu MiB udmabuf slabs (%u slots x %u KiB, memType=%u flags=0x%x)\n",
+    printf("[PASS] velaRingInit: %u x %zu MiB udmabuf slabs (%u slots x %u KiB, memType=%u flags=0x%x, dioAlign=%u/%u)\n",
            ring.nSlabs, ring.slabBytes / (1024 * 1024), ring.nSlots, ring.slotBytes / 1024,
-           ring.slabs[0].memTypeIdx, ring.slabs[0].memFlags);
+           ring.slabs[0].memTypeIdx, ring.slabs[0].memFlags, dioMemAlign, dioOffAlign);
 
-    /* 3. Pure in-RAM SHA-NI RFC 9162 Merkle leaf+path benchmark (on 1M INT4 = 61.04 MiB) */
+    /* 3. Pure in-RAM SHA-NI RFC 9162 benchmark (N=5 rotated trials on 1M INT4 = 61.04 MiB) */
     ramCopy = malloc((size_t)pkInt4.shardBytes);
     if (!ramCopy) goto cleanup;
     int rfd = open(sInt4, O_RDONLY | O_CLOEXEC);
@@ -433,105 +554,158 @@ int main(void) {
     size_t got = 0;
     while (got < (size_t)pkInt4.shardBytes) {
         ssize_t r = read(rfd, ramCopy + got, (size_t)pkInt4.shardBytes - got);
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) { close(rfd); goto cleanup; }
         got += (size_t)r;
     }
     close(rfd);
-    posix_fadvise(fdInt4, 0, 0, POSIX_FADV_DONTNEED);
 
-    double pureSha1T = 0.0, pureSha2T = 0.0, pureSha4T = 0.0;
-    if (benchPureShaNi(ramCopy, &metaInt4, 1, &pureSha1T) != 0 ||
-        benchPureShaNi(ramCopy, &metaInt4, 2, &pureSha2T) != 0 ||
-        benchPureShaNi(ramCopy, &metaInt4, 4, &pureSha4T) != 0) {
-        fprintf(stderr, "[FAIL] benchPureShaNi failed\n");
-        goto cleanup;
+    double sha1Arr[P1_SHA_TRIALS], sha2Arr[P1_SHA_TRIALS], sha4Arr[P1_SHA_TRIALS];
+    for (int t = 0; t < P1_SHA_TRIALS; t++) {
+        for (int k = 0; k < 3; k++) {
+            int cfg = (t + k) % 3;
+            if (cfg == 0 && benchPureShaNi(ramCopy, &metaInt4, 1, &sha1Arr[t]) != 0) goto cleanup;
+            if (cfg == 1 && benchPureShaNi(ramCopy, &metaInt4, 2, &sha2Arr[t]) != 0) goto cleanup;
+            if (cfg == 2 && benchPureShaNi(ramCopy, &metaInt4, 4, &sha4Arr[t]) != 0) goto cleanup;
+        }
     }
     free(ramCopy); ramCopy = NULL;
-    printf("[NOTE] Pure in-RAM SHA-NI RFC 9162 (leaf+14-step proof): 1T=%.1f | 2T=%.1f | 4T=%.1f MiB/s\n",
-           pureSha1T, pureSha2T, pureSha4T);
 
-    /* 4. Interleaved O_DIRECT io_uring READ_FIXED scan benchmarks (N=10 trials, t_crit(df=9)=2.2622) */
-    double rawArr[P1_TRIALS], v1Arr[P1_TRIALS], v2Arr[P1_TRIALS], v4Arr[P1_TRIALS], vInt4Arr[P1_TRIALS];
-    for (int t = 0; t < P1_TRIALS; t++) {
-        uint64_t q = 0;
-        if (runScanOnce(&ring, fdInt8, &metaInt8, 0, false, false, &rawArr[t],   &q) != 0 || q != 0) goto cleanup;
-        if (runScanOnce(&ring, fdInt8, &metaInt8, 1, true,  true,  &v1Arr[t],    &q) != 0 || q != 0) goto cleanup;
-        if (runScanOnce(&ring, fdInt8, &metaInt8, 2, true,  true,  &v2Arr[t],    &q) != 0 || q != 0) goto cleanup;
-        if (runScanOnce(&ring, fdInt8, &metaInt8, 4, true,  true,  &v4Arr[t],    &q) != 0 || q != 0) goto cleanup;
-        if (runScanOnce(&ring, fdInt4, &metaInt4, 2, true,  true,  &vInt4Arr[t], &q) != 0 || q != 0) goto cleanup;
+    StatSummary stSha1, stSha2, stSha4;
+    if (calcStats(sha1Arr, P1_SHA_TRIALS, &stSha1) != 0 ||
+        calcStats(sha2Arr, P1_SHA_TRIALS, &stSha2) != 0 ||
+        calcStats(sha4Arr, P1_SHA_TRIALS, &stSha4) != 0) goto cleanup;
+    printf("[NOTE] Pure in-RAM SHA-NI RFC 9162 (N=%d rotated med): 1T=%.1f | 2T=%.1f | 4T=%.1f MiB/s\n",
+           P1_SHA_TRIALS, stSha1.median, stSha2.median, stSha4.median);
+
+    /* Evict pack/RAM-copy page cache & assert 0 cached pages BEFORE Trial 0 */
+    if (posix_fadvise(fdInt4, 0, 0, POSIX_FADV_DONTNEED) != 0 ||
+        posix_fadvise(fdInt8, 0, 0, POSIX_FADV_DONTNEED) != 0) {
+        fprintf(stderr, "[FAIL] posix_fadvise DONTNEED failed\n");
+        goto cleanup;
+    }
+    uint64_t cachedPreInt4 = 999999, cachedPreInt8 = 999999;
+    if (countCachedPages(fdInt4, metaInt4.hdr.nPages, &cachedPreInt4) != 0 ||
+        countCachedPages(fdInt8, metaInt8.hdr.nPages, &cachedPreInt8) != 0) goto cleanup;
+
+    /* 4. Warmup (1 discarded pass) + cyclic-rotated (t+k)%5 O_DIRECT scan trials (N=10) */
+    double dummy = 0.0;
+    uint64_t q = 0;
+    if (runScanOnce(&ring, fdInt8, &metaInt8, 0, false, false, true, &dummy, &q) != 0 ||
+        runScanOnce(&ring, fdInt8, &metaInt8, 4, true,  true,  true, &dummy, &q) != 0 ||
+        runScanOnce(&ring, fdInt4, &metaInt4, 2, true,  true,  true, &dummy, &q) != 0) {
+        goto cleanup;
     }
 
-    /* Confirm O_DIRECT page-cache bypass (0 cached pages) on both shards */
-    uint64_t cachedInt4 = 999999, cachedInt8 = 999999;
-    if (countCachedPages(fdInt4, metaInt4.hdr.nPages, &cachedInt4) != 0 ||
-        countCachedPages(fdInt8, metaInt8.hdr.nPages, &cachedInt8) != 0) goto cleanup;
+    double rawArr[P1_TRIALS], v1Arr[P1_TRIALS], v2Arr[P1_TRIALS], v4Arr[P1_TRIALS], vInt4Arr[P1_TRIALS];
+    double taxArr[P1_TRIALS];
+    for (int t = 0; t < P1_TRIALS; t++) {
+        for (int k = 0; k < 5; k++) {
+            int mode = (t + k) % 5;
+            if (mode == 0 && (runScanOnce(&ring, fdInt8, &metaInt8, 0, false, false, true, &rawArr[t],   &q) != 0 || q != 0)) goto cleanup;
+            if (mode == 1 && (runScanOnce(&ring, fdInt8, &metaInt8, 1, true,  true,  true, &v1Arr[t],    &q) != 0 || q != 0)) goto cleanup;
+            if (mode == 2 && (runScanOnce(&ring, fdInt8, &metaInt8, 2, true,  true,  true, &v2Arr[t],    &q) != 0 || q != 0)) goto cleanup;
+            if (mode == 3 && (runScanOnce(&ring, fdInt8, &metaInt8, 4, true,  true,  true, &v4Arr[t],    &q) != 0 || q != 0)) goto cleanup;
+            if (mode == 4 && (runScanOnce(&ring, fdInt4, &metaInt4, 2, true,  true,  true, &vInt4Arr[t], &q) != 0 || q != 0)) goto cleanup;
+        }
+        taxArr[t] = (1.0 - (v4Arr[t] / rawArr[t])) * 100.0;
+    }
 
-    StatSummary stRaw, stV1, stV2, stV4, stVInt4;
-    if (studentCi95(rawArr,   P1_TRIALS, &stRaw,   2.2622) != 0 ||
-        studentCi95(v1Arr,    P1_TRIALS, &stV1,    2.2622) != 0 ||
-        studentCi95(v2Arr,    P1_TRIALS, &stV2,    2.2622) != 0 ||
-        studentCi95(v4Arr,    P1_TRIALS, &stV4,    2.2622) != 0 ||
-        studentCi95(vInt4Arr, P1_TRIALS, &stVInt4, 2.2622) != 0) goto cleanup;
+    uint64_t cachedPostInt4 = 999999, cachedPostInt8 = 999999;
+    if (countCachedPages(fdInt4, metaInt4.hdr.nPages, &cachedPostInt4) != 0 ||
+        countCachedPages(fdInt8, metaInt8.hdr.nPages, &cachedPostInt8) != 0) goto cleanup;
 
-    /* 5. Adversarial Tamper & Quarantine Proof (4 attacks + 1 tampered .vmeta) */
+    StatSummary stRaw, stV1, stV2, stV4, stVInt4, stTax;
+    if (studentCi95(rawArr,   P1_TRIALS, &stRaw,   P1_TCRIT_9) != 0 ||
+        studentCi95(v1Arr,    P1_TRIALS, &stV1,    P1_TCRIT_9) != 0 ||
+        studentCi95(v2Arr,    P1_TRIALS, &stV2,    P1_TCRIT_9) != 0 ||
+        studentCi95(v4Arr,    P1_TRIALS, &stV4,    P1_TCRIT_9) != 0 ||
+        studentCi95(vInt4Arr, P1_TRIALS, &stVInt4, P1_TCRIT_9) != 0 ||
+        studentCi95(taxArr,   P1_TRIALS, &stTax,   P1_TCRIT_9) != 0) goto cleanup;
+
+    /* 5. Adversarial Tamper & Quarantine Proof: clean pre-check + 5 shard attacks + clean post-restore checks + 3 meta attacks */
+    int cleanControlsOk = 0;
     int tamperCaught = 0;
+    int gpuRefusedOnRealQuarantine = 0;
+
+    fdTamper = open(sTamper, O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (fdTamper < 0) goto cleanup;
+    if (runScanOnce(&ring, fdTamper, &metaTamper, 2, true, true, true, &dummy, &q) == 0 && q == 0) {
+        cleanControlsOk++;
+    }
+    close(fdTamper); fdTamper = -1;
+
     const off_t flipOffs[3] = { 0, (off_t)(512 * VELA_PAGE_BYTES + 4095), (off_t)(1023 * VELA_PAGE_BYTES + 2048) };
     const uint8_t flipMasks[3] = { 0x01u, 0x80u, 0x04u };
+    const uint64_t targetPages[5] = { 0, 512, 1023, 10, 200 };
 
-    for (int a = 0; a < 4; a++) {
+    for (int a = 0; a < 5; a++) {
         if (a < 3) {
             if (flipBitInFile(sTamper, flipOffs[a], flipMasks[a]) != 0) goto cleanup;
+        } else if (a == 3) {
+            if (swapPagesInFile(sTamper, 10, 11) != 0) goto cleanup;   /* intra-slot swap */
         } else {
-            if (swapPagesInFile(sTamper, 10, 11) != 0) goto cleanup;
+            if (swapPagesInFile(sTamper, 10, 200) != 0) goto cleanup;  /* cross-slot swap */
         }
 
         fdTamper = open(sTamper, O_RDONLY | O_DIRECT | O_CLOEXEC);
         if (fdTamper < 0) goto cleanup;
         uint64_t qCnt = 0;
-        double dummyRate = 0.0;
-        int sr = runScanOnce(&ring, fdTamper, &metaTamper, 2, true, true, &dummyRate, &qCnt);
+        int sr = runScanOnce(&ring, fdTamper, &metaTamper, 2, true, true, false, &dummy, &qCnt);
         close(fdTamper); fdTamper = -1;
 
-        /* Restore fixture before next attack */
+        int hit = verifyQuarantinedTarget(&ring, targetPages[a], &gpuRefusedOnRealQuarantine);
+
+        /* Restore fixture & run clean post-restore control scan */
         if (a < 3) {
             if (flipBitInFile(sTamper, flipOffs[a], flipMasks[a]) != 0) goto cleanup;
-        } else {
+        } else if (a == 3) {
             if (swapPagesInFile(sTamper, 10, 11) != 0) goto cleanup;
-        }
-        if (sr == 1 && qCnt >= 1) tamperCaught++;
-    }
-
-    /* Attack 5: Tampered .vmeta leaf byte rejected by velaMetaLoad */
-    int metaTamperCaught = 0;
-    if (flipBitInFile(mTamper, (off_t)(sizeof(VelaMetaHdr) + 64), 0x01u) == 0) {
-        VelaMeta badMeta = {0};
-        if (velaMetaLoad(mTamper, &badMeta) != 0) {
-            metaTamperCaught = 1;
         } else {
-            velaMetaDestroy(&badMeta);
+            if (swapPagesInFile(sTamper, 10, 200) != 0) goto cleanup;
         }
+
+        fdTamper = open(sTamper, O_RDONLY | O_DIRECT | O_CLOEXEC);
+        if (fdTamper < 0) goto cleanup;
+        uint64_t qClean = 99;
+        int cr = runScanOnce(&ring, fdTamper, &metaTamper, 2, true, true, true, &dummy, &qClean);
+        close(fdTamper); fdTamper = -1;
+        if (cr == 0 && qClean == 0) cleanControlsOk++;
+
+        if (sr == 1 && qCnt >= 1 && hit) tamperCaught++;
     }
 
-    /* Verify quarantined slot cannot be admitted to GPU */
-    uint32_t qSlot = 0;
-    int gpuGateOk = 0;
-    if (velaRingAcquireSlot(&ring, &qSlot) == 0) {
-        __atomic_store_n(&ring.meta[qSlot].state, (uint32_t)slotQuarantined, __ATOMIC_RELEASE);
-        if (velaRingMarkGpuInflight(&ring, qSlot, 1) != 0 &&
-            velaRingReclaimQuarantined(&ring, qSlot) == 0) {
-            gpuGateOk = 1;
-        }
+    /* 3 Metadata attacks: (1) wrong pinned root, (2) non-zero reserved byte, (3) flipped leaf byte */
+    int metaTamperCaught = 0;
+    {
+        uint8_t badRoot[VELA_HASH_BYTES];
+        memcpy(badRoot, pkTamper.rootHash, VELA_HASH_BYTES);
+        badRoot[0] ^= 0xFFu;
+        VelaMeta bm = {0};
+        if (velaMetaLoad(mTamper, badRoot, &bm) != 0) metaTamperCaught++;
+        else velaMetaDestroy(&bm);
+    }
+    if (flipBitInFile(mTamper, 84, 0x01u) == 0) { /* reserved[4] inside bytes [80..95] */
+        VelaMeta bm = {0};
+        if (velaMetaLoad(mTamper, pkTamper.rootHash, &bm) != 0) metaTamperCaught++;
+        else velaMetaDestroy(&bm);
+        (void)flipBitInFile(mTamper, 84, 0x01u);
+    }
+    if (flipBitInFile(mTamper, (off_t)(sizeof(VelaMetaHdr) + 64), 0x01u) == 0) {
+        VelaMeta bm = {0};
+        if (velaMetaLoad(mTamper, pkTamper.rootHash, &bm) != 0) metaTamperCaught++;
+        else velaMetaDestroy(&bm);
+        (void)flipBitInFile(mTamper, (off_t)(sizeof(VelaMetaHdr) + 64), 0x01u);
     }
 
-    double bestVerMiBS = stV2.mean;
-    if (stV4.mean > bestVerMiBS) bestVerMiBS = stV4.mean;
-    double overheadPct = (1.0 - (bestVerMiBS / stRaw.mean)) * 100.0;
+    /* Pre-specified pass criterion: 95% Student-t CI lower bound of 4T verified scan >= 1450 MiB/s */
+    int passAll = (cachedPreInt4 == 0 && cachedPreInt8 == 0 &&
+                   cachedPostInt4 == 0 && cachedPostInt8 == 0 &&
+                   cleanControlsOk == 6 && tamperCaught == 5 &&
+                   gpuRefusedOnRealQuarantine >= 5 && metaTamperCaught == 3 &&
+                   stV4.ciLo >= 1450.0);
 
-    int passAll = (cachedInt4 == 0 && cachedInt8 == 0 &&
-                   tamperCaught == 4 && metaTamperCaught == 1 && gpuGateOk == 1 &&
-                   bestVerMiBS >= 1450.0);
-
-    printf("\n=== Phase 1 Storage + SHA-NI RFC 9162 Verified Scan (N=%d trials, 95%% Student-t CI) ===\n", P1_TRIALS);
+    printf("\n=== Phase 1 Storage + SHA-NI RFC 9162 Verified Scan (N=%d rotated trials, 95%% Student-t CI) ===\n", P1_TRIALS);
     printf("Raw io_uring O_DIRECT (128 MiB INT8) : %.1f med / %.1f mean MiB/s (CI [%.1f, %.1f])\n",
            stRaw.median, stRaw.mean, stRaw.ciLo, stRaw.ciHi);
     printf("Verified 1T SHA-NI    (128 MiB INT8) : %.1f med / %.1f mean MiB/s (CI [%.1f, %.1f])\n",
@@ -542,13 +716,15 @@ int main(void) {
            stV4.median, stV4.mean, stV4.ciLo, stV4.ciHi);
     printf("Verified 2T SHA-NI    ( 64 MiB INT4) : %.1f med / %.1f mean MiB/s (CI [%.1f, %.1f])\n",
            stVInt4.median, stVInt4.mean, stVInt4.ciLo, stVInt4.ciHi);
-    printf("Page-cache bypass (mincore)          : INT4=%llu/%llu, INT8=%llu/%llu cached\n",
-           (unsigned long long)cachedInt4, (unsigned long long)metaInt4.hdr.nPages,
-           (unsigned long long)cachedInt8, (unsigned long long)metaInt8.hdr.nPages);
-    printf("Tamper & quarantine proof            : shard=%d/4, vmeta=%d/1, gpuGateRefuse=%d/1 | authTax=%+.2f%%\n",
-           tamperCaught, metaTamperCaught, gpuGateOk, overheadPct);
+    printf("Paired 4T auth tax vs raw            : %+.2f%% mean (95%% CI [%+.2f%%, %+.2f%%])\n",
+           stTax.mean, stTax.ciLo, stTax.ciHi);
+    printf("Page-cache bypass (mincore pre/post) : INT4=%llu/%llu, INT8=%llu/%llu cached\n",
+           (unsigned long long)cachedPreInt4, (unsigned long long)cachedPostInt4,
+           (unsigned long long)cachedPreInt8, (unsigned long long)cachedPostInt8);
+    printf("Tamper & quarantine proof            : cleanCtrl=%d/6, shard=%d/5, meta=%d/3, realGpuRefuse=%d\n",
+           cleanControlsOk, tamperCaught, metaTamperCaught, gpuRefusedOnRealQuarantine);
     printf("\n[%s] Phase 1: %s\n", passAll ? "PASS" : "FAIL",
-           passAll ? "velaRing + SHA-NI RFC 9162 verified scan >= 1450 MiB/s with 100% tamper detection"
+           passAll ? "velaRing + SHA-NI RFC 9162 verified 4T CI lower bound >= 1450 MiB/s with 100% tamper detection"
                    : "Phase 1 target not met");
 
     FILE *jf = fopen("results/phase1Storage.json", "w");
@@ -557,35 +733,45 @@ int main(void) {
         "{\n"
         "  \"phase\": \"1\",\n"
         "  \"kernel\": \"%s\",\n"
+        "  \"gov\": \"%s\",\n"
+        "  \"dpm\": \"%s\",\n"
+        "  \"design\": \"rotated_5x10_1warmup\",\n"
         "  \"trials\": %d,\n"
+        "  \"tCrit95\": %.6f,\n"
         "  \"slotKiB\": %u,\n"
         "  \"arenaMiB\": %zu,\n"
+        "  \"dioMemAlign\": %u, \"dioOffAlign\": %u,\n"
         "  \"int4Vecs\": %llu, \"int4Pages\": %llu, \"int4PackMiBS\": %.2f,\n"
         "  \"int8Vecs\": %llu, \"int8Pages\": %llu, \"int8PackMiBS\": %.2f,\n"
-        "  \"pureShaNi1TMiBS\": %.2f, \"pureShaNi2TMiBS\": %.2f, \"pureShaNi4TMiBS\": %.2f,\n"
+        "  \"pureShaNiTrials\": %d, \"pureShaNi1TMedMiBS\": %.2f, \"pureShaNi2TMedMiBS\": %.2f, \"pureShaNi4TMedMiBS\": %.2f,\n"
         "  \"rawIoUringMedMiBS\": %.2f, \"rawIoUringMeanMiBS\": %.2f, \"rawCiLo\": %.2f, \"rawCiHi\": %.2f,\n"
         "  \"ver1TMedMiBS\": %.2f, \"ver1TMeanMiBS\": %.2f, \"ver1TCiLo\": %.2f, \"ver1TCiHi\": %.2f,\n"
         "  \"ver2TMedMiBS\": %.2f, \"ver2TMeanMiBS\": %.2f, \"ver2TCiLo\": %.2f, \"ver2TCiHi\": %.2f,\n"
         "  \"ver4TMedMiBS\": %.2f, \"ver4TMeanMiBS\": %.2f, \"ver4TCiLo\": %.2f, \"ver4TCiHi\": %.2f,\n"
         "  \"verInt4_2TMedMiBS\": %.2f, \"verInt4_2TMeanMiBS\": %.2f, \"verInt4_2TCiLo\": %.2f, \"verInt4_2TCiHi\": %.2f,\n"
-        "  \"authOverheadPct\": %.2f,\n"
-        "  \"cachedPagesInt4\": %llu, \"cachedPagesInt8\": %llu,\n"
-        "  \"tamperShardCaught\": %d, \"tamperShardTotal\": 4,\n"
-        "  \"tamperMetaCaught\": %d, \"gpuGateRefuseQuarantine\": %d,\n"
+        "  \"pairedAuthTaxMeanPct\": %.2f, \"pairedAuthTaxCiLo\": %.2f, \"pairedAuthTaxCiHi\": %.2f,\n"
+        "  \"cachedPreInt4\": %llu, \"cachedPostInt4\": %llu, \"cachedPreInt8\": %llu, \"cachedPostInt8\": %llu,\n"
+        "  \"cleanControlsPassed\": %d, \"cleanControlsTotal\": 6,\n"
+        "  \"tamperShardCaught\": %d, \"tamperShardTotal\": 5,\n"
+        "  \"tamperMetaCaught\": %d, \"tamperMetaTotal\": 3,\n"
+        "  \"realGpuRefuseCount\": %d,\n"
         "  \"verdict\": \"%s\"\n"
         "}\n",
-        uts.release, P1_TRIALS, ring.slotBytes / 1024, (ring.nSlabs * ring.slabBytes) / (1024 * 1024),
+        uts.release, gov, dpm, P1_TRIALS, P1_TCRIT_9,
+        ring.slotBytes / 1024, (ring.nSlabs * ring.slabBytes) / (1024 * 1024),
+        dioMemAlign, dioOffAlign,
         (unsigned long long)pkInt4.nVecs, (unsigned long long)pkInt4.nPages, pkInt4.packMiBS,
         (unsigned long long)pkInt8.nVecs, (unsigned long long)pkInt8.nPages, pkInt8.packMiBS,
-        pureSha1T, pureSha2T, pureSha4T,
+        P1_SHA_TRIALS, stSha1.median, stSha2.median, stSha4.median,
         stRaw.median, stRaw.mean, stRaw.ciLo, stRaw.ciHi,
         stV1.median, stV1.mean, stV1.ciLo, stV1.ciHi,
         stV2.median, stV2.mean, stV2.ciLo, stV2.ciHi,
         stV4.median, stV4.mean, stV4.ciLo, stV4.ciHi,
         stVInt4.median, stVInt4.mean, stVInt4.ciLo, stVInt4.ciHi,
-        overheadPct,
-        (unsigned long long)cachedInt4, (unsigned long long)cachedInt8,
-        tamperCaught, metaTamperCaught, gpuGateOk,
+        stTax.mean, stTax.ciLo, stTax.ciHi,
+        (unsigned long long)cachedPreInt4, (unsigned long long)cachedPostInt4,
+        (unsigned long long)cachedPreInt8, (unsigned long long)cachedPostInt8,
+        cleanControlsOk, tamperCaught, metaTamperCaught, gpuRefusedOnRealQuarantine,
         passAll ? "PASS" : "FAIL");
     if (wr < 0 || fclose(jf) != 0) goto cleanup;
     rcExit = passAll ? 0 : 1;

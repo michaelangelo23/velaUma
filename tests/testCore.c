@@ -252,6 +252,22 @@ static int testShaNiNist(void) {
     memcpy(flat + 9, pg, VELA_PAGE_BYTES);
     sha256Scalar(flat, sizeof(flat), lRef);
     if (!sha256Equal(l0, lRef)) return -1;
+
+    /* Systematic SHA-256 block-padding boundary differential test (streaming SHA-NI vs scalar). */
+    const size_t lens[] = { 0, 1, 54, 55, 56, 57, 63, 64, 65, 119, 120, 128, 129, 256 };
+    uint8_t msg[256];
+    for (int i = 0; i < 256; i++) msg[i] = (uint8_t)((i * 73 + 19) & 0xFF);
+    for (size_t k = 0; k < sizeof(lens) / sizeof(lens[0]); k++) {
+        size_t n = lens[k];
+        uint8_t hSc[32], hHw[32], hStr[32];
+        sha256Scalar(msg, n, hSc);
+        sha256Hash(msg, n, hHw);
+        Sha256Ctx st;
+        sha256Init(&st, true);
+        for (size_t j = 0; j < n; j++) sha256Update(&st, msg + j, 1);
+        if (sha256Final(&st, hStr) != 0) return -1;
+        if (!sha256Equal(hSc, hHw) || !sha256Equal(hSc, hStr)) return -1;
+    }
     return 0;
 }
 
@@ -273,17 +289,17 @@ static int testMerkleRfc9162(void) {
         for (uint64_t m = 0; m < n; m++) {
             MerkleProof pr;
             if (merkleExtractProof(&t, m, &pr) != 0) { merkleDestroy(&t); return -1; }
-            if (!merkleVerifyProof(leaves[m], &pr, t.root)) { merkleDestroy(&t); return -1; }
+            if (!merkleVerifyProof(leaves[m], m, n, &pr, t.root)) { merkleDestroy(&t); return -1; }
             /* Tampered leaf must fail */
             uint8_t badLeaf[VELA_HASH_BYTES];
             memcpy(badLeaf, leaves[m], VELA_HASH_BYTES);
             badLeaf[0] ^= 0x01u;
-            if (merkleVerifyProof(badLeaf, &pr, t.root)) { merkleDestroy(&t); return -1; }
+            if (merkleVerifyProof(badLeaf, m, n, &pr, t.root)) { merkleDestroy(&t); return -1; }
             /* Wrong leafIdx must fail when n > 1 */
             if (n > 1) {
                 MerkleProof badPr = pr;
                 badPr.leafIdx = (m + 1) % n;
-                if (merkleVerifyProof(leaves[m], &badPr, t.root)) { merkleDestroy(&t); return -1; }
+                if (merkleVerifyProof(leaves[m], (m + 1) % n, n, &badPr, t.root) || merkleVerifyProof(leaves[m], m, n + 1, &pr, t.root)) { merkleDestroy(&t); return -1; }
             }
         }
         merkleDestroy(&t);
@@ -310,7 +326,9 @@ static int testFormatRoundTrip(void) {
     if (pst.nPages != 3 || pst.shardBytes != 3 * VELA_PAGE_BYTES) { unlink(sp); unlink(mp); return -1; }
 
     VelaMeta meta = {0};
-    if (velaMetaLoad(mp, &meta) != 0 || velaShardCheckSize(sp, &meta) != 0) {
+    uint8_t badRoot[32]; memcpy(badRoot, pst.rootHash, 32); badRoot[0] ^= 1u;
+    if (velaMetaLoad(mp, badRoot, &meta) == 0) { velaMetaDestroy(&meta); unlink(sp); unlink(mp); return -1; }
+    if (velaMetaLoad(mp, pst.rootHash, &meta) != 0 || velaShardCheckSize(sp, &meta) != 0) {
         unlink(sp); unlink(mp); return -1;
     }
     if (!sha256Equal(meta.hdr.rootHash, pst.rootHash)) {
@@ -336,7 +354,7 @@ static int testVelaRingLifecycle(void) {
 
     if (velaPackGenerate(pre, VELA_FMT_INT4, 1024, 777, NULL) != 0) { vkCtxDestroy(&ctx); return -1; }
     VelaMeta meta = {0};
-    if (velaMetaLoad(mp, &meta) != 0) { unlink(sp); unlink(mp); vkCtxDestroy(&ctx); return -1; }
+    if (velaMetaLoad(mp, NULL, &meta) != 0) { unlink(sp); unlink(mp); vkCtxDestroy(&ctx); return -1; }
 
     VelaRingCfg cfg = {
         .nSlabs = 2, .slabBytes = 4 * 1024 * 1024, .pagesPerSlot = 4, .queueDepth = 16,
@@ -357,7 +375,7 @@ static int testVelaRingLifecycle(void) {
     uint32_t slot = 0;
     if (velaRingAcquireSlot(&ring, &slot) != 0 ||
         velaRingPrepRead(&ring, slot, fd, 0, 4) != 0 ||
-        velaRingSubmit(&ring) != 0) {
+        velaRingSubmitAll(&ring, 1) != 0) {
         close(fd); velaRingDestroy(&ctx, &ring); velaMetaDestroy(&meta);
         unlink(sp); unlink(mp); vkCtxDestroy(&ctx); return -1;
     }
@@ -378,7 +396,8 @@ static int testVelaRingLifecycle(void) {
     /* Verify slot -> admit -> release. */
     if (velaRingVerifySlot(&ring, slot, &meta.tree, meta.hdr.rootHash, true) != 0 ||
         velaRingMarkGpuInflight(&ring, slot, 42) != 0 ||
-        velaRingReleaseSlot(&ring, slot) != 0) {
+        velaRingReleaseSlot(&ring, slot, 41) == 0 ||
+        velaRingReleaseSlot(&ring, slot, 42) != 0) {
         close(fd); velaRingDestroy(&ctx, &ring); velaMetaDestroy(&meta);
         unlink(sp); unlink(mp); vkCtxDestroy(&ctx); return -1;
     }
@@ -386,7 +405,7 @@ static int testVelaRingLifecycle(void) {
     /* Tamper in-slot memory before verify -> must quarantine and block GPU admission. */
     if (velaRingAcquireSlot(&ring, &slot) != 0 ||
         velaRingPrepRead(&ring, slot, fd, 4, 4) != 0 ||
-        velaRingSubmit(&ring) != 0 ||
+        velaRingSubmitAll(&ring, 1) != 0 ||
         velaRingReapOne(&ring, &outSlot, &ok) != 0 || !ok) {
         close(fd); velaRingDestroy(&ctx, &ring); velaMetaDestroy(&meta);
         unlink(sp); unlink(mp); vkCtxDestroy(&ctx); return -1;

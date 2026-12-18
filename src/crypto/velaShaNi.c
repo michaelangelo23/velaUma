@@ -110,14 +110,12 @@ static void compressBlocksShaNi(uint32_t state[8], const uint8_t *blk, size_t nB
         __m128i abefSave = state0;
         __m128i cdghSave = state1;
 
-        /* Rounds 0-3 */
         __m128i msg0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(blk + 0)), shufMask);
         __m128i msg  = _mm_add_epi32(msg0, _mm_loadu_si128((const __m128i *)&SHA256_K[0]));
         state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
         msg    = _mm_shuffle_epi32(msg, 0x0E);
         state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
 
-        /* Rounds 4-7 */
         __m128i msg1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(blk + 16)), shufMask);
         msg    = _mm_add_epi32(msg1, _mm_loadu_si128((const __m128i *)&SHA256_K[4]));
         state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
@@ -125,7 +123,6 @@ static void compressBlocksShaNi(uint32_t state[8], const uint8_t *blk, size_t nB
         state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
         msg0   = _mm_sha256msg1_epu32(msg0, msg1);
 
-        /* Rounds 8-11 */
         __m128i msg2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(blk + 32)), shufMask);
         msg    = _mm_add_epi32(msg2, _mm_loadu_si128((const __m128i *)&SHA256_K[8]));
         state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
@@ -133,7 +130,6 @@ static void compressBlocksShaNi(uint32_t state[8], const uint8_t *blk, size_t nB
         state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
         msg1   = _mm_sha256msg1_epu32(msg1, msg2);
 
-        /* Rounds 12-15 */
         __m128i msg3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(blk + 48)), shufMask);
         msg    = _mm_add_epi32(msg3, _mm_loadu_si128((const __m128i *)&SHA256_K[12]));
         state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
@@ -166,7 +162,6 @@ static void compressBlocksShaNi(uint32_t state[8], const uint8_t *blk, size_t nB
         SHANI_STEP(msg0, msg1, msg2, msg3, 48);
 #undef SHANI_STEP
 
-        /* Rounds 52-55 */
         msg    = _mm_add_epi32(msg1, _mm_loadu_si128((const __m128i *)&SHA256_K[52]));
         state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
         tmp    = _mm_alignr_epi8(msg1, msg0, 4);
@@ -175,7 +170,6 @@ static void compressBlocksShaNi(uint32_t state[8], const uint8_t *blk, size_t nB
         msg    = _mm_shuffle_epi32(msg, 0x0E);
         state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
 
-        /* Rounds 56-59 */
         msg    = _mm_add_epi32(msg2, _mm_loadu_si128((const __m128i *)&SHA256_K[56]));
         state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
         tmp    = _mm_alignr_epi8(msg2, msg1, 4);
@@ -184,7 +178,6 @@ static void compressBlocksShaNi(uint32_t state[8], const uint8_t *blk, size_t nB
         msg    = _mm_shuffle_epi32(msg, 0x0E);
         state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
 
-        /* Rounds 60-63 */
         msg    = _mm_add_epi32(msg3, _mm_loadu_si128((const __m128i *)&SHA256_K[60]));
         state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
         msg    = _mm_shuffle_epi32(msg, 0x0E);
@@ -220,9 +213,15 @@ void sha256Init(Sha256Ctx *ctx, bool allowHw) {
     ctx->totalBytes = 0;
     ctx->bufLen = 0;
     ctx->useHw = allowHw && sha256HasHw();
+    ctx->overflow = false;
 }
 
 void sha256Update(Sha256Ctx *ctx, const void *data, size_t len) {
+    const uint64_t maxBytes = (UINT64_MAX >> 3);
+    if (ctx->overflow || (uint64_t)len > maxBytes - ctx->totalBytes) {
+        ctx->overflow = true;
+        return;
+    }
     const uint8_t *p = (const uint8_t *)data;
     ctx->totalBytes += (uint64_t)len;
 
@@ -253,7 +252,11 @@ void sha256Update(Sha256Ctx *ctx, const void *data, size_t len) {
     }
 }
 
-void sha256Final(Sha256Ctx *ctx, uint8_t out[VELA_HASH_BYTES]) {
+int sha256Final(Sha256Ctx *ctx, uint8_t out[VELA_HASH_BYTES]) {
+    if (ctx->overflow) {
+        memset(out, 0, VELA_HASH_BYTES);
+        return -1;
+    }
     uint64_t bits = ctx->totalBytes * 8ULL;
     ctx->buf[ctx->bufLen++] = 0x80u;
     if (ctx->bufLen > 56u) {
@@ -267,6 +270,7 @@ void sha256Final(Sha256Ctx *ctx, uint8_t out[VELA_HASH_BYTES]) {
     compressBlocks(ctx, ctx->state, ctx->buf, 1);
 
     for (int i = 0; i < 8; i++) storeBe32(out + i * 4, ctx->state[i]);
+    return 0;
 }
 
 void sha256Scalar(const void *data, size_t len, uint8_t out[VELA_HASH_BYTES]) {
@@ -311,12 +315,10 @@ void merkleNodeHash(const uint8_t left[VELA_HASH_BYTES], const uint8_t right[VEL
 }
 
 static inline uint64_t largestPow2Less(uint64_t n) {
-    /* Valid for n >= 2. */
     uint32_t bit = 63u - (uint32_t)__builtin_clzll(n - 1ULL);
     return 1ULL << bit;
 }
 
-/* Compute exact RFC 9162 MTH(D[lo..hi)) from prebuilt perfect-subtree levels. */
 static void merkleSubtreeHash(const MerkleTree *tree, uint64_t lo, uint64_t hi,
                               uint8_t out[VELA_HASH_BYTES]) {
     uint64_t len = hi - lo;
@@ -326,7 +328,6 @@ static void merkleSubtreeHash(const MerkleTree *tree, uint64_t lo, uint64_t hi,
         return;
     }
 
-    /* Decompose [lo, hi) into RFC 9162 aligned left chunks; fold right-to-left. */
     uint8_t peaks[VELA_MAX_MERKLE_DEPTH][VELA_HASH_BYTES];
     uint32_t nPeaks = 0;
     uint64_t cur = lo;
@@ -350,13 +351,17 @@ static void merkleSubtreeHash(const MerkleTree *tree, uint64_t lo, uint64_t hi,
 }
 
 int merkleBuild(const uint8_t (*leaves)[VELA_HASH_BYTES], uint64_t nPages, MerkleTree *out) {
-    if (!leaves || !out || nPages == 0) return -1;
+    if (!leaves || !out || nPages == 0 || nPages > VELA_MAX_MERKLE_PAGES) return -1;
     memset(out, 0, sizeof(*out));
     out->nPages = nPages;
 
     uint64_t cnt = nPages;
     uint32_t lvl = 0;
     while (cnt > 0 && lvl < VELA_MAX_MERKLE_DEPTH) {
+        if (cnt > (uint64_t)SIZE_MAX / VELA_HASH_BYTES) {
+            merkleDestroy(out);
+            return -1;
+        }
         out->levels[lvl] = malloc((size_t)cnt * VELA_HASH_BYTES);
         if (!out->levels[lvl]) {
             merkleDestroy(out);
@@ -417,21 +422,22 @@ int merkleExtractProof(const MerkleTree *tree, uint64_t leafIdx, MerkleProof *ou
     return 0;
 }
 
-bool merkleVerifyProof(const uint8_t leafHash[VELA_HASH_BYTES], const MerkleProof *proof,
+bool merkleVerifyProof(const uint8_t leafHash[VELA_HASH_BYTES], uint64_t expectedIdx,
+                       uint64_t expectedNPages, const MerkleProof *proof,
                        const uint8_t expectedRoot[VELA_HASH_BYTES]) {
-    if (!leafHash || !proof || !expectedRoot || proof->nPages == 0 ||
-        proof->leafIdx >= proof->nPages || proof->len > VELA_MAX_MERKLE_DEPTH) {
+    if (!leafHash || !proof || !expectedRoot || expectedNPages == 0 ||
+        expectedIdx >= expectedNPages || proof->leafIdx != expectedIdx ||
+        proof->nPages != expectedNPages || proof->len > VELA_MAX_MERKLE_DEPTH) {
         return false;
     }
 
-    /* Derive exact sibling side bits solely from trusted (leafIdx, nPages). */
     uint8_t rightSib[VELA_MAX_MERKLE_DEPTH];
     uint32_t depth = 0;
-    uint64_t lo = 0, hi = proof->nPages;
+    uint64_t lo = 0, hi = expectedNPages;
     while (hi - lo > 1ULL) {
         if (depth >= VELA_MAX_MERKLE_DEPTH) return false;
         uint64_t k = largestPow2Less(hi - lo);
-        if (proof->leafIdx < lo + k) {
+        if (expectedIdx < lo + k) {
             rightSib[depth++] = 1u;
             hi = lo + k;
         } else {

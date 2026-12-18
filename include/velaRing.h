@@ -5,6 +5,7 @@
 #include "velaShaNi.h"
 #include "velaTypes.h"
 #include <liburing.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -19,24 +20,27 @@ typedef struct {
 } VelaRingCfg;
 
 typedef struct {
-    DmaArena       slabs[VELA_MAX_SLABS];
-    uint32_t       nSlabs;
-    size_t         slabBytes;
-    uint32_t       pagesPerSlot;
-    uint32_t       slotBytes;
-    uint32_t       slotsPerSlab;
-    uint32_t       nSlots;
-    SlotMeta      *meta;
+    DmaArena        slabs[VELA_MAX_SLABS];
+    pthread_mutex_t syncMu[VELA_MAX_SLABS];
+    uint32_t        syncReadRefs[VELA_MAX_SLABS];
+    bool            syncMuInit[VELA_MAX_SLABS];
+    uint32_t        nSlabs;
+    size_t          slabBytes;
+    uint32_t        pagesPerSlot;
+    uint32_t        slotBytes;
+    uint32_t        slotsPerSlab;
+    uint32_t        nSlots;
+    SlotMeta       *meta;
     struct io_uring ring;
-    bool           ringInit;
-    bool           bufsReg;
-    bool           initialized;
-    uint32_t       nextHint;
-    uint64_t       ioBytesRead;
-    uint64_t       verifiedPages;
-    uint64_t       ioFailCnt;
-    uint64_t       verifyFailCnt;
-    uint64_t       quarantineCnt;
+    bool            ringInit;
+    bool            bufsReg;
+    bool            initialized;
+    uint32_t        nextHint;
+    uint64_t        ioBytesRead;
+    uint64_t        verifiedPages;
+    uint64_t        ioFailCnt;
+    uint64_t        verifyFailCnt;
+    uint64_t        quarantineCnt;
 } VelaRing;
 
 #define VELA_RING_INIT { .slabs = { DMA_ARENA_INIT, DMA_ARENA_INIT } }
@@ -44,14 +48,13 @@ typedef struct {
 int  velaRingInit(const VkCtx *ctx, const VelaRingCfg *cfg, VelaRing *out);
 void velaRingDestroy(const VkCtx *ctx, VelaRing *r);
 
-/* Slot pointer helper (returns host WB memfd pointer for slotIdx). */
 uint8_t *velaRingSlotPtr(const VelaRing *r, uint32_t slotIdx);
 
 /* State machine transitions:
    FREE -> IO_INFLIGHT -> VERIFYING -> GPU_READY -> GPU_INFLIGHT -> FREE (or QUARANTINED). */
 int velaRingAcquireSlot(VelaRing *r, uint32_t *outSlot);
 int velaRingPrepRead(VelaRing *r, uint32_t slotIdx, int shardFd, uint64_t startPage, uint32_t nPages);
-int velaRingSubmit(VelaRing *r);
+int velaRingSubmitAll(VelaRing *r, uint32_t expectedSqes);
 int velaRingReapOne(VelaRing *r, uint32_t *outSlot, int *outOk);
 
 /* Verify all nPages in slotIdx against RFC 9162 Merkle tree + rootHash using SHA-NI. */
@@ -60,7 +63,14 @@ int velaRingVerifySlot(VelaRing *r, uint32_t slotIdx, const MerkleTree *tree,
 
 /* Enforce proof-gated GPU admission: refuses unverified or quarantined slots. */
 int velaRingMarkGpuInflight(VelaRing *r, uint32_t slotIdx, uint64_t tlTarget);
-int velaRingReleaseSlot(VelaRing *r, uint32_t slotIdx);
+
+/* Release verified slot back to FREE (requires tlCompleted >= tlTarget when GPU_INFLIGHT). */
+int velaRingReleaseSlot(VelaRing *r, uint32_t slotIdx, uint64_t tlCompleted);
+
+/* Release an unverified VERIFYING slot directly to FREE (raw I/O benchmark path; never sets verified). */
+int velaRingReleaseUnverified(VelaRing *r, uint32_t slotIdx);
+
+/* Reclaim a QUARANTINED slot after all outstanding CQEs/fences have drained. */
 int velaRingReclaimQuarantined(VelaRing *r, uint32_t slotIdx);
 
 #endif
