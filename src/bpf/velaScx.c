@@ -31,6 +31,18 @@ static void resetScx(VelaScx *s) {
     s->favMapFd   = -1;
 }
 
+static void clearFavoredMap(int favMapFd) {
+    if (favMapFd < 0) return;
+    uint32_t key = 0, nextKey = 0;
+    bool hasKey = (bpf_map_get_next_key(favMapFd, NULL, &key) == 0);
+    while (hasKey) {
+        bool hasNext = (bpf_map_get_next_key(favMapFd, &key, &nextKey) == 0);
+        (void)bpf_map_delete_elem(favMapFd, &key);
+        key = nextKey;
+        hasKey = hasNext;
+    }
+}
+
 int velaScxInit(const char *bpfObjPath, uint64_t hogThreshMissPerMs, VelaScx *out) {
     if (!out) return -1;
     resetScx(out);
@@ -120,7 +132,7 @@ int velaScxInit(const char *bpfObjPath, uint64_t hogThreshMissPerMs, VelaScx *ou
     for (int cpu = 0; cpu < nCpus; cpu++) {
         out->lkPmu[cpu] = bpf_program__attach_perf_event(prPmu, out->pmuFds[cpu]);
         if (!out->lkPmu[cpu]) { velaScxDestroy(out); return -1; }
-        out->pmuFds[cpu] = -1; /* libbpf link owns & closes perf FD */
+        out->pmuFds[cpu] = -1;
     }
     return 0;
 }
@@ -167,7 +179,11 @@ int velaScxEnable(VelaScx *s, bool blanketMode) {
     if (bpf_map_update_elem(s->cfgMapFd, &zeroKey, &cfg, BPF_ANY) != 0) return -1;
 
     s->lkScx = bpf_map__attach_struct_ops(s->scxMap);
-    if (!s->lkScx) return -1;
+    if (!s->lkScx) {
+        cfg.enableThrottle = 0;
+        (void)bpf_map_update_elem(s->cfgMapFd, &zeroKey, &cfg, BPF_ANY);
+        return -1;
+    }
 
     char st[32] = "", ops[64] = "";
     if (readStrFile("/sys/kernel/sched_ext/state", st, sizeof(st)) != 0 ||
@@ -175,6 +191,8 @@ int velaScxEnable(VelaScx *s, bool blanketMode) {
         strcmp(st, "enabled") != 0 || strcmp(ops, "scxVela") != 0) {
         bpf_link__destroy(s->lkScx);
         s->lkScx = NULL;
+        cfg.enableThrottle = 0;
+        (void)bpf_map_update_elem(s->cfgMapFd, &zeroKey, &cfg, BPF_ANY);
         return -1;
     }
     s->scxActive = true;
@@ -194,6 +212,15 @@ int velaScxDisable(VelaScx *s, VelaStats *outStats) {
     s->lkScx = NULL;
     s->scxActive = false;
 
+    uint32_t zeroKey = 0;
+    VelaConfig cfg = {0};
+    if (bpf_map_lookup_elem(s->cfgMapFd, &zeroKey, &cfg) == 0) {
+        cfg.enableThrottle = 0;
+        cfg.blanketMode = 0;
+        (void)bpf_map_update_elem(s->cfgMapFd, &zeroKey, &cfg, BPF_ANY);
+    }
+    clearFavoredMap(s->favMapFd);
+
     char st[32] = "";
     if (readStrFile("/sys/kernel/sched_ext/state", st, sizeof(st)) != 0 ||
         strcmp(st, "disabled") != 0) {
@@ -210,6 +237,7 @@ void velaScxDestroy(VelaScx *s) {
     if (!s) return;
     if (!s->initialized) { resetScx(s); return; }
     if (s->lkScx)    bpf_link__destroy(s->lkScx);
+    clearFavoredMap(s->favMapFd);
     for (int i = 0; i < VELA_MAX_CPUS; i++) if (s->lkPmu[i]) bpf_link__destroy(s->lkPmu[i]);
     if (s->lkSwitch) bpf_link__destroy(s->lkSwitch);
     if (s->lkUring)  bpf_link__destroy(s->lkUring);

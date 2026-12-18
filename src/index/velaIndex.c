@@ -2,6 +2,7 @@
 #include "velaIndex.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,11 +51,14 @@ int velaIndexBuildFromShard(const char *shardPath, const VelaMeta *meta,
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
     if (!shardPath || !meta || meta->hdr.nPages == 0 ||
+        meta->hdr.nPages > VELA_MAX_MERKLE_PAGES ||
+        meta->hdr.nPages > (uint64_t)UINT32_MAX ||
         nBuckets == 0 || nBuckets > VELA_INDEX_MAX_BUCKETS) {
         return -1;
     }
 
     uint64_t nPages = meta->hdr.nPages;
+    if (nPages > (uint64_t)SIZE_MAX / (VELA_VEC_DIM * sizeof(float))) return -1;
     if (nBuckets > nPages) nBuckets = (uint32_t)nPages;
 
     int fd = open(shardPath, O_RDONLY | O_CLOEXEC);
@@ -105,7 +109,6 @@ int velaIndexBuildFromShard(const char *shardPath, const VelaMeta *meta,
         return -1;
     }
 
-    /* Pick nBuckets evenly spaced unit-normalized seed centroids across the shard. */
     for (uint32_t b = 0; b < nBuckets; b++) {
         uint64_t pIdx = (b * nPages) / (uint64_t)nBuckets;
         float *dst = seeds + (size_t)b * VELA_VEC_DIM;
@@ -117,7 +120,6 @@ int velaIndexBuildFromShard(const char *shardPath, const VelaMeta *meta,
         }
     }
 
-    /* Assign each page to nearest seed centroid (inner product) and accumulate true bucket means. */
     for (uint64_t p = 0; p < nPages; p++) {
         const float *pm = pageMeans + p * VELA_VEC_DIM;
         uint32_t bestB = 0;
@@ -199,25 +201,37 @@ static int cmpU64Asc(const void *a, const void *b) {
 int velaIndexSelectPages(const VelaIndex *idx, const uint8_t *queryVec, uint32_t nProbe,
                          uint64_t *outPages, uint32_t maxPages, uint32_t *outCount) {
     if (!idx || !idx->centroids || !idx->bucketOff || !idx->pageIds ||
+        idx->nBuckets == 0 || idx->nBuckets > VELA_INDEX_MAX_BUCKETS ||
+        idx->nPages == 0 || idx->bucketOff[idx->nBuckets] != (uint32_t)idx->nPages ||
         !queryVec || !outPages || !outCount || nProbe == 0 || maxPages == 0) {
         return -1;
     }
-    if (nProbe > idx->nBuckets) nProbe = idx->nBuckets;
 
     float qf[VELA_VEC_DIM];
     decodeVecFloat(idx->fmt, queryVec, qf);
 
+    /* Score ONLY non-empty buckets so empty buckets never displace populated negative-score buckets. */
     BucketScore scores[VELA_INDEX_MAX_BUCKETS];
+    uint32_t nPop = 0;
     for (uint32_t b = 0; b < idx->nBuckets; b++) {
-        scores[b].bucket = b;
-        scores[b].score  = dotF32(qf, idx->centroids + (size_t)b * VELA_VEC_DIM);
+        uint32_t s = idx->bucketOff[b], e = idx->bucketOff[b + 1u];
+        if (s > e || e > (uint32_t)idx->nPages) return -1;
+        if (s == e) continue;
+        scores[nPop].bucket = b;
+        scores[nPop].score  = dotF32(qf, idx->centroids + (size_t)b * VELA_VEC_DIM);
+        nPop++;
     }
-    qsort(scores, idx->nBuckets, sizeof(BucketScore), cmpBucketDesc);
+    if (nPop == 0) return -1;
+    if (nProbe > nPop) nProbe = nPop;
+
+    qsort(scores, nPop, sizeof(BucketScore), cmpBucketDesc);
 
     uint32_t cnt = 0;
-    for (uint32_t i = 0; i < nProbe && cnt < maxPages; i++) {
+    for (uint32_t i = 0; i < nProbe; i++) {
         uint32_t b = scores[i].bucket;
-        for (uint32_t pos = idx->bucketOff[b]; pos < idx->bucketOff[b + 1u] && cnt < maxPages; pos++) {
+        uint32_t len = idx->bucketOff[b + 1u] - idx->bucketOff[b];
+        if (len > maxPages - cnt) return -ERANGE; /* refuse silent truncation */
+        for (uint32_t pos = idx->bucketOff[b]; pos < idx->bucketOff[b + 1u]; pos++) {
             outPages[cnt++] = idx->pageIds[pos];
         }
     }

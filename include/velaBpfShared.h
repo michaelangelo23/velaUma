@@ -22,6 +22,8 @@ enum {
 
 enum {
     VELA_DSQ_HOG  = 1,
+    VELA_DSQ_FAST = 2,
+    VELA_DSQ_NORM = 3,
     VELA_MAX_CPUS = 8
 };
 
