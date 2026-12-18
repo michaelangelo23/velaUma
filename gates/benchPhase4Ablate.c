@@ -474,7 +474,7 @@ int main(void) {
     VelaProofReport prfRep = {0};
     int ivfReplayOk = (velaProofVerifyOffline(P4_PROOF_F, pk.anchorHash, queries, VELA_BYTES_VEC_INT4, P4_TOPK, &prfRep) == 0) ? 1 : 0;
     printf("[PASS] Coarse IVF (%u buckets, %.1f KiB RAM, build %.1f ms, select %.3f ms -> %u pages) -> Vega 3 -> Offline Replay=%d/1 (%.2f ms)\n",
-           ivf.nBuckets, (double)ivf.ramBytes / 1024.0, ivfBuildMs, ivfSelectMs, nSelPages, ivfReplayOk, prfRep.elapsedMs);
+           ivf.hdr.nBuckets, (double)ivf.ramBytes / 1024.0, ivfBuildMs, ivfSelectMs, nSelPages, ivfReplayOk, prfRep.elapsedMs);
 
     if (velaPipeScanRerank(&vk, &ring, fdDir, &meta, queries, P4_QUERIES, P4_TOPK, 4, true, gold, NULL) != 0) goto cleanup;
 
@@ -744,7 +744,7 @@ int main(void) {
         "}\n",
         uts.release, topo, raplName, gov, dpm, P4_ROUNDS, P4_TCRIT_9, P4_INT4_VECS, P4_QUERIES, P4_TOPK,
         (unsigned long long)calibHot, (unsigned long long)calibHog, (unsigned long long)hogThresh,
-        ivf.nBuckets, (double)ivf.ramBytes / 1024.0, ivfBuildMs, ivfSelectMs, nSelPages, ivfReplayOk, prfRep.elapsedMs,
+        ivf.hdr.nBuckets, (double)ivf.ramBytes / 1024.0, ivfBuildMs, ivfSelectMs, nSelPages, ivfReplayOk, prfRep.elapsedMs,
         sum[0].meanMs, sum[0].ciLo, sum[0].ciHi, sum[0].p50Ms, sum[0].p95Ms, sum[0].maxMs, sum[0].qps, sum[0].mjPerQuery, sum[0].hotMops, sum[0].hogGbS,
         sum[1].meanMs, sum[1].ciLo, sum[1].ciHi, sum[1].p50Ms, sum[1].p95Ms, sum[1].maxMs, sum[1].qps, sum[1].mjPerQuery, sum[1].hotMops, sum[1].hogGbS,
         sum[2].meanMs, sum[2].ciLo, sum[2].ciHi, sum[2].p50Ms, sum[2].p95Ms, sum[2].maxMs, sum[2].qps, sum[2].mjPerQuery, sum[2].hotMops, sum[2].hogGbS,

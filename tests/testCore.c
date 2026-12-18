@@ -9,6 +9,7 @@
 #include "velaTopK.h"
 #include "velaVk.h"
 #include "velaPipe.h"
+#include "velaDocs.h"
 #include "velaIndex.h"
 #include <fcntl.h>
 #include <stdlib.h>
@@ -571,7 +572,7 @@ static int testVelaIndexCoarse(void) {
     if (velaPackGenerate(pre, VELA_FMT_INT4, 4096, 555, &pst) != 0 ||
         velaMetaLoad(mp, pst.anchorHash, &meta) != 0) goto out;
     if (velaIndexBuildFromShard(sp, &meta, 16, &idx) != 0) goto out;
-    if (idx.nBuckets != 16 || idx.nPages != meta.hdr.nPages || idx.ramBytes == 0) goto out;
+    if (idx.hdr.nBuckets != 16 || idx.hdr.nPages != meta.hdr.nPages || idx.ramBytes == 0) goto out;
 
     uint8_t q[VELA_BYTES_VEC_INT4];
     for (int i = 0; i < VELA_BYTES_VEC_INT4; i++) q[i] = (uint8_t)(i * 11 + 3);
@@ -727,6 +728,155 @@ out768:
     return rc;
 }
 
+
+static int testV2BClusterIvfDocsAndFullProof(void) {
+    const char *pre = "test2bClust";
+    char sp[64], mp[64], ip[64], dp[64], prf[64];
+    snprintf(sp,  sizeof(sp),  "%s.vshard", pre);
+    snprintf(mp,  sizeof(mp),  "%s.vmeta",  pre);
+    snprintf(ip,  sizeof(ip),  "%s.vidx",   pre);
+    snprintf(dp,  sizeof(dp),  "%s.vdocs",  pre);
+    snprintf(prf, sizeof(prf), "%s.vprf",   pre);
+
+    const uint32_t dim = 768;
+    const uint32_t nClustersTrue = 8;
+    const uint32_t nVecs = 320; /* 40 vectors per cluster, 32 INT4 pages */
+
+    /* Synthesize 8 distinct cluster centers in 768-d unit sphere + small perturbations. */
+    float *vecs = malloc((size_t)nVecs * dim * sizeof(float));
+    if (!vecs) return -1;
+    VelaDocsBuilder db;
+    velaDocsBuilderInit(&db);
+    uint32_t fIds[8];
+    for (uint32_t c = 0; c < nClustersTrue; c++) {
+        char fn[32];
+        snprintf(fn, sizeof(fn), "cluster_%u.c", c);
+        if (velaDocsBuilderAddFile(&db, fn, &fIds[c]) != 0) {
+            velaDocsBuilderDestroy(&db); free(vecs); return -1;
+        }
+    }
+    for (uint32_t i = 0; i < nVecs; i++) {
+        uint32_t c = i % nClustersTrue;
+        float *v = vecs + (size_t)i * dim;
+        double n2 = 0.0;
+        for (uint32_t d = 0; d < dim; d++) {
+            float base = (((d / 16u) % nClustersTrue) == c) ? 1.0f : -0.15f;
+            float jit  = (float)(((i * 37u + d * 13u) % 21u) - 10) * 0.005f;
+            v[d] = base + jit;
+            n2 += (double)v[d] * (double)v[d];
+        }
+        float inv = (float)(1.0 / sqrt(n2));
+        for (uint32_t d = 0; d < dim; d++) v[d] *= inv;
+        char sn[48];
+        snprintf(sn, sizeof(sn), "chunk %u in cluster %u", i, c);
+        if (velaDocsBuilderAddChunk(&db, fIds[c], i + 1u, i + 10u, sn) != 0) {
+            velaDocsBuilderDestroy(&db); free(vecs); return -1;
+        }
+    }
+
+    uint8_t docsHash[VELA_HASH_BYTES];
+    if (velaDocsBuilderWrite(&db, dp, docsHash) != 0) {
+        velaDocsBuilderDestroy(&db); free(vecs); return -1;
+    }
+    velaDocsBuilderDestroy(&db);
+
+    VelaPackStats pst = {0};
+    VelaMeta meta = {0};
+    VelaIndex idx = {0};
+    VelaDocs docs = {0};
+    VkCtx ctx = {0};
+    VelaRing ring = VELA_RING_INIT;
+    VelaVkEngine vk = {0};
+    VelaTopK gpuTk = {0}, cpuTk = {0};
+    int fd = -1, rc = -1;
+
+    if (velaIndexPackClusteredF32(pre, VELA_FMT_INT4, dim, vecs, nVecs, 0.0f,
+                                  8, 12, docsHash, NULL, &pst) != 0) goto out2b;
+    if (velaMetaLoad(mp, pst.anchorHash, &meta) != 0 ||
+        velaIndexLoad(ip, &meta, &idx) != 0 ||
+        velaDocsLoad(dp, meta.hdr.docsHash, &docs) != 0) goto out2b;
+
+    /* Query identical to vector 3 (cluster 3); quantized query must retrieve cluster 3 top-1! */
+    uint8_t q4[384];
+    velaQuantizeF32ToInt4(vecs + 3u * dim, dim, meta.hdr.scale, q4);
+
+    uint64_t candPages[64];
+    uint32_t nCand = 0;
+    if (velaIndexSelectPages(&idx, q4, 2, candPages, 64, &nCand) != 0 || nCand == 0) goto out2b;
+
+    if (velaVkInitDevice(&ctx) != 0) goto out2b;
+    VelaRingCfg rcfg = {
+        .nSlabs = 1, .slabBytes = 4u * 1024u * 1024u, .pagesPerSlot = 16, .queueDepth = 16,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .sqPoll = false
+    };
+    if (velaRingInit(&ctx, &rcfg, &ring) != 0 ||
+        velaVkInit(&ctx, VELA_SHADER_DIR, 16, &vk) != 0) goto out2b;
+
+    fd = open(sp, O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (fd < 0) fd = open(sp, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) goto out2b;
+
+    if (velaTopKInit(&gpuTk, 5) != 0 || velaTopKInit(&cpuTk, 5) != 0) goto out2b;
+    if (velaPipeCandRerankEx(&vk, &ring, fd, &meta, &idx, 2, candPages, nCand, q4, 5, prf, &gpuTk) != 0) goto out2b;
+
+    /* Verify top-1 mapped origId belongs to cluster 3! */
+    uint64_t topOrig = velaIndexOrigId(&idx, gpuTk.items[0].docId);
+    uint32_t fIdx = 99, sL = 0, eL = 0;
+    const char *fPath = NULL, *fSnip = NULL;
+    if (velaDocsGetChunk(&docs, topOrig, &fIdx, &fPath, &sL, &eL, &fSnip) != 0 || fIdx != 3u) goto out2b;
+
+    /* Verify full v2 IVF+rerank offline proof replay! */
+    VelaProofReport rep = {0};
+    if (velaProofVerifyOffline(prf, pst.anchorHash, q4, 384, 5, &rep) != 0 ||
+        !rep.ivfVerified || rep.nProbe != 2 || rep.dim != 768) goto out2b;
+
+    /* Tamper test 1: flip 1 bit inside embedded IVF routing block in .vprf -> MUST FAIL! */
+    int pfd = open(prf, O_RDWR | O_CLOEXEC);
+    if (pfd < 0) goto out2b;
+    off_t routOff = (off_t)(sizeof(VelaProofHdr) + 384u + 5u * sizeof(RankItem) + 16u);
+    uint8_t b = 0;
+    if (pread(pfd, &b, 1, routOff) != 1) { close(pfd); goto out2b; }
+    b ^= 0x01u;
+    if (pwrite(pfd, &b, 1, routOff) != 1) { close(pfd); goto out2b; }
+    close(pfd);
+    if (velaProofVerifyOffline(prf, pst.anchorHash, q4, 384, 5, NULL) == 0) goto out2b;
+
+    /* Tamper test 2: flip 1 byte in .vdocs -> velaDocsLoad MUST FAIL! */
+    int dfd = open(dp, O_RDWR | O_CLOEXEC);
+    if (dfd < 0) goto out2b;
+    if (pread(dfd, &b, 1, 32) != 1) { close(dfd); goto out2b; }
+    b ^= 0x01u;
+    if (pwrite(dfd, &b, 1, 32) != 1) { close(dfd); goto out2b; }
+    close(dfd);
+    VelaDocs badDocs = {0};
+    if (velaDocsLoad(dp, meta.hdr.docsHash, &badDocs) == 0) { velaDocsDestroy(&badDocs); goto out2b; }
+
+    /* Tamper test 3: flip 1 byte in .vidx origIds tail -> velaIndexLoad MUST FAIL! */
+    int ifd = open(ip, O_RDWR | O_CLOEXEC);
+    if (ifd < 0) goto out2b;
+    struct stat ist;
+    if (fstat(ifd, &ist) != 0 || pread(ifd, &b, 1, ist.st_size - 1) != 1) { close(ifd); goto out2b; }
+    b ^= 0x01u;
+    if (pwrite(ifd, &b, 1, ist.st_size - 1) != 1) { close(ifd); goto out2b; }
+    close(ifd);
+    VelaIndex badIdx = {0};
+    if (velaIndexLoad(ip, &meta, &badIdx) == 0) { velaIndexDestroy(&badIdx); goto out2b; }
+
+    rc = 0;
+out2b:
+    if (fd >= 0) close(fd);
+    velaTopKDestroy(&gpuTk); velaTopKDestroy(&cpuTk);
+    velaVkDestroy(&vk);
+    velaRingDestroy(&ctx, &ring);
+    vkCtxDestroy(&ctx);
+    velaDocsDestroy(&docs);
+    velaIndexDestroy(&idx);
+    velaMetaDestroy(&meta);
+    free(vecs);
+    unlink(sp); unlink(mp); unlink(ip); unlink(dp); unlink(prf);
+    return rc;
+}
+
 int main(void) {
     if (testStatsBasic() != 0)            { fprintf(stderr, "[FAIL] testStatsBasic\n"); return 1; }
     if (testStatsEdges() != 0)            { fprintf(stderr, "[FAIL] testStatsEdges\n"); return 1; }
@@ -748,6 +898,7 @@ int main(void) {
     if (testVelaVkAndReplay() != 0)       { fprintf(stderr, "[FAIL] testVelaVkAndReplay\n"); return 1; }
     if (testVelaIndexCoarse() != 0)       { fprintf(stderr, "[FAIL] testVelaIndexCoarse\n"); return 1; }
     if (testV2AnchorSubtreeAnd768d() != 0) { fprintf(stderr, "[FAIL] testV2AnchorSubtreeAnd768d\n"); return 1; }
-    printf("[PASS] testCore: 15/15 unit + v2 Anchor/Subtree64/AVX2/768d-GPU/fvecs/VelaRing/VelaVk/Pipe/Index/Replay/BPF tests passed\n");
+    if (testV2BClusterIvfDocsAndFullProof() != 0) { fprintf(stderr, "[FAIL] testV2BClusterIvfDocsAndFullProof\n"); return 1; }
+    printf("[PASS] testCore: 16/16 unit + v2B ClusterIVF/Docs/FullProof + v2A Anchor/Subtree64/AVX2/768d-GPU/Ring/Vk/Pipe/BPF tests passed\n");
     return 0;
 }

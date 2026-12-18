@@ -3,6 +3,7 @@
 
 #include "velaFormat.h"
 #include "velaRing.h"
+#include "velaIndex.h"
 #include "velaTopK.h"
 #include "velaVk.h"
 #include <stdbool.h>
@@ -36,6 +37,12 @@ int velaPipeScanRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Vela
 
 /* Rerank an arbitrary (possibly shuffled) list of candidate page indices via zero-copy VelaRing + Vega 3.
    If proofOutPathOpt != NULL, emits a canonical sorted offline .vprf proof bundle. */
+int velaPipeCandRerankEx(VelaVkEngine *vk, VelaRing *ring, int shardFd, const VelaMeta *meta,
+                         const VelaIndex *idxOpt, uint32_t nProbeOpt,
+                         const uint64_t *candPages, uint32_t nCandPages,
+                         const uint8_t *queryVec, uint32_t k,
+                         const char *proofOutPathOpt, VelaTopK *outTopK);
+
 int velaPipeCandRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const VelaMeta *meta,
                        const uint64_t *candPages, uint32_t nCandPages,
                        const uint8_t *queryVec, uint32_t k,

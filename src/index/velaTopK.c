@@ -297,18 +297,35 @@ void velaCpuScorePage(uint32_t fmt, const uint8_t page[VELA_PAGE_BYTES], uint64_
     velaCpuScorePageDim(fmt, VELA_VEC_DIM, page, pageIdx, nVecsTotal, queries, nQueries, topKPerQ);
 }
 
-int velaProofWrite(const char *path, const VelaMeta *meta, const uint8_t *queryVec,
-                   const uint64_t *sortedPages, const uint8_t (*pageData)[VELA_PAGE_BYTES],
-                   uint32_t nCandPages, const VelaTopK *claimedTopK) {
+int velaProofWriteEx(const char *path, const VelaMeta *meta,
+                     const VelaIndex *idxOpt, uint32_t nProbeOpt,
+                     const uint8_t *queryVec,
+                     const uint64_t *sortedPages, const uint8_t (*pageData)[VELA_PAGE_BYTES],
+                     uint32_t nCandPages, const VelaTopK *claimedTopK) {
     if (!path || !meta || !queryVec || !sortedPages || !pageData || !claimedTopK ||
         nCandPages == 0 || nCandPages > VELA_MAX_PROOF_PAGES ||
         claimedTopK->count == 0 || claimedTopK->count > VELA_MAX_TOPK) {
         return -1;
     }
+    if ((idxOpt != NULL) != (nProbeOpt > 0)) return -1;
+
+    uint8_t *rBuf = NULL;
+    size_t rBytes = 0;
+    uint32_t effProbe = 0;
+    if (idxOpt) {
+        if (!idxOpt->clusterPacked || !sha256Equal(idxOpt->routingHash, meta->hdr.idxHash)) return -1;
+        effProbe = (nProbeOpt > idxOpt->hdr.nBuckets) ? idxOpt->hdr.nBuckets : nProbeOpt;
+        rBytes = velaIndexRoutingBytes(idxOpt->hdr.nBuckets, idxOpt->hdr.dim);
+        if (rBytes == 0 || rBytes > (size_t)UINT32_MAX) return -1;
+        rBuf = malloc(rBytes);
+        if (!rBuf || velaIndexSerializeRouting(idxOpt, rBuf, rBytes) != 0) {
+            free(rBuf); return -1;
+        }
+    }
 
     for (uint32_t i = 0; i < nCandPages; i++) {
-        if (sortedPages[i] >= meta->hdr.nPages) return -1;
-        if (i > 0 && sortedPages[i] <= sortedPages[i - 1]) return -1;
+        if (sortedPages[i] >= meta->hdr.nPages) { free(rBuf); return -1; }
+        if (i > 0 && sortedPages[i] <= sortedPages[i - 1]) { free(rBuf); return -1; }
     }
 
     static uint64_t tmpSeq = 0;
@@ -316,11 +333,11 @@ int velaProofWrite(const char *path, const VelaMeta *meta, const uint8_t *queryV
     char tmpPath[560];
     if (snprintf(tmpPath, sizeof(tmpPath), "%s.%ld.%llu.tmp",
                  path, (long)getpid(), (unsigned long long)seq) >= (int)sizeof(tmpPath)) {
-        return -1;
+        free(rBuf); return -1;
     }
 
     int fd = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (fd < 0) return -1;
+    if (fd < 0) { free(rBuf); return -1; }
 
     VelaProofHdr hdr;
     memset(&hdr, 0, sizeof(hdr));
@@ -333,7 +350,7 @@ int velaProofWrite(const char *path, const VelaMeta *meta, const uint8_t *queryV
     hdr.nVecsTotal  = meta->hdr.nVecs;
     hdr.nPagesTotal = meta->hdr.nPages;
     hdr.scale       = meta->hdr.scale;
-    hdr.nProbe      = 0;
+    hdr.nProbe      = effProbe;
     memcpy(hdr.rootHash,   meta->hdr.rootHash,   VELA_HASH_BYTES);
     memcpy(hdr.idxHash,    meta->hdr.idxHash,    VELA_HASH_BYTES);
     memcpy(hdr.docsHash,   meta->hdr.docsHash,   VELA_HASH_BYTES);
@@ -346,6 +363,13 @@ int velaProofWrite(const char *path, const VelaMeta *meta, const uint8_t *queryV
         writeAll(fd, claimedTopK->items, (size_t)claimedTopK->count * sizeof(RankItem)) != 0) {
         rc = -1;
     }
+    if (rc == 0 && effProbe > 0) {
+        uint32_t rMeta[2] = { (uint32_t)rBytes, 0u };
+        if (writeAll(fd, rMeta, sizeof(rMeta)) != 0 || writeAll(fd, rBuf, rBytes) != 0) {
+            rc = -1;
+        }
+    }
+    free(rBuf);
 
     for (uint32_t i = 0; rc == 0 && i < nCandPages; i++) {
         MerkleProof pr;
@@ -379,6 +403,12 @@ int velaProofWrite(const char *path, const VelaMeta *meta, const uint8_t *queryV
     return rc;
 }
 
+int velaProofWrite(const char *path, const VelaMeta *meta, const uint8_t *queryVec,
+                   const uint64_t *sortedPages, const uint8_t (*pageData)[VELA_PAGE_BYTES],
+                   uint32_t nCandPages, const VelaTopK *claimedTopK) {
+    return velaProofWriteEx(path, meta, NULL, 0, queryVec, sortedPages, pageData, nCandPages, claimedTopK);
+}
+
 int velaProofVerifyOffline(const char *path, const uint8_t pinnedAnchor[VELA_HASH_BYTES],
                            const uint8_t *expectedQueryOpt, size_t expectedQueryLen,
                            uint32_t expectedKOpt, VelaProofReport *outReport) {
@@ -399,7 +429,7 @@ int velaProofVerifyOffline(const char *path, const uint8_t pinnedAnchor[VELA_HAS
         hdr.nCandPages == 0 || hdr.nCandPages > VELA_MAX_PROOF_PAGES ||
         hdr.nVecsTotal == 0 || hdr.nPagesTotal == 0 ||
         hdr.nPagesTotal > VELA_MAX_MERKLE_PAGES ||
-        !isfinite(hdr.scale) || hdr.scale <= 0.0f || hdr.nProbe != 0 ||
+        !isfinite(hdr.scale) || hdr.scale <= 0.0f || hdr.nProbe > VELA_INDEX_MAX_BUCKETS ||
         memcmp(hdr.reserved, zeroRes, sizeof(zeroRes)) != 0) {
         close(fd); return -1;
     }
@@ -456,6 +486,49 @@ int velaProofVerifyOffline(const char *path, const uint8_t pinnedAnchor[VELA_HAS
         }
     }
 
+    /* If nProbe > 0, cryptographically authenticate IVF routing block against idxHash (bound in pinnedAnchor)
+       and replay deterministic top-nProbe page selection so the prover cannot omit or swap clusters! */
+    uint64_t *expPages = NULL;
+    bool ivfOk = false;
+    if (hdr.nProbe > 0) {
+        uint8_t zeroH[VELA_HASH_BYTES] = {0};
+        if (sha256Equal(hdr.idxHash, zeroH)) {
+            velaTopKDestroy(&claimed); velaTopKDestroy(&recomputed); close(fd); return -1;
+        }
+        uint32_t rMeta[2] = {0, 0};
+        size_t maxRBytes = velaIndexRoutingBytes(VELA_INDEX_MAX_BUCKETS, hdr.dim);
+        if (readAll(fd, rMeta, sizeof(rMeta)) != 0 || rMeta[1] != 0 ||
+            rMeta[0] < sizeof(VelaIdxHdr) || (size_t)rMeta[0] > maxRBytes) {
+            velaTopKDestroy(&claimed); velaTopKDestroy(&recomputed); close(fd); return -1;
+        }
+        uint8_t *rBuf = malloc(rMeta[0]);
+        if (!rBuf || readAll(fd, rBuf, rMeta[0]) != 0) {
+            free(rBuf); velaTopKDestroy(&claimed); velaTopKDestroy(&recomputed); close(fd); return -1;
+        }
+        VelaIndex rIdx = {0};
+        if (velaIndexParseRouting(rBuf, rMeta[0], hdr.idxHash, &rIdx) != 0 ||
+            rIdx.hdr.fmt != hdr.fmt || rIdx.hdr.dim != hdr.dim ||
+            rIdx.hdr.nVecs != hdr.nVecsTotal || rIdx.hdr.nPages != hdr.nPagesTotal ||
+            hdr.nProbe > rIdx.hdr.nBuckets) {
+            free(rBuf); velaIndexDestroy(&rIdx);
+            velaTopKDestroy(&claimed); velaTopKDestroy(&recomputed); close(fd); return -1;
+        }
+        free(rBuf);
+
+        uint32_t maxExp = (hdr.nPagesTotal < VELA_MAX_PROOF_PAGES)
+            ? (uint32_t)hdr.nPagesTotal : (uint32_t)VELA_MAX_PROOF_PAGES;
+        expPages = malloc((size_t)maxExp * sizeof(uint64_t));
+        uint32_t expCnt = 0;
+        if (!expPages ||
+            velaIndexSelectPages(&rIdx, queryVec, hdr.nProbe, expPages, maxExp, &expCnt) != 0 ||
+            expCnt != hdr.nCandPages) {
+            free(expPages); velaIndexDestroy(&rIdx);
+            velaTopKDestroy(&claimed); velaTopKDestroy(&recomputed); close(fd); return -1;
+        }
+        velaIndexDestroy(&rIdx);
+        ivfOk = true;
+    }
+
     uint8_t page[VELA_PAGE_BYTES];
     uint64_t prevIdx = 0;
     uint64_t vecsScored = 0;
@@ -469,6 +542,7 @@ int velaProofVerifyOffline(const char *path, const uint8_t pinnedAnchor[VELA_HAS
             bad = 1; break;
         }
         if (pageIdx >= hdr.nPagesTotal || (i > 0 && pageIdx <= prevIdx) ||
+            (expPages && pageIdx != expPages[i]) ||
             metaPair[0] > VELA_MAX_MERKLE_DEPTH || metaPair[1] != 0) {
             bad = 1; break;
         }
@@ -515,11 +589,14 @@ int velaProofVerifyOffline(const char *path, const uint8_t pinnedAnchor[VELA_HAS
         outReport->fmt         = hdr.fmt;
         outReport->dim         = hdr.dim;
         outReport->k           = hdr.k;
+        outReport->nProbe      = hdr.nProbe;
         outReport->nCandPages  = hdr.nCandPages;
         outReport->nVecsScored = vecsScored;
+        outReport->ivfVerified = ivfOk;
         outReport->elapsedMs   = (double)(t1 - t0) * 1e-6;
     }
 
+    free(expPages);
     velaTopKDestroy(&claimed);
     velaTopKDestroy(&recomputed);
     return bad ? -1 : 0;

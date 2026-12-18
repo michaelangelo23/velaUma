@@ -443,10 +443,11 @@ typedef struct {
    2) Reads runs via io_uring READ_FIXED (O_DIRECT) with IOSQE_FIXED_FILE,
    3) Verifies every page via SHA-NI RFC 9162,
    4) Packs up to ring->pagesPerSlot verified pages into 1 contiguous ring slot for full-occupancy Vega 3 submit! */
-int velaPipeCandRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const VelaMeta *meta,
-                       const uint64_t *candPages, uint32_t nCandPages,
-                       const uint8_t *queryVec, uint32_t k,
-                       const char *proofOutPathOpt, VelaTopK *outTopK) {
+int velaPipeCandRerankEx(VelaVkEngine *vk, VelaRing *ring, int shardFd, const VelaMeta *meta,
+                         const VelaIndex *idxOpt, uint32_t nProbeOpt,
+                         const uint64_t *candPages, uint32_t nCandPages,
+                         const uint8_t *queryVec, uint32_t k,
+                         const char *proofOutPathOpt, VelaTopK *outTopK) {
     if (!vk || !vk->initialized || !ring || !ring->initialized || shardFd < 0 || !meta ||
         !candPages || nCandPages == 0 || nCandPages > VELA_MAX_PROOF_PAGES ||
         !queryVec || !outTopK || k == 0 || k > VELA_MAX_TOPK || outTopK->cap != k) {
@@ -640,9 +641,9 @@ int velaPipeCandRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Vela
 
     if (rc == 0 && proofOutPathOpt) {
         if (savedCursor != nCandPages ||
-            velaProofWrite(proofOutPathOpt, meta, queryVec, sorted,
-                           (const uint8_t (*)[VELA_PAGE_BYTES])savedPages,
-                           nCandPages, outTopK) != 0) {
+            velaProofWriteEx(proofOutPathOpt, meta, idxOpt, nProbeOpt, queryVec, sorted,
+                             (const uint8_t (*)[VELA_PAGE_BYTES])savedPages,
+                             nCandPages, outTopK) != 0) {
             rc = -1;
         }
     }
@@ -653,4 +654,13 @@ int velaPipeCandRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const Vela
     free(savedPages);
     free(sorted);
     return rc;
+}
+
+int velaPipeCandRerank(VelaVkEngine *vk, VelaRing *ring, int shardFd, const VelaMeta *meta,
+                       const uint64_t *candPages, uint32_t nCandPages,
+                       const uint8_t *queryVec, uint32_t k,
+                       const char *proofOutPathOpt, VelaTopK *outTopK) {
+    return velaPipeCandRerankEx(vk, ring, shardFd, meta, NULL, 0,
+                                candPages, nCandPages, queryVec, k,
+                                proofOutPathOpt, outTopK);
 }
