@@ -2,6 +2,8 @@
 #define _GNU_SOURCE
 #endif
 
+#include "velaBundle.h"
+#include "velaBundleOps.h"
 #include "velaDocs.h"
 #include "velaEmbed.h"
 #include "velaFormat.h"
@@ -62,12 +64,15 @@ static void ensureStdFds(void) {
 static void usage(void) {
     fprintf(stderr,
         "usage:\n"
-        "  velaPack build  --fmt int4|int8 [--dim 128..768] --vecs N --seed S --out PREFIX\n"
-        "  velaPack import --fvecs FILE --fmt int4|int8 [--clusters K] [--iters N] [--max-vecs N] --out PREFIX\n"
-        "  velaPack ingest --dir DIR [--dir DIR2 ...] [--abs-paths] [--pdfs] --fmt int4|int8\n"
-        "                  [--clusters K] [--chunk-lines N] [--overlap N] [--dim 768]\n"
-        "                  [--embed-url URL] [--model GGUF] [--llama-server BIN] --out PREFIX\n"
-        "  velaPack verify --prefix PREFIX [--anchor HEX64]\n");
+        "  velaPack build     --fmt int4|int8 [--dim 128..768] --vecs N --seed S --out PREFIX\n"
+        "  velaPack import    --fvecs FILE --fmt int4|int8 [--clusters K] [--iters N] [--max-vecs N] --out PREFIX\n"
+        "  velaPack pack-vecs --fvecs FILE --docs-tsv FILE [--vis-digests FILE] --fmt int8|int4 [--clusters K] --out PREFIX\n"
+        "  velaPack bundle    --text PREFIX --text-model-id HEX64 [--vis PREFIX --vis-model-id HEX64 --vis-cos-tau FLOAT --center-vis] --out FILE.vbundle\n"
+        "  velaPack ingest    --dir DIR [--dir DIR2 ...] [--extra-text-dir DIR ...] [--abs-paths] [--pdfs] --fmt int4|int8\n"
+        "                     [--pdf-text-dir DIR --pdf-manifest-order FILE [--extra-ocr-tsv FILE] [--pdf-overlap N] [--max-pdf-mb N]]\n"
+        "                     [--seed-manifest FILE ...] [--clusters K] [--chunk-lines N] [--overlap N] [--dim 768]\n"
+        "                     [--embed-url URL] [--embed-backend cpu|vk|ext] [--model GGUF] [--text-model-id HEX64] [--llama-server BIN] --out PREFIX\n"
+        "  velaPack verify    --prefix PREFIX [--anchor HEX64] | --bundle FILE.vbundle [--bundle-hash HEX64]\n");
 }
 
 static int parseU64Strict(const char *s, uint64_t *out) {
@@ -392,26 +397,26 @@ static int readAllHashFd(int fd, void *buf, size_t len, Sha256Ctx *hctx) {
     return 0;
 }
 
-static void manLoad(const char *path, uint32_t dim, uint32_t expectedBackend,
-                    const uint8_t expectedModelId[VELA_HASH_BYTES],
-                    VelaManifest *m) {
-    memset(m, 0, sizeof(*m));
-    m->dim = dim;
-    m->embedBackend = expectedBackend;
-    memcpy(m->modelId, expectedModelId, VELA_HASH_BYTES);
-
+static void manMergeFile(const char *path, uint32_t dim, uint32_t expectedBackend,
+                         const uint8_t expectedModelId[VELA_HASH_BYTES],
+                         VelaManifest *m) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return;
 
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        fprintf(stderr, "[WARNING] .vmanifest ignored: not a regular file\n");
+        fprintf(stderr, "[WARNING] .vmanifest ignored: not a regular file (%s)\n", path);
         close(fd);
         return;
     }
     uint64_t fileSz = (uint64_t)st.st_size;
     if (fileSz < (uint64_t)(sizeof(VelaManHdr) + VELA_HASH_BYTES)) {
-        fprintf(stderr, "[WARNING] .vmanifest ignored: truncated header\n");
+        fprintf(stderr, "[WARNING] .vmanifest ignored: truncated header (%s)\n", path);
+        close(fd);
+        return;
+    }
+    if (fileSz > (2ULL << 30)) {
+        fprintf(stderr, "[WARNING] .vmanifest ignored: exceeds 2 GiB cap (%s)\n", path);
         close(fd);
         return;
     }
@@ -422,24 +427,24 @@ static void manLoad(const char *path, uint32_t dim, uint32_t expectedBackend,
     VelaManHdr hdr;
     if (readAllHashFd(fd, &hdr, sizeof(hdr), &hctx) != 0 ||
         memcmp(hdr.magic, "VMAN", 4) != 0) {
-        fprintf(stderr, "[WARNING] .vmanifest ignored: invalid magic\n");
+        fprintf(stderr, "[WARNING] .vmanifest ignored: invalid magic (%s)\n", path);
         close(fd);
         return;
     }
     if (hdr.version != VELA_MAN_VERSION) {
-        fprintf(stderr, "[WARNING] .vmanifest ignored: version %u != %u (rebuilding cache)\n",
-                hdr.version, (unsigned)VELA_MAN_VERSION);
+        fprintf(stderr, "[WARNING] .vmanifest ignored: version %u != %u (%s)\n",
+                hdr.version, (unsigned)VELA_MAN_VERSION, path);
         close(fd);
         return;
     }
     if (hdr.dim != dim || hdr.embedBackend != expectedBackend ||
         hdr.reserved0 != 0 || !sha256Equal(hdr.modelId, expectedModelId)) {
-        fprintf(stderr, "[WARNING] .vmanifest ignored: model, backend, or dimension changed\n");
+        fprintf(stderr, "[WARNING] .vmanifest ignored: model, backend, or dimension changed (%s)\n", path);
         close(fd);
         return;
     }
     if (hdr.count > VELA_MAN_MAX_ENTRIES) {
-        fprintf(stderr, "[WARNING] .vmanifest ignored: entry count exceeds cap\n");
+        fprintf(stderr, "[WARNING] .vmanifest ignored: entry count exceeds cap (%s)\n", path);
         close(fd);
         return;
     }
@@ -495,12 +500,35 @@ static void manLoad(const char *path, uint32_t dim, uint32_t expectedBackend,
     close(fd);
 
     if (bad) {
-        fprintf(stderr, "[WARNING] .vmanifest ignored: checksum or payload validation failed\n");
+        fprintf(stderr, "[WARNING] .vmanifest ignored: checksum or payload validation failed (%s)\n", path);
         manDestroy(&tmp);
         return;
     }
 
-    *m = tmp;
+    if (m->count == 0) {
+        manDestroy(m);
+        *m = tmp;
+        return;
+    }
+    for (size_t i = 0; i < tmp.count; i++) {
+        if (manFind(m, tmp.entries[i].hash, tmp.entries[i].nChunks) < 0) {
+            if (manPut(m, tmp.entries[i].hash, tmp.entries[i].nChunks,
+                       tmp.entries[i].vecs, false) != 0) {
+                break;
+            }
+        }
+    }
+    manDestroy(&tmp);
+}
+
+static void manLoad(const char *path, uint32_t dim, uint32_t expectedBackend,
+                    const uint8_t expectedModelId[VELA_HASH_BYTES],
+                    VelaManifest *m) {
+    memset(m, 0, sizeof(*m));
+    m->dim = dim;
+    m->embedBackend = expectedBackend;
+    memcpy(m->modelId, expectedModelId, VELA_HASH_BYTES);
+    manMergeFile(path, dim, expectedBackend, expectedModelId, m);
 }
 
 static int writeAllHashFd(int fd, const void *buf, size_t len, Sha256Ctx *hctx) {
@@ -691,7 +719,7 @@ static bool skipDirName(const char *name) {
             strcmp(name, "target") == 0 || strcmp(name, "__pycache__") == 0 ||
             strcmp(name, "results") == 0 || strcmp(name, "lost+found") == 0 ||
             strcmp(name, "velaArchive") == 0 || strcmp(name, "velaCorpora") == 0 ||
-            strcmp(name, "velaModels") == 0);
+            strcmp(name, "velaModels") == 0 || strcmp(name, "velaScratch") == 0);
 }
 
 static FileKind classifyFile(const char *name, bool includePdfs) {
@@ -825,11 +853,13 @@ static char *runStdinExtractor(int srcFd, FileKind kind, size_t *outLen, Extract
         (void)sigaction(SIGINT, &dfl, NULL);
         (void)sigaction(SIGTERM, &dfl, NULL);
         (void)sigaction(SIGPIPE, &dfl, NULL);
+        (void)sigaction(SIGXCPU, &dfl, NULL);
 
         struct rlimit rl;
         rl.rlim_cur = rl.rlim_max = (rlim_t)(1024ULL << 20); /* 1 GiB VA cap */
         (void)setrlimit(RLIMIT_AS, &rl);
-        rl.rlim_cur = rl.rlim_max = 120;
+        rl.rlim_cur = 120;
+        rl.rlim_max = 121;
         (void)setrlimit(RLIMIT_CPU, &rl);
         rl.rlim_cur = rl.rlim_max = 0;
         (void)setrlimit(RLIMIT_CORE, &rl);
@@ -868,16 +898,20 @@ static char *runStdinExtractor(int srcFd, FileKind kind, size_t *outLen, Extract
                 "if 'word/document.xml' in nl:\n"
                 "  names=['word/document.xml']\n"
                 "else:\n"
-                "  names=sorted((n for n in nl if re.fullmatch(r'ppt/slides/slide[0-9]+\\.xml',n)),\n"
+                "  names=sorted(set(n for n in nl if re.fullmatch(r'ppt/slides/slide[0-9]+\\.xml',n)),\n"
                 "               key=lambda n:int(re.search(r'([0-9]+)\\.xml$',n).group(1)))\n"
                 "if len(names)>N: sys.exit(3)\n"
                 "o=io.TextIOWrapper(sys.stdout.buffer,encoding='utf-8',errors='replace')\n"
                 "tot=0\n"
                 "for n in names:\n"
-                "  inf=z.getinfo(n); tot+=inf.file_size\n"
-                "  if inf.file_size>M or tot>T: sys.exit(4)\n"
-                "  with z.open(inf) as f: d=f.read(M+1)\n"
-                "  if len(d)>M: sys.exit(4)\n"
+                "  inf=z.getinfo(n)\n"
+                "  if inf.file_size>M: sys.exit(4)\n"
+                "  rem=min(M, T-tot)\n"
+                "  if rem<0: sys.exit(4)\n"
+                "  with z.open(inf) as f: d=f.read(rem+1)\n"
+                "  if len(d)>rem: sys.exit(4)\n"
+                "  tot+=len(d)\n"
+                "  if d.startswith((b'\\xff\\xfe',b'\\xfe\\xff')) or b'\\x00' in d[:4096]: sys.exit(5)\n"
                 "  dl=d.lower()\n"
                 "  if b'<!doctype' in dl or b'<!entity' in dl: sys.exit(5)\n"
                 "  t=' '.join(s.strip() for s in ET.fromstring(d).itertext() if s.strip())\n"
@@ -943,17 +977,33 @@ static char *runStdinExtractor(int srcFd, FileKind kind, size_t *outLen, Extract
     }
 
     close(pfd[0]);
-    if (!gotEof) {
-        (void)kill(-pid, SIGKILL);
-        (void)kill(pid, SIGKILL);
+    bool exited = false;
+    if (gotEof && (status == EXT_OK || status == EXT_TRUNCATED)) {
+        for (;;) {
+            if (gPackStop) { status = EXT_CANCELLED; break; }
+            siginfo_t si;
+            memset(&si, 0, sizeof(si));
+            int wr = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
+            if (wr == 0 && si.si_pid == pid) { exited = true; break; }
+            if (wr < 0 && errno != EINTR) { status = EXT_FAILED; break; }
+            uint64_t now = packMonoMs();
+            if (now >= deadline) { status = EXT_TIMEOUT; break; }
+            int ms = (deadline - now > 50ULL) ? 50 : (int)(deadline - now);
+            (void)poll(NULL, 0, ms);
+        }
     }
+
+    /* Kill process group strictly BEFORE reaping PID to avoid PID-reuse race. */
+    (void)kill(-pid, SIGKILL);
+    if (!exited) (void)kill(pid, SIGKILL);
 
     int wst = 0;
     while (waitpid(pid, &wst, 0) < 0 && errno == EINTR) {}
-    (void)kill(-pid, SIGKILL);
 
     if (status == EXT_OK) {
-        if (!gotEof || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+        if (WIFSIGNALED(wst) && WTERMSIG(wst) == SIGXCPU) {
+            status = EXT_TIMEOUT;
+        } else if (!gotEof || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
             status = EXT_FAILED;
         }
     }
@@ -1062,12 +1112,22 @@ static int emitSingleChunk(const char *slice, size_t sliceLen, const char *displ
     makeSnippet(slice, sliceLen, snip);
     if (velaDocsBuilderAddChunk(db, *fileIdx, dispS, dispE, snip) != 0) return -1;
 
-    size_t dispLen = strlen(displayPath);
+    size_t dispFullLen = strlen(displayPath);
+    const char *embDisp = displayPath;
+    size_t dispLen = dispFullLen;
+    if (dispLen > 256u) {
+        embDisp = displayPath + (dispFullLen - 256u);
+        dispLen = 256u;
+        while (dispLen > 0u && ((unsigned char)*embDisp & 0xC0u) == 0x80u) {
+            embDisp++;
+            dispLen--;
+        }
+    }
     size_t hdrLen = 17u + dispLen + 1u;
     char *embTxt = malloc(hdrLen + sliceLen + 1u);
     if (!embTxt) return -1;
     memcpy(embTxt, "search_document: ", 17u);
-    memcpy(embTxt + 17u, displayPath, dispLen);
+    memcpy(embTxt + 17u, embDisp, dispLen);
     embTxt[17u + dispLen] = '\n';
     memcpy(embTxt + hdrLen, slice, sliceLen);
     size_t totalLen = hdrLen + sliceLen;
@@ -1328,28 +1388,250 @@ static bool pathsOverlap(const char *a, const char *b) {
     return false;
 }
 
+typedef struct {
+    VelaDocsBuilder *db;
+    ChunkTexts      *ct;
+    uint32_t         curFileIdx;
+    uint32_t         curGroupStart;
+    bool             hasCurFile;
+} PdfOrderAdapter;
+
+static int onOrderPdfChunk(void *vctx, const char *displayPath, uint32_t page,
+                           const char *embedText, const char *snippet) {
+    PdfOrderAdapter *ad = (PdfOrderAdapter *)vctx;
+    if (!ad->hasCurFile) {
+        if (velaDocsBuilderAddFile(ad->db, displayPath, &ad->curFileIdx) != 0) return -1;
+        ad->curGroupStart = (uint32_t)ad->ct->count;
+        ad->hasCurFile = true;
+    }
+    if (velaDocsBuilderAddChunk(ad->db, ad->curFileIdx, page, page, snippet) != 0) {
+        return -1;
+    }
+    char *copy = strdup(embedText);
+    if (!copy) return -1;
+    if (pushChunkText(ad->ct, copy) != 0) {
+        free(copy);
+        return -1;
+    }
+    return 0;
+}
+
+static int onOrderPdfEnd(void *vctx, uint32_t nChunksAdded,
+                         const uint8_t contentHash[VELA_HASH_BYTES]) {
+    PdfOrderAdapter *ad = (PdfOrderAdapter *)vctx;
+    ad->hasCurFile = false;
+    return pushFileGroup(ad->ct, ad->curGroupStart, nChunksAdded, contentHash);
+}
+
+static int checkAbsRegularNoFollow(const char *absPath, uint64_t maxBytes) {
+    if (!absPath || absPath[0] != '/' || absPath[1] == '\0') return -1;
+    size_t len = strlen(absPath);
+    if (len >= PATH_MAX) return -1;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)absPath[i];
+        if (c < 0x20u || c == 0x7fu) return -1;
+    }
+    char copy[PATH_MAX];
+    memcpy(copy, absPath + 1, len);
+    int curFd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (curFd < 0) return -1;
+    char *p = copy;
+    for (;;) {
+        char *sl = strchr(p, '/');
+        if (sl) *sl = '\0';
+        size_t cl = strlen(p);
+        if (cl == 0u || cl > NAME_MAX ||
+            (cl == 1u && p[0] == '.') || (cl == 2u && p[0] == '.' && p[1] == '.')) {
+            close(curFd);
+            return -1;
+        }
+        if (!sl) {
+            int f = openat(curFd, p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            close(curFd);
+            if (f < 0) return -1;
+            struct stat st;
+            int ok = (fstat(f, &st) == 0 && S_ISREG(st.st_mode) &&
+                      st.st_size > 0 && (uint64_t)st.st_size <= maxBytes) ? 0 : -1;
+            close(f);
+            return ok;
+        }
+        int nextFd = openat(curFd, p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(curFd);
+        if (nextFd < 0) return -1;
+        curFd = nextFd;
+        p = sl + 1;
+    }
+}
+
+static int ingestExtraOcrTsv(const char *tsvPath, const char *sidecarDir,
+                             uint32_t chunkLines, uint32_t overlap,
+                             VelaDocsBuilder *db, ChunkTexts *ct,
+                             uint32_t *outFiles) {
+    if (outFiles) *outFiles = 0;
+    int scDirFd = open(sidecarDir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (scDirFd < 0) return -1;
+
+    int tfd = open(tsvPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (tfd < 0) { close(scDirFd); return -1; }
+    struct stat tst;
+    if (fstat(tfd, &tst) != 0 || !S_ISREG(tst.st_mode) ||
+        tst.st_size < 0 || (uint64_t)tst.st_size > (16ULL << 20)) {
+        close(tfd);
+        close(scDirFd);
+        errno = EINVAL;
+        return -1;
+    }
+    size_t tsz = (size_t)tst.st_size;
+    if (tsz == 0u) { close(tfd); close(scDirFd); return 0; }
+    char *tbuf = malloc(tsz + 1u);
+    if (!tbuf) { close(tfd); close(scDirFd); return -1; }
+    if (readAllFd(tfd, tbuf, tsz) != 0) { free(tbuf); close(tfd); close(scDirFd); return -1; }
+    close(tfd);
+    tbuf[tsz] = '\0';
+
+    char **seen = NULL;
+    size_t seenN = 0, seenCap = 0;
+    int rc = 0;
+    uint32_t nFiles = 0;
+
+    char *p = tbuf;
+    char *end = tbuf + tsz;
+    while (p < end && rc == 0 && !gPackStop) {
+        char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t lineLen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (lineLen > 0u && p[lineLen - 1u] == '\r') lineLen--;
+        if (lineLen > 0u) {
+            char *line = p;
+            char *t1 = memchr(line, '\t', lineLen);
+            char *t2 = t1 ? memchr(t1 + 1, '\t', lineLen - (size_t)(t1 + 1 - line)) : NULL;
+            if (!t1 || !t2 || memchr(t2 + 1, '\t', lineLen - (size_t)(t2 + 1 - line)) != NULL) {
+                errno = EBADMSG; rc = -1; break;
+            }
+            size_t l1 = (size_t)(t1 - line);
+            size_t l2 = (size_t)(t2 - (t1 + 1));
+            size_t l3 = lineLen - (size_t)(t2 + 1 - line);
+            if (l1 != 64u || l2 != 64u || l3 == 0u || l3 >= PATH_MAX) {
+                errno = EBADMSG; rc = -1; break;
+            }
+            char imgHex[65], txtHex[65], imgPath[PATH_MAX];
+            memcpy(imgHex, line, 64u); imgHex[64] = '\0';
+            memcpy(txtHex, t1 + 1, 64u); txtHex[64] = '\0';
+            memcpy(imgPath, t2 + 1, l3); imgPath[l3] = '\0';
+
+            bool hexOk = true;
+            for (size_t hi = 0; hi < 64u; hi++) {
+                char c1 = imgHex[hi], c2 = txtHex[hi];
+                if (!((c1 >= '0' && c1 <= '9') || (c1 >= 'a' && c1 <= 'f')) ||
+                    !((c2 >= '0' && c2 <= '9') || (c2 >= 'a' && c2 <= 'f'))) {
+                    hexOk = false; break;
+                }
+            }
+            uint8_t imgSha[VELA_HASH_BYTES], expTxtSha[VELA_HASH_BYTES];
+            if (!hexOk ||
+                velaHexToHash(imgHex, imgSha) != 0 ||
+                velaHexToHash(txtHex, expTxtSha) != 0 ||
+                checkAbsRegularNoFollow(imgPath, 64ULL << 20) != 0) {
+                errno = EBADMSG; rc = -1; break;
+            }
+            for (size_t si = 0; si < seenN; si++) {
+                if (strcmp(seen[si], imgPath) == 0) { errno = EBADMSG; rc = -1; break; }
+            }
+            if (rc != 0) break;
+            if (seenN == seenCap) {
+                size_t nc = seenCap ? seenCap * 2u : 16u;
+                char **ns = realloc(seen, nc * sizeof(char *));
+                if (!ns) { rc = -1; break; }
+                seen = ns; seenCap = nc;
+            }
+            seen[seenN] = strdup(imgPath);
+            if (!seen[seenN]) { rc = -1; break; }
+            seenN++;
+
+            char scName[72];
+            memcpy(scName, imgHex, 64u);
+            memcpy(scName + 64u, ".vtxt", 6u);
+            int sfd = openat(scDirFd, scName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            if (sfd < 0) { rc = -1; break; }
+            struct stat sst;
+            if (fstat(sfd, &sst) != 0 || !S_ISREG(sst.st_mode) ||
+                sst.st_size <= 0 || (uint64_t)sst.st_size > (4ULL << 20)) {
+                close(sfd); errno = EBADMSG; rc = -1; break;
+            }
+            size_t ssz = (size_t)sst.st_size;
+            char *sbuf = malloc(ssz + 1u);
+            if (!sbuf) { close(sfd); rc = -1; break; }
+            if (readAllFd(sfd, sbuf, ssz) != 0) { free(sbuf); close(sfd); rc = -1; break; }
+            close(sfd);
+            sbuf[ssz] = '\0';
+
+            uint8_t actTxtSha[VELA_HASH_BYTES];
+            sha256Hash(sbuf, ssz, actTxtSha);
+            if (!sha256Equal(actTxtSha, expTxtSha)) {
+                free(sbuf); errno = EBADMSG; rc = -1; break;
+            }
+            if (chunkTextBuffer(sbuf, ssz, KIND_PDF, imgPath, chunkLines, overlap, db, ct) != 0) {
+                free(sbuf); rc = -1; break;
+            }
+            free(sbuf);
+            nFiles++;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+
+    for (size_t i = 0; i < seenN; i++) free(seen[i]);
+    free(seen);
+    free(tbuf);
+    close(scDirFd);
+    if (gPackStop) return -2;
+    if (rc == 0 && outFiles) *outFiles = nFiles;
+    return rc;
+}
+
 static int cmdIngest(int argc, char **argv) {
     const char *dirs[32];
-    int nDirs = 0;
+    const char *extraDirs[32];
+    const char *seedManifests[8];
+    int nDirs = 0, nExtraDirs = 0, nSeedManifests = 0;
     bool absPaths = false, includePdfs = false;
     const char *outPrefix = NULL;
     const char *embedUrl = NULL, *modelPath = NULL, *serverBin = NULL;
+    const char *pdfTextDir = NULL, *pdfOrderPath = NULL, *extraOcrTsv = NULL;
+    const char *textModelIdHex = NULL, *embedBackendOpt = NULL;
     uint32_t fmt = VELA_FMT_INT4, dim = 768;
     uint64_t clusters = 0, chunkLines = 24, overlap = 6, dimU = 768;
+    uint64_t pdfOverlap = 1, maxPdfMb = 256;
 
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
             if (nDirs >= 32) { fprintf(stderr, "[FAIL] Max 32 --dir roots supported\n"); return 1; }
             dirs[nDirs++] = argv[++i];
+        } else if (strcmp(argv[i], "--extra-text-dir") == 0 && i + 1 < argc) {
+            if (nExtraDirs >= 32) { fprintf(stderr, "[FAIL] Max 32 --extra-text-dir roots supported\n"); return 1; }
+            extraDirs[nExtraDirs++] = argv[++i];
+        } else if (strcmp(argv[i], "--seed-manifest") == 0 && i + 1 < argc) {
+            if (nSeedManifests >= 8) { fprintf(stderr, "[FAIL] Max 8 --seed-manifest files supported\n"); return 1; }
+            seedManifests[nSeedManifests++] = argv[++i];
         } else if (strcmp(argv[i], "--abs-paths") == 0) {
             absPaths = true;
         } else if (strcmp(argv[i], "--pdfs") == 0) {
             includePdfs = true;
         } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) outPrefix = argv[++i];
         else if (strcmp(argv[i], "--embed-url") == 0 && i + 1 < argc) embedUrl = argv[++i];
+        else if (strcmp(argv[i], "--embed-backend") == 0 && i + 1 < argc) embedBackendOpt = argv[++i];
         else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) modelPath = argv[++i];
+        else if (strcmp(argv[i], "--text-model-id") == 0 && i + 1 < argc) textModelIdHex = argv[++i];
         else if (strcmp(argv[i], "--llama-server") == 0 && i + 1 < argc) serverBin = argv[++i];
-        else if (strcmp(argv[i], "--fmt") == 0 && i + 1 < argc) {
+        else if (strcmp(argv[i], "--pdf-text-dir") == 0 && i + 1 < argc) pdfTextDir = argv[++i];
+        else if (strcmp(argv[i], "--pdf-manifest-order") == 0 && i + 1 < argc) pdfOrderPath = argv[++i];
+        else if (strcmp(argv[i], "--extra-ocr-tsv") == 0 && i + 1 < argc) extraOcrTsv = argv[++i];
+        else if (strcmp(argv[i], "--pdf-overlap") == 0 && i + 1 < argc) {
+            if (parseU64Strict(argv[++i], &pdfOverlap) != 0) { usage(); return 1; }
+        } else if (strcmp(argv[i], "--max-pdf-mb") == 0 && i + 1 < argc) {
+            if (parseU64Strict(argv[++i], &maxPdfMb) != 0 || maxPdfMb == 0 || maxPdfMb > 2048) {
+                usage(); return 1;
+            }
+        } else if (strcmp(argv[i], "--fmt") == 0 && i + 1 < argc) {
             i++;
             if (strcmp(argv[i], "int4") == 0) fmt = VELA_FMT_INT4;
             else if (strcmp(argv[i], "int8") == 0) fmt = VELA_FMT_INT8;
@@ -1365,8 +1647,35 @@ static int cmdIngest(int argc, char **argv) {
             dim = (uint32_t)dimU;
         } else { usage(); return 1; }
     }
-    if (nDirs == 0 || !outPrefix || !velaDimValid(fmt, dim) || overlap >= chunkLines) { usage(); return 1; }
-    if (nDirs > 1) absPaths = true;
+    bool usePdfOrder = (pdfTextDir != NULL || pdfOrderPath != NULL);
+    if (usePdfOrder && (!pdfTextDir || !pdfOrderPath || nDirs != 1 || pdfOverlap >= chunkLines)) {
+        usage(); return 1;
+    }
+    if (extraOcrTsv && !pdfTextDir) { usage(); return 1; }
+    if ((nDirs == 0 && nExtraDirs == 0) || !outPrefix || !velaDimValid(fmt, dim) || overlap >= chunkLines) {
+        usage(); return 1;
+    }
+    if (nDirs > 1 || nExtraDirs > 0) absPaths = true;
+
+    uint8_t pinnedTextModelId[VELA_HASH_BYTES];
+    bool hasPinnedTextModelId = false;
+    if (textModelIdHex) {
+        if (velaHexToHash(textModelIdHex, pinnedTextModelId) != 0) {
+            fprintf(stderr, "[FAIL] Invalid --text-model-id hex\n");
+            return 1;
+        }
+        hasPinnedTextModelId = true;
+    }
+
+    uint32_t explicitBackend = VELA_BACKEND_CPU;
+    bool hasExplicitBackend = false;
+    if (embedBackendOpt) {
+        if (strcmp(embedBackendOpt, "cpu") == 0) explicitBackend = VELA_BACKEND_CPU;
+        else if (strcmp(embedBackendOpt, "vk") == 0) explicitBackend = VELA_BACKEND_VK;
+        else if (strcmp(embedBackendOpt, "ext") == 0) explicitBackend = VELA_BACKEND_EXT;
+        else { usage(); return 1; }
+        hasExplicitBackend = true;
+    }
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -1403,12 +1712,85 @@ static int cmdIngest(int argc, char **argv) {
         }
     }
 
+    /* Resolve & reject duplicate or nested --extra-text-dir roots up front. */
+    char realExtra[32][PATH_MAX];
+    dev_t extraDevs[32];
+    ino_t extraInos[32];
+    for (int eIdx = 0; eIdx < nExtraDirs; eIdx++) {
+        if (!realpath(extraDirs[eIdx], realExtra[eIdx])) {
+            fprintf(stderr, "[FAIL] Cannot resolve directory %s\n", extraDirs[eIdx]);
+            return 1;
+        }
+        struct stat st;
+        if (stat(realExtra[eIdx], &st) != 0 || !S_ISDIR(st.st_mode)) {
+            fprintf(stderr, "[FAIL] Not a directory: %s\n", realExtra[eIdx]);
+            return 1;
+        }
+        extraDevs[eIdx] = st.st_dev;
+        extraInos[eIdx] = st.st_ino;
+        for (int prev = 0; prev < eIdx; prev++) {
+            if ((extraDevs[prev] == extraDevs[eIdx] && extraInos[prev] == extraInos[eIdx]) ||
+                pathsOverlap(realExtra[prev], realExtra[eIdx])) {
+                fprintf(stderr, "[FAIL] --extra-text-dir %s duplicates or is nested in %s\n",
+                        extraDirs[eIdx], extraDirs[prev]);
+                return 1;
+            }
+        }
+        if (!usePdfOrder) {
+            for (int prev = 0; prev < nDirs; prev++) {
+                if ((rootDevs[prev] == extraDevs[eIdx] && rootInos[prev] == extraInos[eIdx]) ||
+                    pathsOverlap(realRoots[prev], realExtra[eIdx])) {
+                    fprintf(stderr, "[FAIL] --extra-text-dir %s overlaps --dir %s\n",
+                            extraDirs[eIdx], dirs[prev]);
+                    return 1;
+                }
+            }
+        }
+    }
+
     VelaDocsBuilder db;
     velaDocsBuilderInit(&db);
     ChunkTexts ct = {0};
     ExtractCounts ec = {0};
 
-    for (int dIdx = 0; dIdx < nDirs && !gPackStop; dIdx++) {
+    if (usePdfOrder) {
+        int rootFd = open(realRoots[0], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (rootFd < 0) {
+            fprintf(stderr, "[FAIL] Cannot open directory %s\n", realRoots[0]);
+            destroyChunkTexts(&ct);
+            velaDocsBuilderDestroy(&db);
+            return 1;
+        }
+        VelaPdfOrderCfg ocfg = {
+            .rootDirFd = rootFd,
+            .realRoot = realRoots[0],
+            .absPaths = absPaths,
+            .pdfTextDir = pdfTextDir,
+            .orderTsvPath = pdfOrderPath,
+            .chunkLines = (uint32_t)chunkLines,
+            .pdfOverlap = (uint32_t)pdfOverlap,
+            .maxPdfBytes = maxPdfMb * (1024ULL * 1024ULL),
+            .cancelFlag = &gPackStop
+        };
+        PdfOrderAdapter ad = { .db = &db, .ct = &ct };
+        uint32_t pdfsDone = 0, pdfChunks = 0;
+        int orc = velaPdfIngestFromOrder(&ocfg, onOrderPdfChunk, onOrderPdfEnd, &ad,
+                                         &pdfsDone, &pdfChunks);
+        close(rootFd);
+        if (orc == -2 || gPackStop) {
+            fprintf(stderr, "[NOTE] Interrupted during PDF sidecar ingest\n");
+            destroyChunkTexts(&ct);
+            velaDocsBuilderDestroy(&db);
+            return (gPackSig == SIGTERM) ? 143 : 130;
+        }
+        if (orc != 0) {
+            fprintf(stderr, "[FAIL] PDF sidecar manifest ingest failed (%s)\n", strerror(errno));
+            destroyChunkTexts(&ct);
+            velaDocsBuilderDestroy(&db);
+            return 1;
+        }
+        fprintf(stderr, "[NOTE] pdf-sidecars: pdfs=%u chunks=%u\n", pdfsDone, pdfChunks);
+    } else for (int dIdx = 0; dIdx < nDirs && !gPackStop; dIdx++) {
         int rootFd = open(realRoots[dIdx], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (rootFd < 0) {
             fprintf(stderr, "[FAIL] Cannot open directory %s\n", realRoots[dIdx]);
@@ -1458,6 +1840,74 @@ static int cmdIngest(int argc, char **argv) {
         free(fl.paths);
     }
 
+    /* Scan repeatable --extra-text-dir roots (non-PDF code/docs/CSV/DOCX/PPTX only). */
+    for (int eIdx = 0; eIdx < nExtraDirs && !gPackStop; eIdx++) {
+        int rootFd = open(realExtra[eIdx], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (rootFd < 0) {
+            fprintf(stderr, "[FAIL] Cannot open directory %s\n", realExtra[eIdx]);
+            destroyChunkTexts(&ct);
+            velaDocsBuilderDestroy(&db);
+            return 1;
+        }
+        FileList fl = {0};
+        if (scanDirFd(rootFd, "", false, &fl) != 0) {
+            fprintf(stderr, "[FAIL] Error scanning %s\n", realExtra[eIdx]);
+            close(rootFd);
+            for (size_t i = 0; i < fl.count; i++) free(fl.paths[i]);
+            free(fl.paths);
+            destroyChunkTexts(&ct);
+            velaDocsBuilderDestroy(&db);
+            return 1;
+        }
+        if (fl.count > 1) qsort(fl.paths, fl.count, sizeof(char *), cmpStrPtr);
+
+        for (size_t i = 0; i < fl.count && !gPackStop; i++) {
+            char dispBuf[PATH_MAX];
+            if (snprintf(dispBuf, sizeof(dispBuf), "%s/%s", realExtra[eIdx], fl.paths[i]) >= (int)sizeof(dispBuf)) {
+                continue;
+            }
+            const char *baseName = strrchr(fl.paths[i], '/');
+            baseName = baseName ? (baseName + 1) : fl.paths[i];
+            FileKind kind = classifyFile(baseName, false);
+            int crc = chunkFile(rootFd, fl.paths[i], dispBuf, kind,
+                                (uint32_t)chunkLines, (uint32_t)overlap, &db, &ct, &ec);
+            if (crc == -2) break;
+            if (crc != 0) {
+                close(rootFd);
+                fprintf(stderr, "[FAIL] Error chunking %s\n", dispBuf);
+                for (size_t j = 0; j < fl.count; j++) free(fl.paths[j]);
+                free(fl.paths);
+                destroyChunkTexts(&ct);
+                velaDocsBuilderDestroy(&db);
+                return 1;
+            }
+        }
+        close(rootFd);
+        for (size_t i = 0; i < fl.count; i++) free(fl.paths[i]);
+        free(fl.paths);
+    }
+
+    if (extraOcrTsv && !gPackStop) {
+        uint32_t ocrImgFiles = 0;
+        int orc = ingestExtraOcrTsv(extraOcrTsv, pdfTextDir, (uint32_t)chunkLines,
+                                    (uint32_t)overlap, &db, &ct, &ocrImgFiles);
+        if (orc == -2 || gPackStop) {
+            fprintf(stderr, "[NOTE] Interrupted during loose-image OCR ingest\n");
+            destroyChunkTexts(&ct);
+            velaDocsBuilderDestroy(&db);
+            return (gPackSig == SIGTERM) ? 143 : 130;
+        }
+        if (orc != 0) {
+            fprintf(stderr, "[FAIL] Loose-image OCR sidecar ingest failed (%s)\n", strerror(errno));
+            destroyChunkTexts(&ct);
+            velaDocsBuilderDestroy(&db);
+            return 1;
+        }
+        if (ocrImgFiles > 0u) {
+            fprintf(stderr, "[NOTE] loose-image-ocr: files=%u\n", ocrImgFiles);
+        }
+    }
+
     if (ec.ok + ec.truncated + ec.failed + ec.timeout > 0) {
         fprintf(stderr, "[NOTE] extract: ok=%zu truncated=%zu failed=%zu timeout=%zu\n",
                 ec.ok, ec.truncated, ec.failed, ec.timeout);
@@ -1494,20 +1944,33 @@ static int cmdIngest(int argc, char **argv) {
     bool hasExplicitUrl = (embedUrl && embedUrl[0]) || (envUrl && envUrl[0]);
     bool defaultServerUp = (!hasExplicitUrl) && loopbackPortListening(8099);
 
-    uint32_t embedBackend = VELA_BACKEND_CPU;
-    if (hasExplicitUrl || defaultServerUp) {
-        embedBackend = VELA_BACKEND_EXT;
-    } else {
+    uint32_t detectedLocalBackend = VELA_BACKEND_CPU;
+    {
         const char *nglEnv = getenv("VELA_LLAMA_NGL");
         uint64_t nglV = 0;
         if (nglEnv && nglEnv[0] && parseU64Strict(nglEnv, &nglV) == 0 && nglV > 0) {
             const char *binOpt = (serverBin && serverBin[0]) ? serverBin : getenv("VELA_LLAMA_SERVER");
             if (!binOpt || !binOpt[0]) binOpt = "/home/zero/.local/velaLlama/llama-server";
             char binReal[PATH_MAX];
-            if (realpath(binOpt, binReal) && strstr(binReal, "LlamaVk") != NULL) {
-                embedBackend = VELA_BACKEND_VK;
+            if (realpath(binOpt, binReal) && strstr(binReal, "/velaLlamaVk/") != NULL) {
+                detectedLocalBackend = VELA_BACKEND_VK;
             }
         }
+    }
+
+    uint32_t embedBackend = VELA_BACKEND_CPU;
+    if (hasExplicitBackend) {
+        if (!hasExplicitUrl && !defaultServerUp && explicitBackend != detectedLocalBackend) {
+            fprintf(stderr, "[FAIL] --embed-backend does not match local llama-server/VELA_LLAMA_NGL configuration\n");
+            destroyChunkTexts(&ct);
+            velaDocsBuilderDestroy(&db);
+            return 1;
+        }
+        embedBackend = explicitBackend;
+    } else if (hasExplicitUrl || defaultServerUp) {
+        embedBackend = VELA_BACKEND_EXT;
+    } else {
+        embedBackend = detectedLocalBackend;
     }
 
     if (!hasExplicitUrl && !defaultServerUp) {
@@ -1531,6 +1994,13 @@ static int cmdIngest(int argc, char **argv) {
             return (gPackSig == SIGTERM) ? 143 : 130;
         }
         if (orc == 0) {
+            if (hasExplicitUrl && emb.serverPid >= 0) {
+                fprintf(stderr, "[FAIL] Unexpected local embedder spawn when --embed-url was specified\n");
+                velaEmbedClose(&emb);
+                destroyChunkTexts(&ct);
+                velaDocsBuilderDestroy(&db);
+                return 1;
+            }
             embOpen = true;
             int idRc = computeClientModelId(&emb, dim, modelId);
             if (idRc == -2 || gPackStop) {
@@ -1552,9 +2022,20 @@ static int cmdIngest(int argc, char **argv) {
         }
     }
 
+    if (hasPinnedTextModelId && (!useManifest || !sha256Equal(modelId, pinnedTextModelId))) {
+        fprintf(stderr, "[FAIL] Embedder modelId does not match --text-model-id\n");
+        if (embOpen) velaEmbedClose(&emb);
+        destroyChunkTexts(&ct);
+        velaDocsBuilderDestroy(&db);
+        return 1;
+    }
+
     VelaManifest man = {0};
     if (useManifest) {
         manLoad(manPath, dim, embedBackend, modelId, &man);
+        for (int sIdx = 0; sIdx < nSeedManifests; sIdx++) {
+            manMergeFile(seedManifests[sIdx], dim, embedBackend, modelId, &man);
+        }
     }
 
     size_t vecStride = (size_t)dim * sizeof(float);
@@ -1614,65 +2095,195 @@ static int cmdIngest(int argc, char **argv) {
                 return 1;
             }
             embOpen = true;
+            if (hasExplicitUrl && emb.serverPid >= 0) {
+                fprintf(stderr, "[FAIL] Unexpected local embedder spawn when --embed-url was specified\n");
+                velaEmbedClose(&emb);
+                free(groupLoaded); free(vecs);
+                manDestroy(&man);
+                destroyChunkTexts(&ct);
+                velaDocsBuilderDestroy(&db);
+                return 1;
+            }
+            if (emb.serverPid < 0) {
+                if (!hasExplicitUrl && embedBackend != VELA_BACKEND_EXT) {
+                    fprintf(stderr, "[FAIL] Lazy open attached to foreign server while local backend was expected\n");
+                    velaEmbedClose(&emb);
+                    free(groupLoaded); free(vecs);
+                    manDestroy(&man);
+                    destroyChunkTexts(&ct);
+                    velaDocsBuilderDestroy(&db);
+                    return 1;
+                }
+                if (useManifest) {
+                    uint8_t liveId[VELA_HASH_BYTES];
+                    int idRc = computeClientModelId(&emb, dim, liveId);
+                    if (idRc == -2 || gPackStop) {
+                        velaEmbedClose(&emb);
+                        free(groupLoaded); free(vecs);
+                        manDestroy(&man);
+                        destroyChunkTexts(&ct);
+                        velaDocsBuilderDestroy(&db);
+                        return (gPackSig == SIGTERM) ? 143 : 130;
+                    }
+                    if (idRc != 0 || !sha256Equal(liveId, modelId)) {
+                        fprintf(stderr, "[FAIL] Foreign embedding server identity mismatch on lazy open\n");
+                        velaEmbedClose(&emb);
+                        free(groupLoaded); free(vecs);
+                        manDestroy(&man);
+                        destroyChunkTexts(&ct);
+                        velaDocsBuilderDestroy(&db);
+                        return 1;
+                    }
+                }
+            }
         }
         velaEmbedSetCancelFlag(&emb, &gPackStop);
 
-        size_t doneNew = 0;
-        const size_t batchSz = 16;
-        for (size_t g = 0; g < ct.nFileGroups && !embErr && !gPackStop; g++) {
-            if (groupLoaded[g]) continue;
+        /* Cross-file embed batching (C7 + S-H7): cap both count (32) and total payload bytes (12 KiB). */
+        enum { crossBatchCap = 32, crossBatchMaxBytes = 12288 };
+        float *batchBuf = malloc((size_t)crossBatchCap * (size_t)dim * sizeof(float));
+        uint32_t *groupDone = calloc(ct.nFileGroups ? ct.nFileGroups : 1u, sizeof(uint32_t));
+        if (!batchBuf || !groupDone) {
+            free(groupDone);
+            free(batchBuf);
+            embErr = 1;
+        } else {
+            const char *bTexts[crossBatchCap];
+            size_t bGroup[crossBatchCap];
+            uint32_t bChunk[crossBatchCap];
+            uint32_t bCount = 0;
+            size_t bBytes = 0;
+            size_t doneNew = 0;
 
-            /* Identical file group already embedded earlier in this same run: copy from cache (P0-1). */
-            if (useManifest) {
-                int hit = manFind(&man, ct.fileHashes[g], ct.fileGroupCount[g]);
-                if (hit >= 0) {
-                    memcpy(vecs + (size_t)ct.fileGroupStart[g] * dim, man.entries[hit].vecs,
-                           (size_t)ct.fileGroupCount[g] * vecStride);
-                    man.entries[hit].used = true;
-                    groupLoaded[g] = 1;
-                    cachedFiles++;
-                    continue;
-                }
-            }
+            for (size_t g = 0; g <= ct.nFileGroups && !embErr && !gPackStop; g++) {
+                bool flushOnly = (g == ct.nFileGroups);
+                bool needGroup = false;
 
-            uint32_t gStart = ct.fileGroupStart[g];
-            uint32_t gCnt   = ct.fileGroupCount[g];
-            for (uint32_t off = 0; off < gCnt; off += (uint32_t)batchSz) {
-                uint32_t cnt = (gCnt - off > (uint32_t)batchSz) ? (uint32_t)batchSz : (gCnt - off);
-                float *dst = vecs + (size_t)(gStart + off) * dim;
-                size_t nVals = (size_t)cnt * (size_t)dim;
-                for (size_t vi = 0; vi < nVals; vi++) dst[vi] = NAN;
-                int brc = velaEmbedBatch(&emb, (const char *const *)(ct.texts + gStart + off), cnt,
-                                         dim, dst);
-                if (brc == 0) {
-                    for (size_t vi = 0; vi < nVals; vi++) {
-                        if (!isfinite(dst[vi])) { brc = -1; break; }
+                if (!flushOnly && !groupLoaded[g]) {
+                    /* If an identical group is already in-flight in the current batch, flush first so it hits cache. */
+                    bool dupInBatch = false;
+                    for (uint32_t k = 0; k < bCount; k++) {
+                        size_t pg = bGroup[k];
+                        if (pg != g && ct.fileGroupCount[pg] == ct.fileGroupCount[g] &&
+                            sha256Equal(ct.fileHashes[pg], ct.fileHashes[g])) {
+                            dupInBatch = true;
+                            break;
+                        }
                     }
-                }
-                if (brc != 0) {
-                    if (brc == -2 || gPackStop) {
-                        fprintf(stderr, "\n[NOTE] Interrupted: saving %zu cached entries to %s\n",
-                                man.count, manPath);
-                    } else {
-                        fprintf(stderr, "[FAIL] Embedding failed at chunk %u..%u\n",
-                                gStart + off, gStart + off + cnt - 1u);
+                    if (dupInBatch && bCount > 0u) {
+                        size_t nVals = (size_t)bCount * (size_t)dim;
+                        for (size_t vi = 0; vi < nVals; vi++) batchBuf[vi] = NAN;
+                        int brc = velaEmbedBatch(&emb, bTexts, bCount, dim, batchBuf);
+                        if (brc == 0) {
+                            for (size_t vi = 0; vi < nVals; vi++) {
+                                if (!isfinite(batchBuf[vi])) { brc = -1; break; }
+                            }
+                        }
+                        if (brc != 0) {
+                            if (brc == -2 || gPackStop) {
+                                fprintf(stderr, "\n[NOTE] Interrupted: saving %zu cached entries to %s\n",
+                                        man.count, manPath);
+                            } else {
+                                fprintf(stderr, "[FAIL] Cross-file embedding batch failed\n");
+                            }
+                            embErr = 1;
+                            break;
+                        }
+                        for (uint32_t k = 0; k < bCount; k++) {
+                            memcpy(vecs + (size_t)bChunk[k] * dim, batchBuf + (size_t)k * dim, vecStride);
+                            size_t bg = bGroup[k];
+                            groupDone[bg]++;
+                            if (groupDone[bg] == ct.fileGroupCount[bg]) {
+                                groupLoaded[bg] = 1;
+                                if (useManifest && ct.fileGroupCount[bg] <= VELA_MAN_MAX_CHUNKS) {
+                                    (void)manPut(&man, ct.fileHashes[bg], ct.fileGroupCount[bg],
+                                                 vecs + (size_t)ct.fileGroupStart[bg] * dim, true);
+                                }
+                            }
+                        }
+                        doneNew += bCount;
+                        bCount = 0;
+                        bBytes = 0;
                     }
-                    embErr = 1;
-                    break;
+
+                    if (useManifest) {
+                        int hit = manFind(&man, ct.fileHashes[g], ct.fileGroupCount[g]);
+                        if (hit >= 0) {
+                            memcpy(vecs + (size_t)ct.fileGroupStart[g] * dim, man.entries[hit].vecs,
+                                   (size_t)ct.fileGroupCount[g] * vecStride);
+                            man.entries[hit].used = true;
+                            groupLoaded[g] = 1;
+                            cachedFiles++;
+                            continue;
+                        }
+                    }
+                    needGroup = true;
                 }
-                doneNew += cnt;
+
+                uint32_t gStart = needGroup ? ct.fileGroupStart[g] : 0u;
+                uint32_t gCnt   = needGroup ? ct.fileGroupCount[g] : 0u;
+                uint32_t off = 0u;
+
+                while ((needGroup && off < gCnt) || (flushOnly && bCount > 0u)) {
+                    while (needGroup && off < gCnt && bCount < (uint32_t)crossBatchCap) {
+                        size_t cLen = strlen(ct.texts[gStart + off]);
+                        if (bCount > 0u && bBytes + cLen > (size_t)crossBatchMaxBytes) {
+                            break;
+                        }
+                        bTexts[bCount] = ct.texts[gStart + off];
+                        bGroup[bCount] = g;
+                        bChunk[bCount] = gStart + off;
+                        bBytes += cLen;
+                        bCount++;
+                        off++;
+                    }
+                    bool needFlush = flushOnly || bCount >= (uint32_t)crossBatchCap ||
+                                     (needGroup && off < gCnt);
+                    if (needFlush && bCount > 0u) {
+                        size_t nVals = (size_t)bCount * (size_t)dim;
+                        for (size_t vi = 0; vi < nVals; vi++) batchBuf[vi] = NAN;
+                        int brc = velaEmbedBatch(&emb, bTexts, bCount, dim, batchBuf);
+                        if (brc == 0) {
+                            for (size_t vi = 0; vi < nVals; vi++) {
+                                if (!isfinite(batchBuf[vi])) { brc = -1; break; }
+                            }
+                        }
+                        if (brc != 0) {
+                            if (brc == -2 || gPackStop) {
+                                fprintf(stderr, "\n[NOTE] Interrupted: saving %zu cached entries to %s\n",
+                                        man.count, manPath);
+                            } else {
+                                fprintf(stderr, "[FAIL] Embedding failed at chunk %u\n", bChunk[0]);
+                            }
+                            embErr = 1;
+                            break;
+                        }
+                        for (uint32_t k = 0; k < bCount; k++) {
+                            memcpy(vecs + (size_t)bChunk[k] * dim, batchBuf + (size_t)k * dim, vecStride);
+                            size_t bg = bGroup[k];
+                            groupDone[bg]++;
+                            if (groupDone[bg] == ct.fileGroupCount[bg]) {
+                                groupLoaded[bg] = 1;
+                                if (useManifest && ct.fileGroupCount[bg] <= VELA_MAN_MAX_CHUNKS) {
+                                    (void)manPut(&man, ct.fileHashes[bg], ct.fileGroupCount[bg],
+                                                 vecs + (size_t)ct.fileGroupStart[bg] * dim, true);
+                                }
+                            }
+                        }
+                        doneNew += bCount;
+                        bCount = 0;
+                        bBytes = 0;
+                        if (doneNew % 64u < (uint32_t)crossBatchCap && uncachedChunks > 64u) {
+                            fprintf(stderr, "  embedded %zu/%zu new chunks (%zu files cached)\r",
+                                    doneNew, uncachedChunks, cachedFiles);
+                            fflush(stderr);
+                        }
+                    }
+                    if (flushOnly) break;
+                }
             }
-            if (!embErr) {
-                groupLoaded[g] = 1;
-                if (useManifest && gCnt <= VELA_MAN_MAX_CHUNKS) {
-                    (void)manPut(&man, ct.fileHashes[g], gCnt, vecs + (size_t)gStart * dim, true);
-                }
-                if (doneNew % 64u < batchSz && uncachedChunks > 64u) {
-                    fprintf(stderr, "  embedded %zu/%zu new chunks (%zu files cached)\r",
-                            doneNew, uncachedChunks, cachedFiles);
-                    fflush(stderr);
-                }
-            }
+            free(groupDone);
+            free(batchBuf);
         }
         if (uncachedChunks > 64u) fprintf(stderr, "\n");
     }
@@ -1680,8 +2291,8 @@ static int cmdIngest(int argc, char **argv) {
     if (embOpen) velaEmbedClose(&emb);
 
     if (useManifest && man.count > 0) {
-        /* Prune stale entries on clean completion; keep all entries on interrupt for resume. */
-        bool pruneStale = (!embErr && !gPackStop);
+        /* Retain prior entries on progressive PDF manifests or interrupt; prune on normal full runs. */
+        bool pruneStale = (!embErr && !gPackStop && !usePdfOrder);
         if (manSave(manPath, &man, pruneStale) != 0) {
             fprintf(stderr, "[WARNING] manifest save failed (%s): %s\n", manPath, strerror(errno));
         }
@@ -1747,15 +2358,149 @@ static int cmdIngest(int argc, char **argv) {
     return 0;
 }
 
+static int cmdPackVecs(int argc, char **argv) {
+    VelaPackVecsCfg cfg = { .fmt = VELA_FMT_INT8 };
+    uint64_t clusters = 0;
+
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--fvecs") == 0 && i + 1 < argc) cfg.fvecsPath = argv[++i];
+        else if (strcmp(argv[i], "--docs-tsv") == 0 && i + 1 < argc) cfg.docsTsvPath = argv[++i];
+        else if (strcmp(argv[i], "--vis-digests") == 0 && i + 1 < argc) cfg.visDigestsPathOpt = argv[++i];
+        else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) cfg.outPrefix = argv[++i];
+        else if (strcmp(argv[i], "--clusters") == 0 && i + 1 < argc) {
+            if (parseU64Strict(argv[++i], &clusters) != 0 || clusters > VELA_INDEX_MAX_BUCKETS) {
+                usage(); return 1;
+            }
+            cfg.clustersOpt = (uint32_t)clusters;
+        } else if (strcmp(argv[i], "--fmt") == 0 && i + 1 < argc) {
+            i++;
+            if (strcmp(argv[i], "int8") == 0) cfg.fmt = VELA_FMT_INT8;
+            else if (strcmp(argv[i], "int4") == 0) cfg.fmt = VELA_FMT_INT4;
+            else { usage(); return 1; }
+        } else { usage(); return 1; }
+    }
+    if (!cfg.fvecsPath || !cfg.docsTsvPath || !cfg.outPrefix) { usage(); return 1; }
+
+    VelaPackStats st = {0};
+    uint32_t kClusters = 0, nFiles = 0;
+    if (velaPackVisualVecs(&cfg, &st, &kClusters, &nFiles) != 0) {
+        fprintf(stderr, "[FAIL] velaPack pack-vecs failed (%s)\n", strerror(errno));
+        return 1;
+    }
+
+    char ancHex[65];
+    velaHashToHex(st.anchorHash, ancHex);
+    printf("[PASS] velaPack pack-vecs: files=%u vecs=%llu dim=%u pages=%llu clusters=%u fmt=%s scale=%.6f anchor=%s\n",
+           nFiles, (unsigned long long)st.nVecs, st.dim,
+           (unsigned long long)st.nPages, kClusters,
+           (cfg.fmt == VELA_FMT_INT4) ? "int4" : "int8", st.scale, ancHex);
+    return 0;
+}
+
+static int parseFloatStrict(const char *s, float *out) {
+    if (!s || !s[0] || isspace((unsigned char)s[0])) return -1;
+    errno = 0;
+    char *end = NULL;
+    float v = strtof(s, &end);
+    if (errno != 0 || !end || *end != '\0' || !isfinite(v)) return -1;
+    *out = v;
+    return 0;
+}
+
+static int cmdBundle(int argc, char **argv) {
+    const char *textPfx = NULL, *visPfx = NULL, *outPath = NULL;
+    const char *tmHex = NULL, *vmHex = NULL, *tauStr = NULL;
+    bool centerVis = false;
+
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--text") == 0 && i + 1 < argc) textPfx = argv[++i];
+        else if (strcmp(argv[i], "--vis") == 0 && i + 1 < argc) visPfx = argv[++i];
+        else if (strcmp(argv[i], "--text-model-id") == 0 && i + 1 < argc) tmHex = argv[++i];
+        else if (strcmp(argv[i], "--vis-model-id") == 0 && i + 1 < argc) vmHex = argv[++i];
+        else if (strcmp(argv[i], "--vis-cos-tau") == 0 && i + 1 < argc) tauStr = argv[++i];
+        else if (strcmp(argv[i], "--center-vis") == 0) centerVis = true;
+        else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) outPath = argv[++i];
+        else { usage(); return 1; }
+    }
+    if (!textPfx || !tmHex || !outPath) { usage(); return 1; }
+
+    uint8_t tmId[VELA_HASH_BYTES], vmId[VELA_HASH_BYTES];
+    if (velaHexToHash(tmHex, tmId) != 0) {
+        fprintf(stderr, "[FAIL] Invalid --text-model-id hex\n");
+        return 1;
+    }
+
+    float tau = 0.0f;
+    if (visPfx) {
+        if (!vmHex || !tauStr || velaHexToHash(vmHex, vmId) != 0 ||
+            parseFloatStrict(tauStr, &tau) != 0 || tau < -1.0f || tau > 1.0f) {
+            fprintf(stderr, "[FAIL] --vis requires valid --vis-model-id and --vis-cos-tau in [-1,1]\n");
+            return 1;
+        }
+    } else if (vmHex || tauStr || centerVis) {
+        fprintf(stderr, "[FAIL] Visual bundle flags require --vis\n");
+        return 1;
+    }
+
+    VelaBundlePublishCfg cfg = {
+        .textPrefix = textPfx,
+        .visPrefix = visPfx,
+        .textModelId = tmId,
+        .visModelIdOpt = visPfx ? vmId : NULL,
+        .visCosTau = tau,
+        .centerVis = centerVis,
+        .outBundlePath = outPath
+    };
+    VelaBundleHdr hdr;
+    if (velaBundlePublish(&cfg, &hdr) != 0) {
+        fprintf(stderr, "[FAIL] velaPack bundle publish failed (%s)\n", strerror(errno));
+        return 1;
+    }
+
+    char bHex[65];
+    velaHashToHex(hdr.bundleHash, bHex);
+    printf("[PASS] velaPack bundle: hasVis=%s centerVis=%s tau=%.6f bundleHash=%s\n",
+           visPfx ? "YES" : "NO", centerVis ? "YES" : "NO",
+           (double)hdr.visCosTau, bHex);
+    return 0;
+}
+
 static int cmdVerify(int argc, char **argv) {
     const char *prefix = NULL;
     const char *ancHex = NULL;
+    const char *bundlePath = NULL;
+    const char *bundleHashHex = NULL;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--prefix") == 0 && i + 1 < argc) prefix = argv[++i];
         else if ((strcmp(argv[i], "--anchor") == 0 || strcmp(argv[i], "--root") == 0) && i + 1 < argc) ancHex = argv[++i];
+        else if (strcmp(argv[i], "--bundle") == 0 && i + 1 < argc) bundlePath = argv[++i];
+        else if (strcmp(argv[i], "--bundle-hash") == 0 && i + 1 < argc) bundleHashHex = argv[++i];
         else { usage(); return 1; }
     }
-    if (!prefix) { usage(); return 1; }
+    if (bundlePath) {
+        if (prefix || ancHex) { usage(); return 1; }
+        uint8_t bPin[VELA_HASH_BYTES];
+        const uint8_t *bPinPtr = NULL;
+        if (bundleHashHex) {
+            if (velaHexToHash(bundleHashHex, bPin) != 0) {
+                fprintf(stderr, "[FAIL] Invalid --bundle-hash hex\n");
+                return 1;
+            }
+            bPinPtr = bPin;
+        }
+        VelaBundleVerifyReport rep = {0};
+        if (velaBundleVerify(bundlePath, bPinPtr, &rep) != 0) {
+            fprintf(stderr, "[FAIL] velaBundleVerify failed on %s\n", bundlePath);
+            return 1;
+        }
+        char bHex[65];
+        velaHashToHex(rep.hdr.bundleHash, bHex);
+        printf("[PASS] velaPack verify --bundle: textPages=%llu visPages=%llu hasVis=%s pinned=%s bundleHash=%s\n",
+               (unsigned long long)rep.textPages, (unsigned long long)rep.visPages,
+               rep.hasVis ? "YES" : "NO", bPinPtr ? "YES" : "NO", bHex);
+        return 0;
+    }
+    if (!prefix || bundleHashHex) { usage(); return 1; }
 
     uint8_t pinned[VELA_HASH_BYTES];
     const uint8_t *pinPtr = NULL;
@@ -1835,10 +2580,12 @@ static int cmdVerify(int argc, char **argv) {
 int main(int argc, char **argv) {
     ensureStdFds();
     if (argc < 2) { usage(); return 1; }
-    if (strcmp(argv[1], "build")  == 0) return cmdBuild(argc, argv);
-    if (strcmp(argv[1], "import") == 0) return cmdImport(argc, argv);
-    if (strcmp(argv[1], "ingest") == 0) return cmdIngest(argc, argv);
-    if (strcmp(argv[1], "verify") == 0) return cmdVerify(argc, argv);
+    if (strcmp(argv[1], "build")     == 0) return cmdBuild(argc, argv);
+    if (strcmp(argv[1], "import")    == 0) return cmdImport(argc, argv);
+    if (strcmp(argv[1], "pack-vecs") == 0) return cmdPackVecs(argc, argv);
+    if (strcmp(argv[1], "bundle")    == 0) return cmdBundle(argc, argv);
+    if (strcmp(argv[1], "ingest")    == 0) return cmdIngest(argc, argv);
+    if (strcmp(argv[1], "verify")    == 0) return cmdVerify(argc, argv);
     usage();
     return 1;
 }

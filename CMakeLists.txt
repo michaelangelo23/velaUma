@@ -25,6 +25,9 @@ add_library(velaCore STATIC
     src/crypto/velaShaNi.c
     src/storage/velaFormat.c
     src/storage/velaDocs.c
+    src/storage/velaBundle.c
+    src/storage/velaBundleOps.c
+    src/storage/velaVisQuery.c
     src/embed/velaEmbed.c
     src/index/velaTopK.c
     src/index/velaPipe.c
@@ -121,3 +124,7 @@ target_compile_definitions(testCore PRIVATE VELA_SHADER_DIR="${CMAKE_BINARY_DIR}
 target_link_libraries(testCore PRIVATE velaCore)
 add_dependencies(testCore velaInt4Shader velaInt8Shader)
 add_test(NAME testCore COMMAND testCore)
+
+add_executable(testV22 tests/testV22.c)
+target_link_libraries(testV22 PRIVATE velaCore)
+add_test(NAME testV22 COMMAND testV22)

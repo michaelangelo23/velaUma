@@ -3,6 +3,8 @@
 #endif
 
 #include "gateStats.h"
+#include "velaBundle.h"
+#include "velaBundleOps.h"
 #include "velaDocs.h"
 #include "velaEmbed.h"
 #include "velaFormat.h"
@@ -10,6 +12,7 @@
 #include "velaPipe.h"
 #include "velaRing.h"
 #include "velaTopK.h"
+#include "velaVisQuery.h"
 #include "velaVk.h"
 
 #include <errno.h>
@@ -51,6 +54,9 @@ static sigset_t gStopSet;
 typedef struct {
     const char *prefix;
     const char *anchor;
+    const char *bundlePath;
+    const char *bundleHash;
+    const char *textModelIdHex;
     const char *rootDir;
     const char *text;
     const char *fvec;
@@ -61,20 +67,30 @@ typedef struct {
     uint64_t    qIdx;
     uint32_t    top;
     uint32_t    nProbe;
+    uint32_t    figures;
+    uint32_t    rrfK;
+    int         visCenterMode; /* 0=auto, 1=on, 2=off */
+    bool        rrf;
+    bool        noVisual;
+    bool        reportClamp;
     bool        chunks;
     bool        full;
     bool        interactive;
     bool        verbose;
+    bool        compact;
     bool        hasQIdx;
 } Options;
 
 typedef struct {
     int32_t     score;
+    float       cosEst;
+    float       rrfScore;
     uint64_t    origId;
     uint64_t    packedId;
     uint32_t    fileIdx;
     uint32_t    startLine;
     uint32_t    endLine;
+    bool        isVis;
     const char *path;
     const char *snippet;
 } DisplayHit;
@@ -91,22 +107,54 @@ typedef struct {
 } QueryResult;
 
 typedef struct {
+    VelaTopK   tk;
+    uint8_t    query[VELA_MAX_DIM];
+    float      queryScale;
+    uint32_t   clampedDims;
+    uint32_t   nProbe;
+    uint32_t   nPages;
+    uint32_t   nAll;
+    uint32_t   nPass;
+    DisplayHit allHits[VELA_MAX_TOPK];
+    uint32_t   passIdx[VELA_MAX_TOPK];
+    double     ivfMs;
+    double     rerankMs;
+    bool       ran;
+} VisQueryResult;
+
+typedef struct {
     Options         opt;
+    VelaBundleHdr   bundle;
+    bool            isBundle;
+    uint8_t         expectedModelId[VELA_HASH_BYTES];
+    bool            hasExpectedModelId;
     VelaMeta        meta;
     VelaIndex       idx;
     VelaDocs        docs;
+    VelaMeta        visMeta;
+    VelaIndex       visIdx;
+    VelaDocs        visDocs;
     VelaEmbedClient emb;
     VkCtx           ctx;
     VelaRing        ring;
     VelaVkEngine    vk;
     int             shardFd;
+    int             visShardFd;
     int             rootFd;
     char            realRoot[PATH_MAX];
     bool            hasIdx;
     bool            hasDocs;
+    bool            hasVis;
+    bool            visHasIdx;
+    bool            visHasDocs;
     uint64_t       *pages;
     uint32_t        pageCap;
+    uint64_t       *visPages;
+    uint32_t        visPageCap;
     QueryResult     last;
+    VisQueryResult  lastVis;
+    DisplayHit      rrfHits[VELA_MAX_TOPK];
+    uint32_t        nRrfHits;
     uint64_t        queries;
     uint64_t        verifiedPages;
 } QuerySession;
@@ -122,6 +170,7 @@ typedef struct {
 typedef struct {
     char dir[proofPathCap];
     char path[proofPathCap];
+    char visPath[proofPathCap];
     int  parentFd;
     bool created;
 } PrivateProof;
@@ -162,10 +211,13 @@ static int installStopSignals(void) {
 
 static void usage(void) {
     fprintf(stderr,
-        "usage: velaQuery --index PREFIX [--anchor HEX64] [--root-dir DIR]\n"
+        "usage: velaQuery (--index PREFIX [--anchor HEX64] | --bundle FILE.vbundle [--bundle-hash HEX64])\n"
+        "         [--root-dir DIR | --source-root DIR] [--text-model-id HEX64]\n"
         "         [--text \"query\" | --fvec-file FILE.fvecs [--qidx N] | --interactive]\n"
         "         [--embed-url URL] [--model GGUF] [--llama-server BIN]\n"
-        "         [--top K] [--nprobe P] [--chunks] [--full-scan] [--verbose] [--proof OUT.vprf]\n"
+        "         [--top K] [--nprobe P] [--figures N] [--rrf|--fuse] [--rrf-k K]\n"
+        "         [--visual-center auto|on|off] [--no-visual] [--report-clamp]\n"
+        "         [--chunks] [--full-scan] [--compact] [--verbose] [--proof OUT.vprf]\n"
         "  (omitting --text and --fvec-file enters conversational prompt mode)\n");
 }
 
@@ -195,7 +247,8 @@ static bool cleanPath(const char *s, size_t cap) {
 }
 
 static bool validProofPath(const char *path) {
-    if (!cleanPath(path, proofPathCap)) return false;
+    /* Reserve 4 bytes for optional ".vis" sibling proof suffix (S-M9). */
+    if (!cleanPath(path, proofPathCap - 4u)) return false;
 
     const char *base = strrchr(path, '/');
     base = base ? base + 1 : path;
@@ -203,14 +256,17 @@ static bool validProofPath(const char *path) {
     if (!*base || strcmp(base, ".") == 0 || strcmp(base, "..") == 0)
         return false;
 
-    /* velaProofWriteEx appends .PID.SEQUENCE.tmp before rename. */
-    return strlen(base) + 36u <= NAME_MAX;
+    /* velaProofWriteEx appends .vis + .PID.SEQUENCE.tmp before rename. */
+    return strlen(base) + 40u <= NAME_MAX;
 }
 
 static int parseOptions(int argc, char **argv, Options *o) {
     *o = (Options){
         .top = 5,
-        .nProbe = 8
+        .nProbe = 8,
+        .figures = 3,
+        .rrfK = 60,
+        .visCenterMode = 0
     };
 
     for (int i = 1; i < argc; i++) {
@@ -220,9 +276,17 @@ static int parseOptions(int argc, char **argv, Options *o) {
             o->chunks = true;
         } else if (strcmp(arg, "--full-scan") == 0) {
             o->full = true;
+        } else if (strcmp(arg, "--rrf") == 0 || strcmp(arg, "--fuse") == 0) {
+            o->rrf = true;
+        } else if (strcmp(arg, "--no-visual") == 0) {
+            o->noVisual = true;
+        } else if (strcmp(arg, "--report-clamp") == 0) {
+            o->reportClamp = true;
         } else if (strcmp(arg, "--interactive") == 0 ||
                    strcmp(arg, "-i") == 0) {
             o->interactive = true;
+        } else if (strcmp(arg, "--compact") == 0) {
+            o->compact = true;
         } else if (strcmp(arg, "--verbose") == 0 ||
                    strcmp(arg, "-v") == 0) {
             o->verbose = true;
@@ -238,7 +302,17 @@ static int parseOptions(int argc, char **argv, Options *o) {
                        strcmp(arg, "--root") == 0) {
                 if (o->anchor) return -1;
                 o->anchor = value;
-            } else if (strcmp(arg, "--root-dir") == 0) {
+            } else if (strcmp(arg, "--bundle") == 0) {
+                if (o->bundlePath || !cleanPath(value, PATH_MAX)) return -1;
+                o->bundlePath = value;
+            } else if (strcmp(arg, "--bundle-hash") == 0) {
+                if (o->bundleHash || !*value) return -1;
+                o->bundleHash = value;
+            } else if (strcmp(arg, "--text-model-id") == 0) {
+                if (o->textModelIdHex || !*value) return -1;
+                o->textModelIdHex = value;
+            } else if (strcmp(arg, "--root-dir") == 0 ||
+                       strcmp(arg, "--source-root") == 0) {
                 if (o->rootDir || !cleanPath(value, PATH_MAX)) return -1;
                 o->rootDir = value;
             } else if (strcmp(arg, "--text") == 0) {
@@ -261,6 +335,19 @@ static int parseOptions(int argc, char **argv, Options *o) {
                     n == 0 || n > VELA_INDEX_MAX_BUCKETS)
                     return -1;
                 o->nProbe = (uint32_t)n;
+            } else if (strcmp(arg, "--figures") == 0) {
+                if (parseU64Strict(value, &n) != 0 || n > 32u)
+                    return -1;
+                o->figures = (uint32_t)n;
+            } else if (strcmp(arg, "--rrf-k") == 0) {
+                if (parseU64Strict(value, &n) != 0 || n == 0 || n > 10000u)
+                    return -1;
+                o->rrfK = (uint32_t)n;
+            } else if (strcmp(arg, "--visual-center") == 0) {
+                if (strcmp(value, "auto") == 0) o->visCenterMode = 0;
+                else if (strcmp(value, "on") == 0) o->visCenterMode = 1;
+                else if (strcmp(value, "off") == 0) o->visCenterMode = 2;
+                else return -1;
             } else if (strcmp(arg, "--proof") == 0) {
                 if (o->proof || !validProofPath(value)) return -1;
                 o->proof = value;
@@ -279,8 +366,12 @@ static int parseOptions(int argc, char **argv, Options *o) {
         }
     }
 
-    if (!cleanPath(o->prefix, PATH_MAX) ||
-        (o->text && o->fvec) ||
+    bool hasIdxArg = (o->prefix != NULL);
+    bool hasBdlArg = (o->bundlePath != NULL);
+    if (hasIdxArg == hasBdlArg) return -1;
+    if (hasIdxArg && (!cleanPath(o->prefix, PATH_MAX) || o->bundleHash)) return -1;
+    if (hasBdlArg && o->anchor) return -1;
+    if ((o->text && o->fvec) ||
         (o->interactive && (o->text || o->fvec)) ||
         (o->hasQIdx && !o->fvec))
         return -1;
@@ -306,10 +397,21 @@ static void printSanitized(const char *s) {
     if (*p) fputs(" [truncated]", stdout);
 }
 
+static void printSnippetStripped(const char *s) {
+    if (!s) return;
+    char disp[displayCap];
+    velaStripProvenance(s, disp, sizeof(disp), NULL, NULL);
+    printSanitized(disp);
+}
+
 static int makePath(char *out, size_t cap, const char *prefix,
                     const char *suffix) {
-    int n = snprintf(out, cap, "%s%s", prefix, suffix);
-    return n > 0 && (size_t)n < cap ? 0 : -1;
+    size_t lp = strlen(prefix);
+    size_t ls = strlen(suffix);
+    if (lp >= cap || ls >= cap - lp) return -1;
+    memcpy(out, prefix, lp);
+    memcpy(out + lp, suffix, ls + 1u);
+    return 0;
 }
 
 static int preadExact(int fd, void *buf, size_t len, off_t off) {
@@ -460,10 +562,8 @@ static int initRoot(QuerySession *qs) {
 
 /* Require the path to occupy a complete string-pool record.
    The v2 builder stores file paths and snippets consecutively. */
-static bool validHitPath(const QuerySession *qs, const DisplayHit *h) {
-    const VelaDocs *docs = &qs->docs;
-
-    if (!docs->strPool || !docs->filePathOff || !docs->chunks ||
+static bool validHitPathInDocs(const VelaDocs *docs, const DisplayHit *h) {
+    if (!docs || !docs->strPool || !docs->filePathOff || !docs->chunks ||
         h->fileIdx >= docs->hdr.nFiles)
         return false;
 
@@ -502,8 +602,9 @@ static bool validHitPath(const QuerySession *qs, const DisplayHit *h) {
     return boundary;
 }
 
-static int openHitFile(const QuerySession *qs, const DisplayHit *h) {
-    if (!validHitPath(qs, h)) return -1;
+static int openHitFileInDocs(const QuerySession *qs, const VelaDocs *docs,
+                             const DisplayHit *h) {
+    if (!validHitPathInDocs(docs, h)) return -1;
 
     const char *path = h->path;
     const char *rel = path;
@@ -593,29 +694,28 @@ static int previewLines(FILE *fp, uint64_t bytes,
     return ferror(fp) ? -1 : 0;
 }
 
-static void previewHitFile(const QuerySession *qs, uint32_t index) {
-    if (!qs->hasDocs || !qs->last.tk.items ||
-        !index || index > qs->last.nHits) {
-        printf("No result #%u to open (run a query first).\n", index);
-        return;
-    }
-
-    const DisplayHit *h = &qs->last.hits[index - 1u];
-    int fd = openHitFile(qs, h);
+static void previewSingleHit(const QuerySession *qs, const VelaDocs *docs,
+                             const DisplayHit *h) {
+    int fd = openHitFileInDocs(qs, docs, h);
     if (fd < 0) {
         if (!gCancel) printf("[FAIL] Cannot open or unsafe path\n");
         return;
     }
 
     const char *ext = strrchr(h->path, '.');
+    bool isPdf = ext && strcasecmp(ext, ".pdf") == 0;
+    bool isImg = ext && (strcasecmp(ext, ".png") == 0 ||
+                         strcasecmp(ext, ".jpg") == 0 ||
+                         strcasecmp(ext, ".jpeg") == 0 ||
+                         strcasecmp(ext, ".webp") == 0);
     bool csv = ext && (strcasecmp(ext, ".csv") == 0 ||
                        strcasecmp(ext, ".tsv") == 0);
-    bool extracted = ext && (strcasecmp(ext, ".pdf") == 0 ||
-                             strcasecmp(ext, ".docx") == 0 ||
-                             strcasecmp(ext, ".pptx") == 0);
+    bool extracted = isPdf || (ext && (strcasecmp(ext, ".docx") == 0 ||
+                                       strcasecmp(ext, ".pptx") == 0));
 
     uint64_t limit = extracted ? (512u * 1024u * 1024u)
-                   : (csv ? (64u * 1024u * 1024u) : (4u * 1024u * 1024u));
+                   : (isImg || csv) ? (64u * 1024u * 1024u)
+                   : (4u * 1024u * 1024u);
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
         st.st_size < 0 || (uint64_t)st.st_size > limit) {
@@ -626,14 +726,39 @@ static void previewHitFile(const QuerySession *qs, uint32_t index) {
 
     printf("--- ");
     printSanitized(h->path);
-    if (h->startLine)
-        printf(":%u-%u", h->startLine, h->endLine);
+    if (h->startLine) {
+        if (isPdf && h->startLine == h->endLine)
+            printf(" (page %u)", h->startLine);
+        else
+            printf(":%u-%u", h->startLine, h->endLine);
+    }
     printf(" ---\n");
+
+    if (h->isVis) {
+        int vrc = velaOpenVisualVerifyFd(fd, h->startLine, h->snippet, &gCancel, stdout);
+        close(fd);
+        if (vrc == -1 && !gCancel)
+            printf("[FAIL] Visual provenance verification failed\n");
+        printf("--- end ---\n");
+        return;
+    }
+
+    if (isPdf && h->startLine >= 1u && h->startLine == h->endLine) {
+        int prc = velaOpenPdfPageFd(fd, h->startLine, &gCancel, stdout);
+        close(fd);
+        if (prc == -1 && !gCancel) {
+            printf("  ");
+            printSnippetStripped(h->snippet);
+            putchar('\n');
+        }
+        printf("--- end ---\n");
+        return;
+    }
 
     if (extracted || !h->startLine) {
         close(fd);
         printf("  ");
-        printSanitized(h->snippet);
+        printSnippetStripped(h->snippet);
         printf("\n--- end ---\n");
         return;
     }
@@ -665,11 +790,59 @@ static void previewHitFile(const QuerySession *qs, uint32_t index) {
     printf("--- end ---\n");
 }
 
+static void previewHitFile(const QuerySession *qs, uint32_t index) {
+    if (qs->opt.rrf && qs->nRrfHits > 0u) {
+        if (!index || index > qs->nRrfHits) {
+            printf("No RRF result #%u to open (1..%u).\n", index, qs->nRrfHits);
+            return;
+        }
+        const DisplayHit *h = &qs->rrfHits[index - 1u];
+        previewSingleHit(qs, h->isVis ? &qs->visDocs : &qs->docs, h);
+        return;
+    }
+
+    if (!qs->hasDocs || !qs->last.tk.items ||
+        !index || index > qs->last.nHits) {
+        printf("No result #%u to open (run a query first).\n", index);
+        return;
+    }
+
+    previewSingleHit(qs, &qs->docs, &qs->last.hits[index - 1u]);
+}
+
+static void previewFigureHit(const QuerySession *qs, uint32_t figIndex) {
+    if (!qs->hasVis || !qs->visHasDocs || !qs->lastVis.ran ||
+        !figIndex || figIndex > qs->lastVis.nPass || figIndex > qs->opt.figures) {
+        uint32_t lim = qs->lastVis.nPass < qs->opt.figures ? qs->lastVis.nPass : qs->opt.figures;
+        printf("No figure F%u to open (1..%u).\n", figIndex, lim);
+        return;
+    }
+    const DisplayHit *h = &qs->lastVis.allHits[qs->lastVis.passIdx[figIndex - 1u]];
+    previewSingleHit(qs, &qs->visDocs, h);
+}
+
 static int openEmbedding(QuerySession *qs) {
     if (qs->emb.initialized) return gCancel ? -2 : 0;
 
-    return velaEmbedOpenEx(qs->opt.url, qs->opt.model,
-                           qs->opt.server, &gCancel, &qs->emb);
+    int rc = velaEmbedOpenEx(qs->opt.url, qs->opt.model,
+                             qs->opt.server, &gCancel, &qs->emb);
+    if (rc != 0) return rc;
+
+    if (qs->hasExpectedModelId) {
+        uint8_t liveId[VELA_HASH_BYTES];
+        int frc = velaEmbedFingerprint(&qs->emb, qs->meta.hdr.dim, liveId);
+        if (frc == -2 || gCancel) {
+            velaEmbedClose(&qs->emb);
+            return -2;
+        }
+        if (frc != 0 || !sha256Equal(liveId, qs->expectedModelId)) {
+            fprintf(stderr,
+                    "[FAIL] Query embedder modelId mismatch against pinned bundle textModelId\n");
+            velaEmbedClose(&qs->emb);
+            return -1;
+        }
+    }
+    return 0;
 }
 
 static int embedText(QuerySession *qs, const char *text, float *vec) {
@@ -863,12 +1036,288 @@ static const char *modeName(const QuerySession *qs) {
     return qs->opt.chunks ? "chunks" : "files";
 }
 
+static int rerankVis(QuerySession *qs, VisQueryResult *vr, uint32_t k,
+                     const char *proof) {
+    if (gCancel) return -2;
+    if (!qs->hasVis || !k || k > VELA_MAX_TOPK || !qs->visPages) return -1;
+
+    if (velaTopKInit(&vr->tk, k) != 0) return -1;
+
+    uint64_t t0 = nowMonoNs();
+    int rc = -1;
+
+    if (vr->nProbe != 0u) {
+        if (!qs->visHasIdx || vr->nProbe > qs->visIdx.hdr.nBuckets ||
+            velaIndexSelectPages(&qs->visIdx, vr->query, vr->nProbe,
+                                 qs->visPages, qs->visPageCap, &vr->nPages) != 0 ||
+            vr->nPages == 0u || vr->nPages > qs->visPageCap)
+            return gCancel ? -2 : -1;
+    } else {
+        if (qs->visMeta.hdr.nPages > UINT32_MAX) return -1;
+        vr->nPages = (uint32_t)qs->visMeta.hdr.nPages;
+        if (proof) {
+            if (vr->nPages > qs->visPageCap) return -1;
+            for (uint32_t i = 0; i < vr->nPages; i++) qs->visPages[i] = i;
+        }
+    }
+
+    uint64_t t1 = nowMonoNs();
+    if (gCancel) return -2;
+
+    if (vr->nProbe != 0u) {
+        rc = velaPipeCandRerankEx(&qs->vk, &qs->ring, qs->visShardFd,
+                                  &qs->visMeta, proof ? &qs->visIdx : NULL,
+                                  proof ? vr->nProbe : 0u,
+                                  qs->visPages, vr->nPages, vr->query,
+                                  k, proof, &vr->tk);
+    } else if (proof) {
+        rc = velaPipeCandRerank(&qs->vk, &qs->ring, qs->visShardFd,
+                                &qs->visMeta, qs->visPages, vr->nPages,
+                                vr->query, k, proof, &vr->tk);
+    } else {
+        const VelaPipeHooks hooks = { .onThreadEnter = workerEnter };
+        rc = velaPipeScanRerankEx(&qs->vk, &qs->ring, qs->visShardFd,
+                                  &qs->visMeta, vr->query, 1u, k,
+                                  2, true, &hooks, &vr->tk, NULL);
+    }
+
+    uint64_t t2 = nowMonoNs();
+    if (gCancel) return -2;
+    if (rc != 0 || !vr->tk.items || vr->tk.count == 0u ||
+        vr->tk.count > vr->tk.cap || vr->tk.cap != k)
+        return -1;
+
+    vr->ivfMs = (double)(t1 - t0) * 1e-6;
+    vr->rerankMs = (double)(t2 - t1) * 1e-6;
+    return 0;
+}
+
+static int collectVisHits(const QuerySession *qs, VisQueryResult *vr) {
+    float tau = qs->isBundle ? qs->bundle.visCosTau : -1.0f;
+    for (uint32_t i = 0; i < vr->tk.count && vr->nAll < VELA_MAX_TOPK; i++) {
+        if (gCancel) return -2;
+        const RankItem *item = &vr->tk.items[i];
+        if (item->docId >= qs->visMeta.hdr.nVecs) return -1;
+
+        DisplayHit hit = {
+            .score = item->score,
+            .cosEst = velaVisCosEst(item->score, vr->queryScale, qs->visMeta.hdr.scale),
+            .packedId = item->docId,
+            .origId = velaIndexOrigId(&qs->visIdx, item->docId),
+            .isVis = true
+        };
+        if (hit.origId >= qs->visMeta.hdr.nVecs) return -1;
+
+        if (qs->visHasDocs) {
+            if (velaDocsGetChunk(&qs->visDocs, hit.origId, &hit.fileIdx,
+                                 &hit.path, &hit.startLine, &hit.endLine,
+                                 &hit.snippet) != 0 ||
+                !hit.path || !hit.snippet ||
+                hit.fileIdx >= qs->visDocs.hdr.nFiles)
+                return -1;
+        }
+        uint32_t pos = vr->nAll++;
+        vr->allHits[pos] = hit;
+        if (isfinite(hit.cosEst) && hit.cosEst >= tau - 1e-6f) {
+            vr->passIdx[vr->nPass++] = pos;
+        }
+    }
+    return 0;
+}
+
+static uint64_t rrfPageKey(const char *path, uint32_t page) {
+    if (!path || !path[0]) return 0u;
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
+        h ^= (uint64_t)*p;
+        h *= 1099511628211ULL;
+    }
+    h ^= 0xffULL;
+    h *= 1099511628211ULL;
+    h ^= (uint64_t)page;
+    h *= 1099511628211ULL;
+    return h ? h : 1u;
+}
+
+static void buildRrfDisplay(QuerySession *qs) {
+    qs->nRrfHits = 0u;
+    if (!qs->opt.rrf || !qs->lastVis.ran) return;
+
+    uint64_t tIds[VELA_MAX_TOPK], vIds[VELA_MAX_TOPK];
+    uint64_t tKeys[VELA_MAX_TOPK], vKeys[VELA_MAX_TOPK];
+    float vCos[VELA_MAX_TOPK];
+    for (uint32_t i = 0; i < qs->last.nHits; i++) {
+        tIds[i] = qs->last.hits[i].origId;
+        tKeys[i] = rrfPageKey(qs->last.hits[i].path, qs->last.hits[i].startLine);
+    }
+    for (uint32_t i = 0; i < qs->lastVis.nAll; i++) {
+        vIds[i] = qs->lastVis.allHits[i].origId;
+        vKeys[i] = rrfPageKey(qs->lastVis.allHits[i].path, qs->lastVis.allHits[i].startLine);
+        vCos[i] = qs->lastVis.allHits[i].cosEst;
+    }
+
+    /* Fuse matching (path, page) additively and weight standalone tau-passing visual hits (S-M2). */
+    VelaRrfItem fused[VELA_MAX_TOPK];
+    uint32_t nf = velaRrfFuseKeyed(tIds, tKeys, qs->last.nHits,
+                                   vIds, vKeys, vCos, qs->lastVis.nAll,
+                                   qs->bundle.visCosTau, qs->opt.rrfK,
+                                   1.0f, 0.96f, fused, qs->opt.top);
+    for (uint32_t i = 0; i < nf; i++) {
+        DisplayHit h = fused[i].isVis
+            ? qs->lastVis.allHits[fused[i].index]
+            : qs->last.hits[fused[i].index];
+        h.rrfScore = fused[i].rrfScore;
+        if (fused[i].cosEst > h.cosEst) h.cosEst = fused[i].cosEst;
+        qs->rrfHits[qs->nRrfHits++] = h;
+    }
+}
+
+static void displayFiguresSection(const QuerySession *qs, bool interactive) {
+    if (!qs->lastVis.ran || qs->opt.figures == 0u || qs->lastVis.nPass == 0u) return;
+
+    uint32_t show = qs->lastVis.nPass < qs->opt.figures ? qs->lastVis.nPass : qs->opt.figures;
+    if (!interactive && qs->opt.compact) {
+        for (uint32_t i = 0; i < show; i++) {
+            if (gCancel) return;
+            const DisplayHit *h = &qs->lastVis.allHits[qs->lastVis.passIdx[i]];
+            printf("F%u | cos=%.4f | ", i + 1u, (double)h->cosEst);
+            if (qs->visHasDocs) {
+                printSanitized(h->path);
+                if (h->startLine) printf(":%u | ", h->startLine);
+                else printf(":img | ");
+                printSnippetStripped(h->snippet);
+            } else {
+                printf("origId=%llu", (unsigned long long)h->origId);
+            }
+            putchar('\n');
+        }
+        return;
+    }
+    printf("Figures (cos >= %.3f | visRerank %.1f ms | /open FN):\n",
+           (double)qs->bundle.visCosTau, qs->lastVis.rerankMs);
+    for (uint32_t i = 0; i < show; i++) {
+        if (gCancel) return;
+        const DisplayHit *h = &qs->lastVis.allHits[qs->lastVis.passIdx[i]];
+        if (interactive && !qs->opt.verbose) {
+            printf("  F%u. [cos=%.3f] ", i + 1u, (double)h->cosEst);
+            if (qs->visHasDocs) {
+                printSanitized(h->path);
+                if (h->startLine) printf(" (p.%u)\n      ", h->startLine);
+                else printf(" (img)\n      ");
+                printSnippetStripped(h->snippet);
+            } else {
+                printf("origId=%llu score=%d", (unsigned long long)h->origId, h->score);
+            }
+            putchar('\n');
+        } else {
+            printf("  #F%u cos=%.4f score=%6d ", i + 1u, (double)h->cosEst, h->score);
+            if (qs->visHasDocs) {
+                printSanitized(h->path);
+                if (h->startLine) printf(":%u | ", h->startLine);
+                else printf(":img | ");
+                printSnippetStripped(h->snippet);
+            } else {
+                printf("origId=%llu", (unsigned long long)h->origId);
+            }
+            putchar('\n');
+        }
+    }
+}
+
 static void displayResults(const QuerySession *qs, double embedMs,
                            const char *proof, bool interactive) {
     const QueryResult *r = &qs->last;
     const VelaMetaHdr *h = &qs->meta.hdr;
     const char *method = r->nProbe ? "IVF+Rerank" : "FullScan";
-    double totalMs = embedMs + r->ivfMs + r->rerankMs;
+    double totalMs = embedMs + r->ivfMs + r->rerankMs +
+                     (qs->lastVis.ran ? (qs->lastVis.ivfMs + qs->lastVis.rerankMs) : 0.0);
+
+    if (qs->opt.reportClamp && qs->lastVis.ran) {
+        printf("[NOTE] visClamp: clamped=%u/%u qScale=%.6f docScale=%.6f\n",
+               qs->lastVis.clampedDims, qs->visMeta.hdr.dim,
+               (double)qs->lastVis.queryScale, (double)qs->visMeta.hdr.scale);
+    }
+
+    if (!interactive && qs->opt.compact) {
+        if (qs->opt.rrf && qs->lastVis.ran) {
+            for (uint32_t i = 0; i < qs->nRrfHits; i++) {
+                if (gCancel) return;
+                const DisplayHit *hit = &qs->rrfHits[i];
+                if (hit->isVis) {
+                    printf("%u | rrf=%.5f cos=%.3f | ", i + 1u,
+                           (double)hit->rrfScore, (double)hit->cosEst);
+                } else {
+                    printf("%u | rrf=%.5f | ", i + 1u, (double)hit->rrfScore);
+                }
+                if (hit->path) {
+                    printSanitized(hit->path);
+                    if (hit->startLine) printf(":%u", hit->startLine);
+                    else if (hit->isVis) printf(":img");
+                    printf(" | ");
+                    printSnippetStripped(hit->snippet);
+                } else {
+                    printf("origId=%llu | score=%d", (unsigned long long)hit->origId, hit->score);
+                }
+                putchar('\n');
+            }
+            return;
+        }
+        for (uint32_t i = 0; i < r->nHits; i++) {
+            if (gCancel) return;
+            const DisplayHit *hit = &r->hits[i];
+            if (qs->hasDocs) {
+                printf("%u | %d | ", i + 1u, hit->score);
+                printSanitized(hit->path);
+                if (hit->startLine) printf(":%u-%u", hit->startLine, hit->endLine);
+                printf(" | ");
+                printSnippetStripped(hit->snippet);
+                putchar('\n');
+            } else {
+                printf("%u | %d | origId=%llu\n", i + 1u, hit->score,
+                       (unsigned long long)hit->origId);
+            }
+        }
+        displayFiguresSection(qs, false);
+        return;
+    }
+
+    if (qs->opt.rrf && qs->lastVis.ran) {
+        if (!interactive) {
+            char bHex[65];
+            velaHashToHex(qs->bundle.bundleHash, bHex);
+            printf("[PASS] velaQuery (RRF k=%u, non-root uid=%u): textPages=%u/%llu visPages=%u/%llu "
+                   "embed=%.2fms rerank=%.2fms visRerank=%.2fms total=%.2fms\n",
+                   qs->opt.rrfK, (unsigned)geteuid(),
+                   r->nPages, (unsigned long long)h->nPages,
+                   qs->lastVis.nPages, (unsigned long long)qs->visMeta.hdr.nPages,
+                   embedMs, r->rerankMs, qs->lastVis.rerankMs, totalMs);
+            printf("bundleHash=%s\n", bHex);
+        } else {
+            putchar('\n');
+        }
+        for (uint32_t i = 0; i < qs->nRrfHits; i++) {
+            const DisplayHit *hit = &qs->rrfHits[i];
+            if (hit->isVis) {
+                printf("  %u. [FIG rrf=%.5f cos=%.3f] ", i + 1u,
+                       (double)hit->rrfScore, (double)hit->cosEst);
+            } else {
+                printf("  %u. [TXT rrf=%.5f] ", i + 1u, (double)hit->rrfScore);
+            }
+            if (hit->path) {
+                printSanitized(hit->path);
+                if (hit->startLine) printf(":%u", hit->startLine);
+                printf("\n     ");
+                printSnippetStripped(hit->snippet);
+            } else {
+                printf("origId=%llu score=%d", (unsigned long long)hit->origId, hit->score);
+            }
+            putchar('\n');
+        }
+        if (interactive) {
+            printf("  (%u RRF hits in %.0f ms | /open N, /proof)\n", qs->nRrfHits, totalMs);
+        }
+        return;
+    }
 
     if (interactive && !qs->opt.verbose) {
         putchar('\n');
@@ -883,13 +1332,15 @@ static void displayResults(const QuerySession *qs, double embedMs,
                 if (hit->startLine)
                     printf(":%u-%u", hit->startLine, hit->endLine);
                 printf("\n     ");
-                printSanitized(hit->snippet);
+                printSnippetStripped(hit->snippet);
                 putchar('\n');
             } else {
                 printf("  %u. id=%llu (score=%d)\n",
                        i + 1u, (unsigned long long)hit->origId, hit->score);
             }
         }
+
+        displayFiguresSection(qs, true);
 
         printf("  (%u %s in %.0f ms | rerank %.1f ms | /open N, /proof)\n",
                r->nHits, qs->hasDocs ? modeName(qs) : "results",
@@ -907,6 +1358,11 @@ static void displayResults(const QuerySession *qs, double embedMs,
                modeName(qs), r->nPages, (unsigned long long)h->nPages,
                embedMs, r->ivfMs, r->rerankMs, totalMs);
         printf("anchor=%s\n", anchor);
+        if (qs->isBundle) {
+            char bHex[65];
+            velaHashToHex(qs->bundle.bundleHash, bHex);
+            printf("bundleHash=%s\n", bHex);
+        }
 
         if (proof) {
             printf("proof=");
@@ -929,7 +1385,7 @@ static void displayResults(const QuerySession *qs, double embedMs,
             printf("  #%u  score=%6d  ", i + 1u, hit->score);
             printSanitized(hit->path);
             printf(":%u-%u  | ", hit->startLine, hit->endLine);
-            printSanitized(hit->snippet);
+            printSnippetStripped(hit->snippet);
             putchar('\n');
         } else {
             printf("  #%u  score=%6d  origId=%llu (packedId=%llu)\n",
@@ -938,18 +1394,23 @@ static void displayResults(const QuerySession *qs, double embedMs,
                    (unsigned long long)hit->packedId);
         }
     }
+
+    displayFiguresSection(qs, false);
 }
 
-static int runQuantizedQuery(QuerySession *qs, const uint8_t *query,
-                             double embedMs, const char *proof,
-                             bool interactive) {
+static int runFloatQuery(QuerySession *qs, const float *rawVec,
+                         double embedMs, const char *proof,
+                         bool interactive) {
     if (gCancel) return -2;
+
+    uint8_t textQ[VELA_MAX_DIM] = {0};
+    int rc = quantizeQuery(qs, rawVec, textQ);
+    if (rc != 0) return rc;
 
     QueryResult r = {0};
     uint32_t bytes = velaVecBytes(qs->meta.hdr.fmt, qs->meta.hdr.dim);
-
     if (!bytes || bytes > sizeof(r.query)) return -1;
-    memcpy(r.query, query, bytes);
+    memcpy(r.query, textQ, bytes);
 
     if (qs->hasIdx && !qs->opt.full) {
         r.nProbe = qs->opt.nProbe;
@@ -958,24 +1419,88 @@ static int runQuantizedQuery(QuerySession *qs, const uint8_t *query,
         if (!r.nProbe) return -1;
     }
 
-    int rc = rerank(qs, &r, internalK(qs), proof);
+    rc = rerank(qs, &r, internalK(qs), proof);
     if (rc == 0) rc = collectHits(qs, &r);
-
     if (rc != 0 || gCancel) {
         velaTopKDestroy(&r.tk);
         return gCancel ? -2 : rc;
     }
 
+    VisQueryResult vr = {0};
+    if (qs->hasVis) {
+        float visVec[VELA_MAX_DIM];
+        bool doCenter = (qs->opt.visCenterMode == 1) ||
+                        (qs->opt.visCenterMode == 0 &&
+                         qs->isBundle &&
+                         (qs->bundle.flags & (uint32_t)VELA_BUNDLE_CENTER_VIS) != 0u);
+        if (doCenter) {
+            rc = velaVisCenterQuery(rawVec, qs->visMeta.hdr.dim, visVec);
+        } else {
+            memcpy(visVec, rawVec, (size_t)qs->visMeta.hdr.dim * sizeof(float));
+            rc = 0;
+        }
+        if (rc == 0) {
+            rc = velaVisQuantizeQuery(visVec, qs->visMeta.hdr.dim,
+                                      qs->visMeta.hdr.scale,
+                                      (int8_t *)vr.query,
+                                      &vr.queryScale, &vr.clampedDims);
+        }
+        if (rc == 0) {
+            /* Fall back to full visual scan when B1 dynamic rescale shifts queryScale above docScale (S-M3). */
+            bool dynRescaled = (vr.queryScale > qs->visMeta.hdr.scale + 1e-12f);
+            if (qs->visHasIdx && !qs->opt.full && !dynRescaled) {
+                vr.nProbe = qs->opt.nProbe;
+                if (vr.nProbe > qs->visIdx.hdr.nBuckets)
+                    vr.nProbe = qs->visIdx.hdr.nBuckets;
+            } else {
+                vr.nProbe = 0u;
+            }
+            uint32_t visK = qs->opt.top > 20u ? qs->opt.top : 20u;
+            if (visK < qs->opt.figures) visK = qs->opt.figures;
+            if (visK > VELA_MAX_TOPK) visK = VELA_MAX_TOPK;
+            if ((uint64_t)visK > qs->visMeta.hdr.nVecs)
+                visK = (uint32_t)qs->visMeta.hdr.nVecs;
+
+            char visProofBuf[proofPathCap];
+            const char *visProof = NULL;
+            if (proof) {
+                if (makePath(visProofBuf, sizeof(visProofBuf), proof, ".vis") != 0) {
+                    rc = -1;
+                } else {
+                    visProof = visProofBuf;
+                }
+            }
+            if (rc == 0) rc = rerankVis(qs, &vr, visK, visProof);
+            if (rc == 0) rc = collectVisHits(qs, &vr);
+            if (rc == 0) vr.ran = true;
+        }
+        if (rc != 0 || gCancel) {
+            if (proof) {
+                int ur;
+                do { ur = unlink(proof); } while (ur < 0 && errno == EINTR);
+            }
+            velaTopKDestroy(&vr.tk);
+            velaTopKDestroy(&r.tk);
+            return gCancel ? -2 : rc;
+        }
+    }
+
+    uint64_t addPages = (uint64_t)r.nPages + (vr.ran ? (uint64_t)vr.nPages : 0ULL);
     if (qs->queries == UINT64_MAX ||
-        qs->verifiedPages > UINT64_MAX - r.nPages) {
+        qs->verifiedPages > UINT64_MAX - addPages) {
+        velaTopKDestroy(&vr.tk);
         velaTopKDestroy(&r.tk);
         return -1;
     }
 
     velaTopKDestroy(&qs->last.tk);
+    velaTopKDestroy(&qs->lastVis.tk);
     qs->last = r;
+    qs->lastVis = vr;
     qs->queries++;
-    qs->verifiedPages += r.nPages;
+    qs->verifiedPages += addPages;
+
+    buildRrfDisplay(qs);
 
     if (gCancel) return -2;
     displayResults(qs, embedMs, proof, interactive);
@@ -988,6 +1513,13 @@ static int removePrivateProof(PrivateProof *tmp) {
     int rc = 0;
 
     if (tmp->created) {
+        if (tmp->visPath[0]) {
+            int vr;
+            do {
+                vr = unlink(tmp->visPath);
+            } while (vr < 0 && errno == EINTR);
+            if (vr < 0 && errno != ENOENT) rc = -1;
+        }
         if (tmp->path[0]) {
             int ur;
             do {
@@ -1145,6 +1677,61 @@ static void verifyLastQueryProof(QuerySession *qs, const char *savePath) {
         printf("[FAIL] Offline proof verification FAILED\n");
     }
 
+    if (valid && qs->lastVis.ran && !gCancel) {
+        char visPath[proofPathCap];
+        const char *vp = NULL;
+        if (savePath) {
+            if (makePath(visPath, sizeof(visPath), savePath, ".vis") == 0) vp = visPath;
+        } else {
+            if (makePath(tmp.visPath, sizeof(tmp.visPath), tmp.dir, "/vis_proof.vprf") == 0) {
+                vp = tmp.visPath;
+            }
+        }
+
+        VisQueryResult vReplay = {0};
+        uint32_t vBytes = velaVecBytes(qs->visMeta.hdr.fmt, qs->visMeta.hdr.dim);
+        if (!vp || !vBytes || vBytes > sizeof(vReplay.query)) {
+            printf("[FAIL] Invalid visual proof configuration\n");
+        } else {
+            memcpy(vReplay.query, qs->lastVis.query, vBytes);
+            vReplay.nProbe = qs->lastVis.nProbe;
+            int vrc = rerankVis(qs, &vReplay, qs->lastVis.tk.cap, vp);
+            if (vrc == 0 && !gCancel &&
+                vReplay.nPages == qs->lastVis.nPages &&
+                velaTopKEqual(&vReplay.tk, &qs->lastVis.tk)) {
+                VelaProofReport vrep = {0};
+                int ov = velaProofVerifyOffline(vp, qs->visMeta.hdr.anchorHash,
+                                                qs->lastVis.query, vBytes,
+                                                qs->lastVis.tk.cap, &vrep);
+                bool vOk = (ov == 0 &&
+                            vrep.fmt == qs->visMeta.hdr.fmt &&
+                            vrep.dim == qs->visMeta.hdr.dim &&
+                            vrep.k == qs->lastVis.tk.count &&
+                            vrep.nCandPages == qs->lastVis.nPages &&
+                            vrep.nProbe == qs->lastVis.nProbe &&
+                            vrep.ivfVerified == (qs->lastVis.nProbe != 0u));
+                if (!qs->lastVis.nProbe &&
+                    ((uint64_t)vrep.nCandPages != qs->visMeta.hdr.nPages ||
+                     vrep.nVecsScored != qs->visMeta.hdr.nVecs))
+                    vOk = false;
+                if (vOk) {
+                    printf("[PASS] Verified visual proof bit-identical offline (no GPU) in %.2f ms | ivf=%s nProbe=%u pages=%u\n",
+                           vrep.elapsedMs, vrep.ivfVerified ? "YES" : "NO",
+                           vrep.nProbe, vrep.nCandPages);
+                } else {
+                    printf("[FAIL] Offline visual proof verification FAILED\n");
+                }
+            } else if (!gCancel) {
+                printf("[FAIL] Visual proof generation failed or ranking changed\n");
+            }
+            if (!savePath && vp) {
+                int ur;
+                do { ur = unlink(vp); } while (ur < 0 && errno == EINTR);
+            }
+        }
+        velaTopKDestroy(&vReplay.tk);
+    }
+
 cleanup:
     velaTopKDestroy(&replay.tk);
 
@@ -1154,13 +1741,16 @@ cleanup:
 
 static void printReplHelp(void) {
     printf("  <anything>       ask in natural language\n"
-           "  /open N          preview source lines for result #N\n"
-           "  /proof [FILE]    verify last result offline (no GPU)\n"
+           "  /open N          preview source lines/PDF page for result #N\n"
+           "  /open FN         verify & display figure #N from Figures section\n"
+           "  /proof [FILE]    verify last text (+ visual) result offline (no GPU)\n"
            "  /files | /chunks rank distinct files or individual chunks\n"
+           "  /rrf             toggle weighted RRF multimodal fusion\n"
+           "  /figures N       set max visual figures shown (0..32)\n"
            "  /top N           set result count (1..256)\n"
            "  /nprobe N        set IVF cluster probes (or /full for full scan)\n"
            "  /verbose         toggle detailed timing & scores\n"
-           "  /stats           show index & session details\n"
+           "  /stats           show index/bundle & session details\n"
            "  /quit            exit (or press Ctrl+C twice)\n");
 }
 
@@ -1168,16 +1758,35 @@ static void printStats(const QuerySession *qs) {
     char anchor[65];
     velaHashToHex(qs->meta.hdr.anchorHash, anchor);
 
-    printf("index=");
-    printSanitized(qs->opt.prefix);
-    printf("\nanchor=%s\n", anchor);
+    if (qs->isBundle) {
+        char bHex[65];
+        velaHashToHex(qs->bundle.bundleHash, bHex);
+        printf("bundle=");
+        printSanitized(qs->opt.bundlePath);
+        printf("\nbundleHash=%s\ntextAnchor=%s\n", bHex, anchor);
+        if (qs->hasVis) {
+            char vHex[65];
+            velaHashToHex(qs->visMeta.hdr.anchorHash, vHex);
+            printf("visAnchor=%s (vecs=%llu pages=%llu tau=%.4f center=%s)\n",
+                   vHex, (unsigned long long)qs->visMeta.hdr.nVecs,
+                   (unsigned long long)qs->visMeta.hdr.nPages,
+                   (double)qs->bundle.visCosTau,
+                   (qs->bundle.flags & VELA_BUNDLE_CENTER_VIS) ? "YES" : "NO");
+        }
+    } else {
+        printf("index=");
+        printSanitized(qs->opt.prefix);
+        printf("\nanchor=%s\n", anchor);
+    }
 
-    printf("dim=%u fmt=%s vecs=%llu pages=%llu mode=%s top=%u nprobe=%u fullScan=%s\n",
+    printf("dim=%u fmt=%s vecs=%llu pages=%llu mode=%s top=%u nprobe=%u fullScan=%s rrf=%s figures=%u\n",
            qs->meta.hdr.dim, formatName(qs),
            (unsigned long long)qs->meta.hdr.nVecs,
            (unsigned long long)qs->meta.hdr.nPages,
            modeName(qs), qs->opt.top, qs->opt.nProbe,
-           qs->opt.full ? "YES" : "NO");
+           qs->opt.full ? "YES" : "NO",
+           qs->opt.rrf ? "YES" : "NO",
+           qs->opt.figures);
 
     printf("session: queries=%llu verifiedPages=%llu\n",
            (unsigned long long)qs->queries,
@@ -1189,10 +1798,10 @@ static void printBanner(const QuerySession *qs) {
         char anchor[65];
         velaHashToHex(qs->meta.hdr.anchorHash, anchor);
 
-        printf("velaUma v2.1 interactive search (non-root uid=%u | Vega 3 zero-copy + SHA-NI)\n",
+        printf("velaUma v2.2 interactive search (non-root uid=%u | Vega 3 zero-copy + SHA-NI)\n",
                (unsigned)geteuid());
-        printf("index=");
-        printSanitized(qs->opt.prefix);
+        printf("%s=", qs->isBundle ? "bundle" : "index");
+        printSanitized(qs->isBundle ? qs->opt.bundlePath : qs->opt.prefix);
 
         printf(" | dim=%u fmt=%s vecs=%llu pages=%llu",
                qs->meta.hdr.dim, formatName(qs),
@@ -1200,12 +1809,19 @@ static void printBanner(const QuerySession *qs) {
                (unsigned long long)qs->meta.hdr.nPages);
         if (qs->hasIdx) printf(" clusters=%u", qs->idx.hdr.nBuckets);
         if (qs->hasDocs) printf(" files=%u", qs->docs.hdr.nFiles);
+        if (qs->hasVis) printf(" visFigs=%llu", (unsigned long long)qs->visMeta.hdr.nVecs);
         printf("\nanchor=%s\n", anchor);
+        if (qs->isBundle) {
+            char bHex[65];
+            velaHashToHex(qs->bundle.bundleHash, bHex);
+            printf("bundleHash=%s\n", bHex);
+        }
     } else {
         printf("vela (");
         if (qs->hasDocs) printf("%u files, ", qs->docs.hdr.nFiles);
-        printf("%llu chunks | %s %u-d | Vega 3 zero-copy)\n",
-               (unsigned long long)qs->meta.hdr.nVecs,
+        printf("%llu chunks", (unsigned long long)qs->meta.hdr.nVecs);
+        if (qs->hasVis) printf(", %llu figures", (unsigned long long)qs->visMeta.hdr.nVecs);
+        printf(" | %s %u-d | Vega 3 zero-copy)\n",
                formatName(qs), qs->meta.hdr.dim);
     }
 
@@ -1414,6 +2030,18 @@ static int processCommand(QuerySession *qs, char *cmd) {
     } else if (strcmp(cmd, "/verbose") == 0) {
         qs->opt.verbose = !qs->opt.verbose;
         printf("Verbose output: %s\n", qs->opt.verbose ? "ON" : "OFF");
+    } else if (strcmp(cmd, "/rrf") == 0 || strcmp(cmd, "/fuse") == 0) {
+        qs->opt.rrf = !qs->opt.rrf;
+        buildRrfDisplay(qs);
+        printf("RRF fusion: %s (k=%u)\n", qs->opt.rrf ? "ON" : "OFF", qs->opt.rrfK);
+    } else if (commandArg(cmd, "/figures", &arg) ||
+               strcmp(cmd, "/figures") == 0) {
+        if (arg && parseU64Strict(arg, &value) == 0 && value <= 32u) {
+            qs->opt.figures = (uint32_t)value;
+            printf("figures=%u\n", qs->opt.figures);
+        } else {
+            printf("Usage: /figures N (0..32)\n");
+        }
     } else if (commandArg(cmd, "/top", &arg) ||
                strcmp(cmd, "/top") == 0) {
         if (arg && parseU64Strict(arg, &value) == 0 &&
@@ -1438,11 +2066,15 @@ static int processCommand(QuerySession *qs, char *cmd) {
                commandArg(cmd, "/show", &arg) ||
                strcmp(cmd, "/open") == 0 ||
                strcmp(cmd, "/show") == 0) {
-        if (arg && parseU64Strict(arg, &value) == 0 &&
-            value >= 1 && value <= VELA_MAX_TOPK)
+        if (arg && (arg[0] == 'F' || arg[0] == 'f') &&
+            parseU64Strict(arg + 1, &value) == 0 && value >= 1 && value <= 32u) {
+            previewFigureHit(qs, (uint32_t)value);
+        } else if (arg && parseU64Strict(arg, &value) == 0 &&
+                   value >= 1 && value <= VELA_MAX_TOPK) {
             previewHitFile(qs, (uint32_t)value);
-        else
-            printf("Usage: /open N (1..%u)\n", qs->last.nHits);
+        } else {
+            printf("Usage: /open N (1..%u) or /open FN\n", qs->last.nHits);
+        }
     } else if (strcmp(cmd, "/proof") == 0 ||
                strcmp(cmd, "/verify") == 0) {
         verifyLastQueryProof(qs, NULL);
@@ -1546,7 +2178,6 @@ static int runInteractiveRepl(QuerySession *qs, bool startupCancelled) {
         lastCancelMs = 0;
 
         float vec[VELA_MAX_DIM];
-        uint8_t query[VELA_MAX_DIM] = {0};
 
         uint64_t t0 = nowMonoNs();
         int erc = embedText(qs, cmd, vec);
@@ -1562,19 +2193,7 @@ static int runInteractiveRepl(QuerySession *qs, bool startupCancelled) {
             continue;
         }
 
-        erc = quantizeQuery(qs, vec, query);
-        if (erc == -2 || gCancel) {
-            aborted = true;
-            continue;
-        }
-
-        if (erc != 0) {
-            printf("[FAIL] Invalid query vector\n");
-            continue;
-        }
-
-        erc = runQuantizedQuery(qs, query, (double)(t1 - t0) * 1e-6,
-                                NULL, true);
+        erc = runFloatQuery(qs, vec, (double)(t1 - t0) * 1e-6, NULL, true);
 
         if (erc == -2 || gCancel) {
             aborted = true;
@@ -1588,10 +2207,11 @@ static int runInteractiveRepl(QuerySession *qs, bool startupCancelled) {
     return gSigTerm ? 143 : rc;
 }
 
-static int loadIndex(QuerySession *qs) {
+static int loadOneSubindex(const char *prefix, const uint8_t *pin,
+                           VelaMeta *outMeta, VelaIndex *outIdx, VelaDocs *outDocs,
+                           bool *outHasIdx, bool *outHasDocs, int *outShardFd,
+                           uint64_t **outPages, uint32_t *outPageCap) {
     char shard[PATH_MAX], meta[PATH_MAX], idx[PATH_MAX], docs[PATH_MAX];
-    const char *prefix = qs->opt.prefix;
-
     if (makePath(shard, sizeof(shard), prefix, ".vshard") != 0 ||
         makePath(meta, sizeof(meta), prefix, ".vmeta") != 0 ||
         makePath(idx, sizeof(idx), prefix, ".vidx") != 0 ||
@@ -1600,24 +2220,13 @@ static int loadIndex(QuerySession *qs) {
         return -1;
     }
 
-    uint8_t pinned[VELA_HASH_BYTES];
-    const uint8_t *pin = NULL;
-
-    if (qs->opt.anchor) {
-        if (velaHexToHash(qs->opt.anchor, pinned) != 0) {
-            fprintf(stderr, "[FAIL] Invalid --anchor hex\n");
-            return -1;
-        }
-        pin = pinned;
-    }
-
-    if (velaMetaLoad(meta, pin, &qs->meta) != 0) {
+    if (velaMetaLoad(meta, pin, outMeta) != 0) {
         if (!gCancel)
             fprintf(stderr, "[FAIL] Failed to load/authenticate %s\n", meta);
         return -1;
     }
 
-    const VelaMetaHdr *h = &qs->meta.hdr;
+    const VelaMetaHdr *h = &outMeta->hdr;
     const uint8_t zero[VELA_HASH_BYTES] = {0};
 
     if (!velaDimValid(h->fmt, h->dim) ||
@@ -1625,50 +2234,149 @@ static int loadIndex(QuerySession *qs) {
         !h->nVecs || !h->nPages || h->nPages > VELA_MAX_MERKLE_PAGES)
         return -1;
 
-    qs->hasIdx = !sha256Equal(h->idxHash, zero);
-    qs->hasDocs = !sha256Equal(h->docsHash, zero);
+    *outHasIdx = !sha256Equal(h->idxHash, zero);
+    *outHasDocs = !sha256Equal(h->docsHash, zero);
 
-    if (qs->hasIdx && velaIndexLoad(idx, &qs->meta, &qs->idx) != 0) {
+    if (*outHasIdx && velaIndexLoad(idx, outMeta, outIdx) != 0) {
         if (!gCancel)
             fprintf(stderr, "[FAIL] Failed to authenticate %s against meta.idxHash\n",
                     idx);
         return -1;
     }
 
-    if (qs->hasDocs &&
-        (velaDocsLoad(docs, h->docsHash, &qs->docs) != 0 ||
-         (uint64_t)qs->docs.hdr.nChunks != h->nVecs)) {
+    if (*outHasDocs &&
+        (velaDocsLoad(docs, h->docsHash, outDocs) != 0 ||
+         (uint64_t)outDocs->hdr.nChunks != h->nVecs)) {
         if (!gCancel)
             fprintf(stderr, "[FAIL] Failed to authenticate %s against meta.docsHash\n",
                     docs);
         return -1;
     }
 
-    if (initRoot(qs) != 0) {
-        if (!gCancel)
-            fprintf(stderr, "[FAIL] Cannot resolve or safely open --root-dir\n");
-        return -1;
-    }
-
-    qs->shardFd = open(shard, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_DIRECT);
-    if (qs->shardFd < 0)
-        qs->shardFd = open(shard, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    *outShardFd = open(shard, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_DIRECT);
+    if (*outShardFd < 0)
+        *outShardFd = open(shard, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 
     struct stat st;
-    if (qs->shardFd < 0 || fstat(qs->shardFd, &st) != 0 ||
+    if (*outShardFd < 0 || fstat(*outShardFd, &st) != 0 ||
         !S_ISREG(st.st_mode) ||
-        velaShardCheckFdSize(qs->shardFd, &qs->meta) != 0) {
+        velaShardCheckFdSize(*outShardFd, outMeta) != 0) {
         if (!gCancel)
             fprintf(stderr, "[FAIL] Failed opening/checking shard %s\n", shard);
         return -1;
     }
 
-    qs->pageCap = h->nPages < VELA_MAX_PROOF_PAGES
+    *outPageCap = h->nPages < VELA_MAX_PROOF_PAGES
         ? (uint32_t)h->nPages : (uint32_t)VELA_MAX_PROOF_PAGES;
-
-    qs->pages = malloc((size_t)qs->pageCap * sizeof(*qs->pages));
-    if (!qs->pages) {
+    *outPages = malloc((size_t)(*outPageCap) * sizeof(**outPages));
+    if (!*outPages) {
         fprintf(stderr, "[FAIL] Candidate page allocation failed\n");
+        return -1;
+    }
+    return 0;
+}
+
+static int loadIndex(QuerySession *qs) {
+    if (qs->opt.textModelIdHex) {
+        if (velaHexToHash(qs->opt.textModelIdHex, qs->expectedModelId) != 0) {
+            fprintf(stderr, "[FAIL] Invalid --text-model-id hex\n");
+            return -1;
+        }
+        qs->hasExpectedModelId = true;
+    }
+
+    if (qs->opt.bundlePath) {
+        uint8_t bPin[VELA_HASH_BYTES];
+        const uint8_t *bPinPtr = NULL;
+        if (qs->opt.bundleHash) {
+            if (velaHexToHash(qs->opt.bundleHash, bPin) != 0) {
+                fprintf(stderr, "[FAIL] Invalid --bundle-hash hex\n");
+                return -1;
+            }
+            bPinPtr = bPin;
+        }
+
+        int lockFd = velaBundleLockShared(qs->opt.bundlePath);
+        if (lockFd < 0 && errno != EROFS && errno != EACCES) {
+            fprintf(stderr, "[FAIL] Failed locking bundle %s\n", qs->opt.bundlePath);
+            return -1;
+        }
+
+        if (velaBundleLoad(qs->opt.bundlePath, bPinPtr, &qs->bundle) != 0) {
+            if (lockFd >= 0) close(lockFd);
+            fprintf(stderr, "[FAIL] Failed to load/authenticate bundle %s\n",
+                    qs->opt.bundlePath);
+            return -1;
+        }
+
+        qs->isBundle = true;
+        if (qs->hasExpectedModelId) {
+            if (!sha256Equal(qs->expectedModelId, qs->bundle.textModelId)) {
+                if (lockFd >= 0) close(lockFd);
+                fprintf(stderr, "[FAIL] --text-model-id does not match bundle textModelId\n");
+                return -1;
+            }
+        } else {
+            memcpy(qs->expectedModelId, qs->bundle.textModelId, VELA_HASH_BYTES);
+            qs->hasExpectedModelId = true;
+        }
+
+        char textPfx[PATH_MAX];
+        if (velaBundleResolveSubindex(qs->opt.bundlePath, "text",
+                                      qs->bundle.textAnchor,
+                                      textPfx, sizeof(textPfx)) != 0 ||
+            loadOneSubindex(textPfx, qs->bundle.textAnchor,
+                            &qs->meta, &qs->idx, &qs->docs,
+                            &qs->hasIdx, &qs->hasDocs, &qs->shardFd,
+                            &qs->pages, &qs->pageCap) != 0) {
+            if (lockFd >= 0) close(lockFd);
+            return -1;
+        }
+
+        if ((qs->bundle.flags & (uint32_t)VELA_BUNDLE_HAS_VIS) != 0u &&
+            !qs->opt.noVisual) {
+            char visPfx[PATH_MAX];
+            if (velaBundleResolveSubindex(qs->opt.bundlePath, "vis",
+                                          qs->bundle.visAnchor,
+                                          visPfx, sizeof(visPfx)) != 0 ||
+                loadOneSubindex(visPfx, qs->bundle.visAnchor,
+                                &qs->visMeta, &qs->visIdx, &qs->visDocs,
+                                &qs->visHasIdx, &qs->visHasDocs, &qs->visShardFd,
+                                &qs->visPages, &qs->visPageCap) != 0) {
+                if (lockFd >= 0) close(lockFd);
+                return -1;
+            }
+            if (qs->visMeta.hdr.fmt != VELA_FMT_INT8 ||
+                qs->visMeta.hdr.dim != qs->meta.hdr.dim) {
+                if (lockFd >= 0) close(lockFd);
+                fprintf(stderr, "[FAIL] Visual subindex must be INT8 matching text dim\n");
+                return -1;
+            }
+            qs->hasVis = true;
+        }
+
+        if (lockFd >= 0) close(lockFd);
+    } else {
+        uint8_t pinned[VELA_HASH_BYTES];
+        const uint8_t *pin = NULL;
+        if (qs->opt.anchor) {
+            if (velaHexToHash(qs->opt.anchor, pinned) != 0) {
+                fprintf(stderr, "[FAIL] Invalid --anchor hex\n");
+                return -1;
+            }
+            pin = pinned;
+        }
+        if (loadOneSubindex(qs->opt.prefix, pin,
+                            &qs->meta, &qs->idx, &qs->docs,
+                            &qs->hasIdx, &qs->hasDocs, &qs->shardFd,
+                            &qs->pages, &qs->pageCap) != 0) {
+            return -1;
+        }
+    }
+
+    if (initRoot(qs) != 0) {
+        if (!gCancel)
+            fprintf(stderr, "[FAIL] Cannot resolve or safely open --root-dir\n");
         return -1;
     }
 
@@ -1712,14 +2420,20 @@ static int initGpu(QuerySession *qs) {
 static void destroySession(QuerySession *qs) {
     velaEmbedClose(&qs->emb);
     velaTopKDestroy(&qs->last.tk);
+    velaTopKDestroy(&qs->lastVis.tk);
     free(qs->pages);
+    free(qs->visPages);
     velaVkDestroy(&qs->vk);
     velaRingDestroy(&qs->ctx, &qs->ring);
     vkCtxDestroy(&qs->ctx);
 
     if (qs->shardFd >= 0) close(qs->shardFd);
+    if (qs->visShardFd >= 0) close(qs->visShardFd);
     if (qs->rootFd >= 0) close(qs->rootFd);
 
+    velaDocsDestroy(&qs->visDocs);
+    velaIndexDestroy(&qs->visIdx);
+    velaMetaDestroy(&qs->visMeta);
     velaDocsDestroy(&qs->docs);
     velaIndexDestroy(&qs->idx);
     velaMetaDestroy(&qs->meta);
@@ -1731,6 +2445,7 @@ int main(int argc, char **argv) {
     QuerySession qs = {
         .ring = VELA_RING_INIT,
         .shardFd = -1,
+        .visShardFd = -1,
         .rootFd = -1,
         .emb = { .serverPid = -1 }
     };
@@ -1778,7 +2493,6 @@ int main(int argc, char **argv) {
     }
 
     float vec[VELA_MAX_DIM];
-    uint8_t query[VELA_MAX_DIM] = {0};
 
     uint64_t t0 = nowMonoNs();
 
@@ -1804,15 +2518,8 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
-    erc = quantizeQuery(&qs, vec, query);
-    if (gSigTerm || gSigIntCnt > 0 || erc == -2) goto cleanup;
-    if (erc != 0) {
-        fprintf(stderr, "[FAIL] Invalid query vector\n");
-        goto cleanup;
-    }
-
-    erc = runQuantizedQuery(&qs, query, (double)(t1 - t0) * 1e-6,
-                            qs.opt.proof, false);
+    erc = runFloatQuery(&qs, vec, (double)(t1 - t0) * 1e-6,
+                        qs.opt.proof, false);
 
     if (gSigTerm || gSigIntCnt > 0 || erc == -2) goto cleanup;
 

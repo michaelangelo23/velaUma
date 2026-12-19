@@ -1334,6 +1334,14 @@ int velaEmbedOpenEx(const char *urlOpt, const char *modelPathOpt,
 
     if (timeLeft(deadline) == 0) return -1;
 
+    /* Refuse silent local spawn when the caller explicitly pinned an embed URL (S-H6). */
+    if (url && *url) {
+        fprintf(stderr,
+                "[FAIL] velaEmbed: explicit --embed-url / VELA_EMBED_URL server on port %u is unreachable\n",
+                (unsigned)port);
+        return -1;
+    }
+
     const char *bin = serverBinOpt && *serverBinOpt
         ? serverBinOpt : getenv("VELA_LLAMA_SERVER");
     if (!bin || !*bin) bin = "/home/zero/.local/velaLlama/llama-server";
@@ -1433,6 +1441,8 @@ int velaEmbedOpenEx(const char *urlOpt, const char *modelPathOpt,
     childArgv[argN++] = "4096";
     childArgv[argN++] = "-ub";
     childArgv[argN++] = "4096";
+    childArgv[argN++] = "-np";
+    childArgv[argN++] = "1";
     childArgv[argN++] = "-ngl";
     childArgv[argN++] = nglStr;
     childArgv[argN++] = "--embeddings";
