@@ -43,11 +43,30 @@
 - **Symptom:** When a long-line window shrank to `span <= overlap`, stepping `l1 - overlap` collapsed the step to 1 line and duplicated chunks `2-6x`.
 - **Resolution (`v2.1.0`):** Replaced fixed overlap subtraction with proportional `effOv = (overlap * span) / chunkLines` (clamped `< span` with `nextL0 > l0` guard). Verified clean `653` files -> `2,594` chunks across all drives.
 
-## 11. Deferred `v2.1.0` Low-Severity Hardening Items -- `[TRACKED for v2.2.0]`
-The following 6 low-severity items identified during `v2.1.0` static review (`tools/velaPack.c`) are intentionally deferred to `v2.2.0` (tracked in `v2.2.0` Task B2):
+## 11. Deferred `v2.1.0` Low-Severity Hardening Items -- `[RESOLVED in v2.2.0]`
+All 6 low-severity items identified during `v2.1.0` static review (`tools/velaPack.c`) were resolved in `v2.2.0`:
 1. Bound post-EOF extractor `waitpid` by `deadline`/`gPackStop` via a `waitid(WEXITED | WNOHANG | WNOWAIT)` loop.
 2. Remove the post-reap `kill(-pid, SIGKILL)` call after `waitpid` (signal the process group strictly before reaping).
 3. Classify `WIFSIGNALED(wst) && WTERMSIG(wst) == SIGXCPU` as `EXT_TIMEOUT` rather than `EXT_FAILED`.
 4. Recompute and verify embedder identity if lazy `velaEmbedOpenEx()` attaches to a pre-running foreign server (`emb.serverPid < 0`).
 5. Enforce an explicit `2 GiB` file-size cap on `.vmanifest` in `manLoad()`.
 6. Reject UTF-16 XML payloads (BOM `0xFF 0xFE`/`0xFE 0xFF` or embedded NULs) before ASCII `<!doctype`/`<!entity` checks in the DOCX/PPTX extractor.
+## 12. Child Soft `RLIMIT_AS` Inheritance on Vulkan & ONNX Workers -- `[RESOLVED in v2.2.0]`
+- **Symptom:** The Python orchestrator (`tools/velaV22Ingest.py`) sets a `384 MiB` soft `RLIMIT_AS` cap on itself, which caused spawned children without an explicit `--as` override (Vulkan `llama-server` mapping `2,004 MiB` VA and ONNX/RapidOCR workers) to inherit `384 MiB` and crash on startup.
+- **Resolution (`v2.2.0`):** `limited_command()` and `FALLBACK_LIMITER` now explicitly restore child soft `RLIMIT_AS` to the hard limit (`prlimit --as=unlimited` when `hard == RLIM_INFINITY`, else `--as=<hard>:<hard>`) whenever `as_mib == 0`, while capping parent + child `VmRSS + DRM VRAM + GTT <= 4,096 MiB` via `rss_monitor()`. Verified live across the full 784-PDF run (`peak_rss_vram_gtt=1,024.6 MiB`).
+
+## 13. Poppler 24.02 `pdfimages -png -j` 1-to-1 Row Emission & Loose-Image `0/0` Packing -- `[RESOLVED in v2.2.0]`
+- **Symptom:** Two live empirical discoveries on `zero`: (1) Poppler `24.02` `pdfimages -png -j` emits a separate `image-NNN.<ext>` file for every `pdfimages -list` row (`32,107` `image`, `8,744` `smask`, `401` `stencil` across `/mnt/hd2/thesis`), so skipping `smask` before incrementing `page_counts[page]` shifted `k` indices and triggered `Unexpected extra extracted images`; (2) `velaPackVisualVecs` rejected `startLine == 0` for standalone loose-image `.vis.tsv` rows (`0\t0`).
+- **Resolution (`v2.2.0`):** Incremented `page_counts[page]` on every `pdfimages -list` row before filtering `kind != "image"` (keeping numeric/ppi parsing strictly after `kind != "image"` and restoring exact `sorted(files) == list(range(expected_count))` plus numeric `img-<N>` matching in `velaVisQuery.c`), bumped `PLAN_REV` to `"v22-pdf-5"`, and relaxed `velaBundleOps.c` to allow `startLine == 0 && endLine == 0` while rejecting `startLine == 0 && endLine != 0` or `endLine < startLine`. Verified with `0` issues across all 784 PDFs and 2 loose `.jpg` files.
+
+## 14. Cross-Modality Visual Quantization Rescale & Centering Calibration -- `[RESOLVED in v2.2.0]`
+- **Symptom:** Visual embeddings (`nomic-embed-vision-v1.5-int8`) and text queries (`nomic-embed-text-v1.5`) share a `768-d` space with narrow cross-modal cosines (`~0.08-0.12`), and spiky queries quantized with `docScale` can saturate `>= 1%` of dimensions.
+- **Resolution (`v2.2.0`):** Implemented B1 `<1%` clamp detection in `velaVisQuantizeQuery()` with dynamic `qScale` rescaling (forcing visual full scan `nProbe=0` whenever rescaled) and deterministic `p95` negative-pair calibration (`seed=42`, `200 x 50 = 10,000` pairs -> `visCosTau=0.077412`). Measured `INT8` vs `FP32` `Overlap@10 = 0.9000` on 20 captions, `19/20` above-`tau`, CLI `R@3 = 13/20`, and `20/20` above-`tau` coverage win/tie with centering enabled (noting honestly that scalar mean subtraction is near-neutral on unthresholded rank/SNR because `nomic-embed-text-v1.5` already has near-zero coordinate mean).
+
+## 15. Pre-Existing GCC 13.3 (`_FORTIFY_SOURCE=3`) False-Positive in `gates/benchPhase2Rerank.c` -- `[NOTE]`
+- **Symptom:** On a clean full-tree build (`rm -rf build && cmake -B build && cmake --build build`), Ubuntu 24.04 GCC `13.3.0-6ubuntu2~24.04.2` with `-O2 -Werror` and default `_FORTIFY_SOURCE=3` emits a false-positive `-Werror=stringop-overflow=` on the unmodified legacy `pread(a->fd, chunk + got, need - got, ...)` loop at `gates/benchPhase2Rerank.c:84`.
+- **Workaround / Status:** All core, v2.2, and test targets (`velaCore`, `velaPack`, `velaQuery`, `velaReplay`, `testCore`, `testV22`) compile cleanly with `0` warnings under `-std=c11 -O2 -Wall -Wextra -Werror`. Legacy `gates/benchPhase2Rerank.c` was left untouched in `v2.2.0`.
+
+## 16. Built-In `CONFIG_UDMABUF=y` Reboot Reset of `size_limit_mb` -- `[NOTE]`
+- **Symptom:** On `zero` (`Linux 6.14.0-37-generic`), `CONFIG_UDMABUF=y` is compiled built-in rather than as a loadable module, so `/etc/modprobe.d/99-zero-udmabuf.conf` is not applied on boot and `/sys/module/udmabuf/parameters/size_limit_mb` reverts to `64`. Under that default, `testCore` passes `15/16`, failing only `testDmaArenaGuardsAndLoop:189` (`128 MiB` `UDMABUF_CREATE` allocation; passes `16/16` in `0.61 s` when set to `256`).
+- **Workaround / Status:** Production search (`velaQuery`, `8 MiB` ring) works cleanly even at `64 MiB`. To persist `256 MiB` across reboots for `testCore` 16/16 and 128 MiB storage benchmarks, pass `udmabuf.size_limit_mb=256` on the kernel command line or configure a `systemd-tmpfiles` `w` rule for `/sys/module/udmabuf/parameters/size_limit_mb`.

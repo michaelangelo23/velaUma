@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VELA_REPO="${VELA_REPO:-/home/zero/velaUma}"
+VELA_BUILD_DIR="${VELA_BUILD_DIR:-${VELA_REPO}/build}"
+VELA_DATA_DIR="${VELA_DATA_DIR:-${HOME}/.local/share/velaUma}"
+VELA_PDF_ROOT="${VELA_PDF_ROOT:-/mnt/hd2/thesis}"
+VELA_SCRATCH="${VELA_SCRATCH:-/mnt/hd1/velaScratch/vela}"
+VELA_PY="${VELA_PY:-${HOME}/.local/velaVisionVenv/bin/python3}"
+VELA_BUNDLE="${VELA_BUNDLE:-${VELA_DATA_DIR}/vela.vbundle}"
+
+usage() {
+    cat <<'EOF'
+usage:
+  vela [velaQuery options]                 interactive search on unified .vbundle (default --top 5)
+  vela refs "query" [--top N] [--chunks]   compact ranked references (default --top 64, max 256)
+  vela reindex [--ocr] [ingest options]    incremental unified reindex across all drives + PDFs + images
+EOF
+}
+
+resolve_target_args() {
+    TARGET_ARGS=()
+    if [[ -f "${VELA_BUNDLE}" ]]; then
+        TARGET_ARGS=(--bundle "${VELA_BUNDLE}")
+    elif [[ -f "${VELA_DATA_DIR}/thesis.vbundle" ]]; then
+        TARGET_ARGS=(--bundle "${VELA_DATA_DIR}/thesis.vbundle")
+    else
+        TARGET_ARGS=(--index "${VELA_DATA_DIR}/default")
+    fi
+}
+
+cmd_reindex() {
+    local ingest="${VELA_REPO}/tools/velaV22Ingest.py"
+    local pack="${VELA_BUILD_DIR}/velaPack"
+    local pybin="${VELA_PY}"
+    if [[ ! -x "${pybin}" ]]; then
+        pybin="python3"
+    fi
+    if [[ ! -f "${ingest}" || ! -x "${pack}" ]]; then
+        echo "[FAIL] Missing ${ingest} or ${pack}" >&2
+        exit 1
+    fi
+
+    local args=(
+        --root "${VELA_PDF_ROOT}"
+        --out "${VELA_DATA_DIR}/vela"
+        --pack "${pack}"
+        --scratch "${VELA_SCRATCH}"
+    )
+
+    local d
+    for d in "/home/zero/velaUma" "/home/zero/zero-opt" "/mnt/hd1" "/mnt/hd2"; do
+        if [[ -d "${d}" ]]; then
+            args+=(--extra-text-dir "${d}" --image-dir "${d}")
+        fi
+    done
+
+    local m
+    for m in "${VELA_DATA_DIR}/default.vmanifest" "${VELA_DATA_DIR}/thesis.text.vmanifest"; do
+        if [[ -f "${m}" ]]; then
+            args+=(--seed-manifest "${m}")
+        fi
+    done
+
+    if [[ -f "${VELA_DATA_DIR}/thesis.v22.sqlite3" ]]; then
+        args+=(--seed-sqlite "${VELA_DATA_DIR}/thesis.v22.sqlite3")
+    fi
+    if [[ -d "${VELA_DATA_DIR}/thesis.pdf-text" ]]; then
+        args+=(--seed-pdf-text-dir "${VELA_DATA_DIR}/thesis.pdf-text")
+    fi
+
+    exec "${pybin}" "${ingest}" "${args[@]}" "$@"
+}
+
+cmd_refs() {
+    local query=""
+    local extra=()
+    local has_top=0
+    local has_target=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            --top)
+                if [[ $# -lt 2 ]]; then usage; exit 1; fi
+                has_top=1
+                extra+=("$1" "$2")
+                shift 2
+                ;;
+            --bundle|--index)
+                if [[ $# -lt 2 ]]; then usage; exit 1; fi
+                has_target=1
+                extra+=("$1" "$2")
+                shift 2
+                ;;
+            --bundle-hash|--anchor|--root|--root-dir|--source-root|--text-model-id|--embed-url|--model|--llama-server|--nprobe|--figures|--rrf-k|--visual-center|--proof)
+                if [[ $# -lt 2 ]]; then usage; exit 1; fi
+                extra+=("$1" "$2")
+                shift 2
+                ;;
+            --chunks|--full-scan|--rrf|--fuse|--no-visual|--report-clamp|--verbose|-v)
+                extra+=("$1")
+                shift
+                ;;
+            --)
+                shift
+                if [[ $# -ne 1 || -n "${query}" ]]; then usage; exit 1; fi
+                query="$1"
+                shift
+                ;;
+            -*)
+                echo "[FAIL] Unknown vela refs option: $1" >&2
+                usage
+                exit 1
+                ;;
+            *)
+                if [[ -n "${query}" ]]; then
+                    echo "[FAIL] Unexpected extra positional argument: $1" >&2
+                    usage
+                    exit 1
+                fi
+                query="$1"
+                shift
+                ;;
+        esac
+    done
+
+    if [[ -z "${query}" ]]; then
+        usage
+        exit 1
+    fi
+
+    local qbin="${VELA_BUILD_DIR}/velaQuery"
+    if [[ ! -x "${qbin}" ]]; then
+        echo "[FAIL] Missing ${qbin}" >&2
+        exit 1
+    fi
+
+    local cmd=("${qbin}")
+    if [[ "${has_target}" -eq 0 ]]; then
+        resolve_target_args
+        cmd+=("${TARGET_ARGS[@]}")
+    fi
+    if [[ "${has_top}" -eq 0 ]]; then
+        cmd+=(--top 64)
+    fi
+    cmd+=(--compact --text "${query}" "${extra[@]+"${extra[@]}"}")
+    exec "${cmd[@]}"
+}
+
+if [[ $# -gt 0 ]]; then
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        reindex)
+            shift
+            cmd_reindex "$@"
+            ;;
+        refs)
+            shift
+            cmd_refs "$@"
+            ;;
+    esac
+fi
+
+qbin="${VELA_BUILD_DIR}/velaQuery"
+if [[ ! -x "${qbin}" ]]; then
+    echo "[FAIL] Missing ${qbin}" >&2
+    exit 1
+fi
+
+has_target=0
+for arg in "$@"; do
+    case "${arg}" in
+        --bundle|--index) has_target=1 ;;
+    esac
+done
+
+if [[ "${has_target}" -eq 0 ]]; then
+    resolve_target_args
+    exec "${qbin}" "${TARGET_ARGS[@]}" "$@"
+fi
+exec "${qbin}" "$@"
