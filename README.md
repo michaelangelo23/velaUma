@@ -25,6 +25,7 @@ simple c11 + vulkan 1.4 + linux 6.14 zero-copy local semantic search and verifia
 - phase 4 (7-arm interleaved ablation under `2t` stream + `64 kib` bystander, `n=10` rounds, `1m` `int4` `q=8`): `a1` posix-pipe `241.61 ms` (`319.48 mj/q`, hog `25.62 gb/s`) -> `a1b` `io_uring` 48-slot+staging `114.05 ms` (`161.18 mj/q`) -> `a2` `udmabuf` unver `62.45 ms` (`+43.40%` `ci [+31.80%, +55.00%]` vs `a1b`) -> `a3` `udmabuf+sha-ni` `eevdf` `65.98 ms` -> `a4a` blanket `69.64 ms` -> `a4b` blanket+verif `41.58 ms` (`hot=184.46 mops/s`, `37.1%`) -> **`a5` full `velaUma` (`scxVela` v2)** **`41.00 ms`** (`p50=40.69`, `p95=42.25 ms`, `195.12 qps`, `52.88 mj/q` pkg rapl, hog `4.42 gb/s`, paired drop **`+83.00%`** vs `a1`, **`+63.09%`** vs `a1b`, **`+36.44%`** vs `a3`, **`+40.73%`** vs `a4a`, `+1.31%` `ci [-1.32%, +3.94%]` tie vs `a4b`, `hot=742.55 mops/s` = **`4.03x`** vs `a4b`), `70/70` exact, `30/30` clean `SCX_EXIT_UNREG` `[PASS]`
 - real `sift-1m` (`1,000,000 x 128`, non-root `uid=1000`, `k=256` cluster-packed lloyd's k-means on nvme, `n=100` queries, exact l2 gt): `int8` recall@10 `nprobe=4` `77.9%` (`5.24 ms`), `nprobe=8` `86.3%` (`9.52 ms`), `nprobe=16` **`88.2%`** (`18.56 ms`), `nprobe=32` **`88.6%`** (`35.69 ms`); `int4` recall@10 `30.7-31.6%` (`3.04-19.00 ms`, non-negative `[0..218]` histogram uses only 3 positive bits in signed `int4`); `8/8` query-0 offline full ivf+rerank `.vprf` proofs verified (`2.88-35.98 ms`, no gpu) `[PASS]`
 - real `nomic-embed-text-v1.5` (`768-d`, non-root, `54` files, `929` chunks, `k=32`, warm local `llama-server`, `10` queries, overlap@10 vs `int8` full): `int4` full **`92.0%`** (`3.98 ms` rerank, `10/10` top-1 in ref top-10), `int4` `nprobe=16` **`89.0%`** (`3.74 ms` rerank, `156.85 ms` total incl. `102.77 ms` cpu embed), `int4` `nprobe=8` `83.0%` (`4.61 ms` rerank), `int8` `nprobe=16` **`95.0%`** (`4.75 ms` rerank), `2/2` query-0 offline full ivf+rerank `.vprf` proofs verified (`0.73 ms` mean, no gpu) `[PASS]`
+- v2.1 hardened multi-drive + interactive repl (`653` files, `2,594` chunks, `45` extracted docs, `k=64`, `int4` `768-d`, non-root, `wifiStat=OFF`): vulkan `-ngl 99` run 1 `23m20.8s` (`anchor=4e82531e...`), cached `vman v2` run 2 **`24.04 s`** (`653/653` files cached, identical anchor); cpu one-shot query `70.19 ms` (`embed=67.23 ms`, `ivf=0.06 ms`, `rerank=2.90 ms`), interactive pty `69-71 ms` (`0.8-3.7 ms` rerank) with `/open`, `/proof` (`0.71-0.86 ms` offline no-gpu), `5/5` piped+pty ctrl+c/sigterm checks, `0` orphans `[PASS]`
 
 ## quick start
 ```bash
@@ -37,6 +38,8 @@ ctest --test-dir build --output-on-failure
 ANCHOR=$(./build/velaPack verify --prefix /tmp/myRepo | sed -n 's/.*anchor=\([0-9a-f]\{64\}\).*/\1/p')
 ./build/velaQuery --index /tmp/myRepo --anchor "$ANCHOR" --text "zero copy udmabuf sync" --top 5 --nprobe 8 --proof /tmp/q.vprf
 ./build/velaReplay --proof /tmp/q.vprf --anchor "$ANCHOR" --nprobe 8 --require-ivf
+# interactive repl with confined /open previews and private /proof verification
+./build/velaQuery --index /tmp/myRepo --anchor "$ANCHOR" --root-dir /path/to/repo --interactive
 
 # benchmarks (benchV2Real / benchPhase1Scan / benchPhase2Rerank run non-root; G5 & Phase 4 need root for sched_ext)
 ./build/benchPhase1Scan

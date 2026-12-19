@@ -30,3 +30,24 @@
 - **Symptom:** Real `SIFT-1M` (`[0..218]` non-negative descriptors, exact Euclidean L2 ground truth) achieved `88.60%` Recall@10 in `INT8` (`nProbe=32`) but only `30.70-31.60%` in signed symmetric `INT4`.
 - **Root Cause:** Non-negative SIFT histograms occupy only `[0..+7]` (`3` bits = `8` positive quantization levels) in signed two's-complement `INT4` (`[-8..+7]`), and Vega 3 reranks via integer dot product rather than exact L2 distance (though SIFT norms are tight at `508.64 +/- 0.67`). By contrast, zero-centered neural embeddings (`nomic-embed-text-v1.5`, unit-normalized signed floats) use both positive and negative `INT4` levels.
 - **Measured Resolution (`results/v2Sift1m.json` & `results/v2NomicBench.json`):** Documented honestly and verified both formats natively: use `--fmt int8` for non-negative SIFT-like descriptors (**`88.20-88.60%`** Recall@10 vs exact L2 ground truth in `18.56-35.69 ms`) and `--fmt int4` or `--fmt int8` for signed neural embeddings (`nomic-embed` `768-d`: `INT4` full achieves **`92.0%`** Overlap@10 vs `INT8` full in `3.98 ms` rerank; `INT4` `nProbe=16` achieves **`89.0%`** Overlap@10 in `3.74 ms` rerank; `INT8` `nProbe=16` achieves **`95.0%`** in `4.75 ms` rerank, all with `10/10` top-1 inside reference top-10).
+
+## 8. `/v1/models` Timestamp Churn & Foreign-Server Manifest Cache Miss -- `[RESOLVED in v2.1.0]`
+- **Symptom:** Hashing the raw `/v1/models` JSON response body caused every `--embed-url` run to miss `.vmanifest` because `llama-server` embeds a per-second `"created": <unix_ts>` field (`1797648880 -> 1797648882`).
+- **Resolution (`v2.1.0`):** `velaEmbedFingerprint()` extracts only `data[0].id` via `jsonExtractFirstModelId()`, hashes readable local GGUF files under domain `"VEMB_GGUF_V2"` matching `computeLocalModelId()`, and stores `embedBackend` (`CPU`/`VK`/`EXT`) separately in the 56-byte `VMAN v2` header. Live 2-run `--embed-url` verification hit `4/4` cached files (`0` new chunks) across changing `"created"` timestamps.
+
+## 9. Interactive REPL Shared-TTY `O_NONBLOCK` & Signal Hygiene -- `[RESOLVED in v2.1.0]`
+- **Symptom:** Toggling `O_NONBLOCK` on `STDIN_FILENO` mutates the shared TTY open file description, risking `EAGAIN` on `stdout`/`stderr` or leaving the user's shell non-blocking after `Ctrl+Z` or a crash.
+- **Resolution (`v2.1.0`):** Removed `fcntl(..., O_NONBLOCK)` on `STDIN_FILENO` and `shardFd`, relying on signal-masked `ppoll()` + single-reader `read()` with `SIGINT`/`SIGTERM` handlers. Verified `5/5` piped and PTY single/double-Ctrl+C and `SIGTERM` tests with `0` orphan `llama-server` processes.
+
+## 10. Adaptive Chunk Overlap Collapse on Long Lines -- `[RESOLVED in v2.1.0]`
+- **Symptom:** When a long-line window shrank to `span <= overlap`, stepping `l1 - overlap` collapsed the step to 1 line and duplicated chunks `2-6x`.
+- **Resolution (`v2.1.0`):** Replaced fixed overlap subtraction with proportional `effOv = (overlap * span) / chunkLines` (clamped `< span` with `nextL0 > l0` guard). Verified clean `653` files -> `2,594` chunks across all drives.
+
+## 11. Deferred `v2.1.0` Low-Severity Hardening Items -- `[TRACKED for v2.2.0]`
+The following 6 low-severity items identified during `v2.1.0` static review (`tools/velaPack.c`) are intentionally deferred to `v2.2.0` (tracked in `v2.2.0` Task B2):
+1. Bound post-EOF extractor `waitpid` by `deadline`/`gPackStop` via a `waitid(WEXITED | WNOHANG | WNOWAIT)` loop.
+2. Remove the post-reap `kill(-pid, SIGKILL)` call after `waitpid` (signal the process group strictly before reaping).
+3. Classify `WIFSIGNALED(wst) && WTERMSIG(wst) == SIGXCPU` as `EXT_TIMEOUT` rather than `EXT_FAILED`.
+4. Recompute and verify embedder identity if lazy `velaEmbedOpenEx()` attaches to a pre-running foreign server (`emb.serverPid < 0`).
+5. Enforce an explicit `2 GiB` file-size cap on `.vmanifest` in `manLoad()`.
+6. Reject UTF-16 XML payloads (BOM `0xFF 0xFE`/`0xFE 0xFF` or embedded NULs) before ASCII `<!doctype`/`<!entity` checks in the DOCX/PPTX extractor.
