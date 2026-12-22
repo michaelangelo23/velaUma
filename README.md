@@ -1,26 +1,31 @@
 # velaUma
 
-This is my local semantic search engine for `zero`, written in C11 with Vulkan
-and Linux 6.14. I wanted a way to search my code, notes, PDFs, and figures
-offline without cloud APIs or copying everything back and forth over the same
-shared memory.
+This is my local hybrid semantic + exact-symbol search engine for `zero`,
+written in C11 with Vulkan and Linux 6.14. I wanted a way to search my code,
+notes, PDFs, and figures offline without cloud APIs or copying everything back
+and forth over the same shared memory.
 
-`v2.2.0` is the final version. It works well enough for what I need, so I'm
-leaving it as is unless something breaks.
+`v2.3.0` is the current version. Queries run completely off the NVMe with zero
+HDD wakeups (`0 B` read from `/dev/sd*`).
 
 ## How it works
 
 The engine maps shared `memfd`/`udmabuf` pages directly across NVMe `io_uring`,
 CPU `SHA-NI` Merkle verification, and Vulkan RADV (`INT4`/`INT8`, up to 768-d)
 so data stays in place on the APU. Indexes and bundles carry SHA-256
-commitments (`anchorHash` and `bundleHash`), and queries can output `.vprf`
+commitments (`anchorHash` and `bundleHash`), and dense queries can output `.vprf`
 proofs that verify offline without a GPU.
 
-On top of that, it indexes code, docs, CSV/DOCX/PPTX, PDFs, PDF figures, and
-loose images using `nomic-embed-text-v1.5`, `nomic-embed-vision-v1.5-int8`,
-and optional `RapidOCR`. There is no background daemon; reindexing is manual
-and incremental. There is also an optional `sched_ext` scheduler (`scxVela`)
-to keep background reads from starving the iGPU.
+Alongside the dense `nomic-embed-text-v1.5` and `nomic-embed-vision-v1.5-int8`
+indexes, `velaPack` builds a checksummed `.vlex` sidecar (pinned to `anchorHash` and `docsHash`) storing
+`zlib`-compressed chunk bodies and a 4-field BM25F inverted index. `velaQuery`
+pins exact identifiers (`camelCase`/`snake_case`), hex constants (`0x530`),
+part numbers (`74LS138`), file paths, and quoted phrases above semantic 3-way
+RRF hits, groups hits by file, and serves `/open N` and `/why N` from NVMe
+cache without spinning up `/mnt/hd1` or `/mnt/hd2`. Incremental reindexing runs
+manually via `vela reindex` (and during `zero`'s nightly `04:00` backup window).
+There is also an optional `sched_ext` scheduler (`scxVela`) to keep background
+reads from starving the iGPU.
 
 ## Hardware
 

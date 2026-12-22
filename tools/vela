@@ -5,15 +5,16 @@ VELA_REPO="${VELA_REPO:-/home/zero/velaUma}"
 VELA_BUILD_DIR="${VELA_BUILD_DIR:-${VELA_REPO}/build}"
 VELA_DATA_DIR="${VELA_DATA_DIR:-${HOME}/.local/share/velaUma}"
 VELA_PDF_ROOT="${VELA_PDF_ROOT:-/mnt/hd2/thesis}"
-VELA_SCRATCH="${VELA_SCRATCH:-/mnt/hd1/velaScratch/vela}"
+VELA_SCRATCH="${VELA_SCRATCH:-${HOME}/.cache/velaUma/scratch}"
 VELA_PY="${VELA_PY:-${HOME}/.local/velaVisionVenv/bin/python3}"
 VELA_BUNDLE="${VELA_BUNDLE:-${VELA_DATA_DIR}/vela.vbundle}"
 
 usage() {
     cat <<'EOF'
 usage:
-  vela [velaQuery options]                 interactive search on unified .vbundle (default --top 5)
-  vela refs "query" [--top N] [--chunks]   compact ranked references (default --top 64, max 256)
+  vela [velaQuery options]                 interactive hybrid search on unified .vbundle (default --top 5)
+  vela --text "query" [--explain|--json]   one-shot hybrid BM25F+exact+dense search (zero HDD wake)
+  vela refs "query" [--hybrid] [--top N]   compact ranked references (default --top 64, max 256)
   vela reindex [--ocr] [ingest options]    incremental unified reindex across all drives + PDFs + images
 EOF
 }
@@ -101,7 +102,7 @@ cmd_refs() {
                 extra+=("$1" "$2")
                 shift 2
                 ;;
-            --chunks|--full-scan|--rrf|--fuse|--no-visual|--report-clamp|--verbose|-v)
+            --chunks|--full-scan|--rrf|--fuse|--no-visual|--report-clamp|--verbose|-v|--hybrid|--dense-only|--explain|--json|--plain)
                 extra+=("$1")
                 shift
                 ;;

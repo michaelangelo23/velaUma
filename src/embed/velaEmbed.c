@@ -1348,8 +1348,15 @@ int velaEmbedOpenEx(const char *urlOpt, const char *modelPathOpt,
 
     const char *model = modelPathOpt && *modelPathOpt
         ? modelPathOpt : getenv("VELA_EMBED_MODEL");
-    if (!model || !*model)
-        model = "/mnt/hd1/velaModels/nomic-embed-text-v1.5.Q8_0.gguf";
+    static const char *const kNvmeModel =
+        "/home/zero/.local/share/velaUma/models/nomic-embed-text-v1.5.Q8_0.gguf";
+    static const char *const kHddModel =
+        "/mnt/hd1/velaModels/nomic-embed-text-v1.5.Q8_0.gguf";
+    if (!model || !*model) {
+        struct stat mst;
+        model = (lstat(kNvmeModel, &mst) == 0 && S_ISREG(mst.st_mode) && access(kNvmeModel, R_OK) == 0)
+            ? kNvmeModel : kHddModel;
+    }
 
     char binPath[PATH_MAX];
     struct stat st;

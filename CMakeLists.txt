@@ -32,10 +32,11 @@ add_library(velaCore STATIC
     src/index/velaTopK.c
     src/index/velaPipe.c
     src/index/velaIndex.c
+    src/index/velaLex.c
     src/bpf/velaScx.c
 )
 target_include_directories(velaCore PUBLIC include ${LIBURING_INCLUDE_DIRS} ${LIBBPF_INCLUDE_DIRS})
-target_link_libraries(velaCore PUBLIC Vulkan::Vulkan m Threads::Threads ${LIBURING_LIBRARIES} ${LIBBPF_LIBRARIES})
+target_link_libraries(velaCore PUBLIC Vulkan::Vulkan m z Threads::Threads ${LIBURING_LIBRARIES} ${LIBBPF_LIBRARIES})
 
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/shaders)
 function(add_spirv_shader targetName compFile spvOut)
@@ -128,3 +129,7 @@ add_test(NAME testCore COMMAND testCore)
 add_executable(testV22 tests/testV22.c)
 target_link_libraries(testV22 PRIVATE velaCore)
 add_test(NAME testV22 COMMAND testV22)
+
+add_executable(testLex tests/testLex.c)
+target_link_libraries(testLex PRIVATE velaCore)
+add_test(NAME testLex COMMAND testLex)

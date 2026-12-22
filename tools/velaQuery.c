@@ -9,12 +9,14 @@
 #include "velaEmbed.h"
 #include "velaFormat.h"
 #include "velaIndex.h"
+#include "velaLex.h"
 #include "velaPipe.h"
 #include "velaRing.h"
 #include "velaTopK.h"
 #include "velaVisQuery.h"
 #include "velaVk.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -79,6 +81,11 @@ typedef struct {
     bool        verbose;
     bool        compact;
     bool        hasQIdx;
+    bool        denseOnly;
+    bool        hybrid;
+    bool        explain;
+    bool        jsonOut;
+    bool        plain;
 } Options;
 
 typedef struct {
@@ -131,6 +138,8 @@ typedef struct {
     VelaMeta        meta;
     VelaIndex       idx;
     VelaDocs        docs;
+    VelaLex         lex;
+    bool            hasLex;
     VelaMeta        visMeta;
     VelaIndex       visIdx;
     VelaDocs        visDocs;
@@ -155,6 +164,11 @@ typedef struct {
     VisQueryResult  lastVis;
     DisplayHit      rrfHits[VELA_MAX_TOPK];
     uint32_t        nRrfHits;
+    VelaLexSearchRes lastLex;
+    VelaFusedHit    fusedHits[VELA_MAX_TOPK];
+    uint32_t        nFusedHits;
+    char            lastQueryText[4096];
+    uint64_t        lastHddReadBytes;
     uint64_t        queries;
     uint64_t        verifiedPages;
 } QuerySession;
@@ -217,7 +231,8 @@ static void usage(void) {
         "         [--embed-url URL] [--model GGUF] [--llama-server BIN]\n"
         "         [--top K] [--nprobe P] [--figures N] [--rrf|--fuse] [--rrf-k K]\n"
         "         [--visual-center auto|on|off] [--no-visual] [--report-clamp]\n"
-        "         [--chunks] [--full-scan] [--compact] [--verbose] [--proof OUT.vprf]\n"
+        "         [--chunks] [--full-scan] [--hybrid|--dense-only] [--explain] [--json] [--plain]\n"
+        "         [--compact] [--verbose] [--proof OUT.vprf]\n"
         "  (omitting --text and --fvec-file enters conversational prompt mode)\n");
 }
 
@@ -290,6 +305,16 @@ static int parseOptions(int argc, char **argv, Options *o) {
         } else if (strcmp(arg, "--verbose") == 0 ||
                    strcmp(arg, "-v") == 0) {
             o->verbose = true;
+        } else if (strcmp(arg, "--hybrid") == 0) {
+            o->hybrid = true;
+        } else if (strcmp(arg, "--dense-only") == 0) {
+            o->denseOnly = true;
+        } else if (strcmp(arg, "--explain") == 0) {
+            o->explain = true;
+        } else if (strcmp(arg, "--json") == 0) {
+            o->jsonOut = true;
+        } else if (strcmp(arg, "--plain") == 0) {
+            o->plain = true;
         } else {
             if (i + 1 >= argc) return -1;
             const char *value = argv[++i];
@@ -366,6 +391,14 @@ static int parseOptions(int argc, char **argv, Options *o) {
         }
     }
 
+    if (o->hybrid && o->denseOnly) {
+        fprintf(stderr, "[FAIL] Cannot combine --hybrid and --dense-only\n");
+        return -1;
+    }
+    if (o->jsonOut && o->denseOnly) {
+        fprintf(stderr, "[FAIL] --json requires hybrid mode (cannot combine with --dense-only)\n");
+        return -1;
+    }
     bool hasIdxArg = (o->prefix != NULL);
     bool hasBdlArg = (o->bundlePath != NULL);
     if (hasIdxArg == hasBdlArg) return -1;
@@ -611,7 +644,9 @@ static int openHitFileInDocs(const QuerySession *qs, const VelaDocs *docs,
     int base;
 
     if (qs->opt.rootDir) {
-        if (qs->rootFd < 0) return -1;
+        if (qs->rootFd < 0) {
+            if (initRoot((QuerySession *)qs) != 0) return -1;
+        }
 
         if (*path == '/') {
             size_t n = strlen(qs->realRoot);
@@ -790,7 +825,23 @@ static void previewSingleHit(const QuerySession *qs, const VelaDocs *docs,
     printf("--- end ---\n");
 }
 
-static void previewHitFile(const QuerySession *qs, uint32_t index) {
+static bool useHybridMode(const QuerySession *qs);
+
+static void previewHitSource(const QuerySession *qs, uint32_t index) {
+    if (useHybridMode(qs) && qs->nFusedHits > 0u) {
+        if (!index || index > qs->nFusedHits) {
+            printf("No result #%u (1..%u).\n", index, qs->nFusedHits);
+            return;
+        }
+        const VelaFusedHit *fh = &qs->fusedHits[index - 1u];
+        DisplayHit h = {
+            .origId = fh->origId, .fileIdx = fh->fileIdx,
+            .startLine = fh->startLine, .endLine = fh->endLine,
+            .isVis = fh->isVis, .path = fh->path, .snippet = fh->snippet
+        };
+        previewSingleHit(qs, fh->isVis ? &qs->visDocs : &qs->docs, &h);
+        return;
+    }
     if (qs->opt.rrf && qs->nRrfHits > 0u) {
         if (!index || index > qs->nRrfHits) {
             printf("No RRF result #%u to open (1..%u).\n", index, qs->nRrfHits);
@@ -800,14 +851,139 @@ static void previewHitFile(const QuerySession *qs, uint32_t index) {
         previewSingleHit(qs, h->isVis ? &qs->visDocs : &qs->docs, h);
         return;
     }
-
-    if (!qs->hasDocs || !qs->last.tk.items ||
-        !index || index > qs->last.nHits) {
+    if (!qs->hasDocs || !qs->last.tk.items || !index || index > qs->last.nHits) {
         printf("No result #%u to open (run a query first).\n", index);
         return;
     }
-
     previewSingleHit(qs, &qs->docs, &qs->last.hits[index - 1u]);
+}
+
+static void printBodySanitized(const char *s, size_t len, bool preserveNewlines) {
+    for (size_t i = 0; i < len;) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\n') { putchar(preserveNewlines ? '\n' : ' '); i++; }
+        else if (c == '\r') { i++; }
+        else if (c == '\t') { putchar(' '); i++; }
+        else if (c < 0x20u || c == 0x7fu) { i++; }
+        else if (c < 0x80u) { putchar((char)c); i++; }
+        else if ((c & 0xE0u) == 0xC0u && c >= 0xC2u && i + 1u < len &&
+                 ((unsigned char)s[i + 1u] & 0xC0u) == 0x80u) {
+            if (!(c == 0xC2u && (unsigned char)s[i + 1u] <= 0x9Fu)) {
+                putchar((char)c); putchar((char)s[i + 1u]);
+            }
+            i += 2u;
+        } else if ((c & 0xF0u) == 0xE0u && i + 2u < len &&
+                   ((unsigned char)s[i + 1u] & 0xC0u) == 0x80u &&
+                   ((unsigned char)s[i + 2u] & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)((unsigned char)s[i + 1u] & 0x3Fu) << 6) |
+                          (uint32_t)((unsigned char)s[i + 2u] & 0x3Fu);
+            if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+                fwrite(s + i, 1u, 3u, stdout);
+            }
+            i += 3u;
+        } else if ((c & 0xF8u) == 0xF0u && c <= 0xF4u && i + 3u < len &&
+                   ((unsigned char)s[i + 1u] & 0xC0u) == 0x80u &&
+                   ((unsigned char)s[i + 2u] & 0xC0u) == 0x80u &&
+                   ((unsigned char)s[i + 3u] & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)((unsigned char)s[i + 1u] & 0x3Fu) << 12) |
+                          ((uint32_t)((unsigned char)s[i + 2u] & 0x3Fu) << 6) | (uint32_t)((unsigned char)s[i + 3u] & 0x3Fu);
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                fwrite(s + i, 1u, 4u, stdout);
+            }
+            i += 4u;
+        } else {
+            i++;
+        }
+    }
+}
+
+static void previewHitFile(const QuerySession *qs, uint32_t index) {
+    if (useHybridMode(qs) && qs->nFusedHits > 0u) {
+        if (!index || index > qs->nFusedHits) {
+            printf("No result #%u (1..%u).\n", index, qs->nFusedHits);
+            return;
+        }
+        const VelaFusedHit *fh = &qs->fusedHits[index - 1u];
+        if (!fh->isVis && qs->hasLex) {
+            char *body = NULL;
+            size_t blen = 0;
+            if (velaLexGetBody(&qs->lex, (uint32_t)fh->origId, &body, &blen) == 0 && body) {
+                printf("--- [NVMe cache] ");
+                printSanitized(fh->path ? fh->path : "");
+                if (fh->kind == VELA_LEX_KIND_PDF && fh->startLine) printf(" (page %u)", fh->startLine);
+                else if (fh->startLine) printf(":%u-%u", fh->startLine, fh->endLine);
+                printf(" ---\n");
+                uint32_t ln = fh->startLine ? fh->startLine : 1u;
+                bool lineMode = (fh->kind == VELA_LEX_KIND_TEXT || fh->kind == VELA_LEX_KIND_MD || fh->kind == VELA_LEX_KIND_CSV);
+                if (lineMode) {
+                    size_t i = 0;
+                    while (i < blen) {
+                        size_t ls = i;
+                        while (i < blen && body[i] != '\n') i++;
+                        size_t ll = i - ls;
+                        while (ll > 0u && body[ls + ll - 1u] == '\r') ll--;
+                        printf("%5u | ", ln++);
+                        printBodySanitized(body + ls, ll, false);
+                        putchar('\n');
+                        if (i < blen && body[i] == '\n') i++;
+                    }
+                } else {
+                    printBodySanitized(body, blen, true);
+                    putchar('\n');
+                }
+                free(body);
+                for (uint32_t e = 0; e < fh->extraCount; e++) {
+                    uint64_t eid = fh->extraChunkIds[e];
+                    char *eb = NULL; size_t ebl = 0;
+                    uint32_t es = 0, ee = 0;
+                    (void)velaDocsGetChunk(&qs->docs, eid, NULL, NULL, &es, &ee, NULL);
+                    if (velaLexGetBody(&qs->lex, (uint32_t)eid, &eb, &ebl) == 0 && eb) {
+                        printf("--- [+hit %s%u] ---\n",
+                               fh->kind == VELA_LEX_KIND_PDF ? "p." : "L", es);
+                        printBodySanitized(eb, ebl, true);
+                        putchar('\n');
+                        free(eb);
+                    }
+                }
+                printf("--- end (use /source %u to read raw file on disk) ---\n", index);
+                return;
+            }
+        }
+        printf("[NOTE] Result #%u not in NVMe text cache (use /source %u to read raw file on disk).\n",
+               index, index);
+        return;
+    }
+    const DisplayHit *dh = NULL;
+    if (qs->opt.rrf && qs->nRrfHits > 0u) {
+        if (!index || index > qs->nRrfHits) {
+            printf("No RRF result #%u to open (1..%u).\n", index, qs->nRrfHits);
+            return;
+        }
+        dh = &qs->rrfHits[index - 1u];
+    } else {
+        if (!qs->hasDocs || !qs->last.tk.items || !index || index > qs->last.nHits) {
+            printf("No result #%u to open (run a query first).\n", index);
+            return;
+        }
+        dh = &qs->last.hits[index - 1u];
+    }
+    if (dh && !dh->isVis && qs->hasLex) {
+        char *body = NULL;
+        size_t blen = 0;
+        if (velaLexGetBody(&qs->lex, (uint32_t)dh->origId, &body, &blen) == 0 && body) {
+            printf("--- [NVMe cache] ");
+            printSanitized(dh->path ? dh->path : "");
+            if (dh->startLine) printf(":%u-%u", dh->startLine, dh->endLine);
+            printf(" ---\n");
+            printBodySanitized(body, blen, true);
+            putchar('\n');
+            free(body);
+            printf("--- end (use /source %u to read raw file on disk) ---\n", index);
+            return;
+        }
+    }
+    printf("[NOTE] Result #%u not in NVMe text cache (use /source %u to read raw file on disk).\n",
+           index, index);
 }
 
 static void previewFigureHit(const QuerySession *qs, uint32_t figIndex) {
@@ -1172,6 +1348,276 @@ static void buildRrfDisplay(QuerySession *qs) {
     }
 }
 
+
+static uint64_t readHddReadBytes(void) {
+    uint64_t totalSectors = 0;
+    DIR *dir = opendir("/sys/block");
+    if (!dir) return 0ULL;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        const char *name = ent->d_name;
+        if (name[0] == '.' || strncmp(name, "loop", 4) == 0 ||
+            strncmp(name, "ram", 3) == 0 || strncmp(name, "nvme", 4) == 0) {
+            continue;
+        }
+        char rotPath[PATH_MAX], statPath[PATH_MAX];
+        if (snprintf(rotPath, sizeof(rotPath), "/sys/block/%s/queue/rotational", name) >= (int)sizeof(rotPath) ||
+            snprintf(statPath, sizeof(statPath), "/sys/block/%s/stat", name) >= (int)sizeof(statPath)) {
+            continue;
+        }
+        int rfd = open(rotPath, O_RDONLY | O_CLOEXEC);
+        if (rfd < 0) continue;
+        char rbuf[16];
+        ssize_t rn = read(rfd, rbuf, sizeof(rbuf) - 1u);
+        close(rfd);
+        if (rn <= 0 || rbuf[0] != '1') continue;
+
+        int sfd = open(statPath, O_RDONLY | O_CLOEXEC);
+        if (sfd < 0) continue;
+        char sbuf[512];
+        ssize_t sn = read(sfd, sbuf, sizeof(sbuf) - 1u);
+        close(sfd);
+        if (sn <= 0) continue;
+        sbuf[sn] = '\0';
+        unsigned long long rIos = 0, rMrg = 0, rSec = 0;
+        if (sscanf(sbuf, " %llu %llu %llu", &rIos, &rMrg, &rSec) == 3) {
+            totalSectors += (uint64_t)rSec;
+        }
+    }
+    closedir(dir);
+    return totalSectors * 512ULL;
+}
+
+static void printJsonEscaped(const char *s) {
+    if (!s) { fputs("null", stdout); return; }
+    putchar('"');
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        unsigned char c = *p;
+        if (c == '"' || c == '\\') { putchar('\\'); putchar((char)c); p++; }
+        else if (c == '\n') { fputs("\\n", stdout); p++; }
+        else if (c == '\r') { fputs("\\r", stdout); p++; }
+        else if (c == '\t') { fputs("\\t", stdout); p++; }
+        else if (c < 0x20u || c == 0x7fu) { printf("\\u%04x", (unsigned)c); p++; }
+        else if (c < 0x80u) { putchar((char)c); p++; }
+        else {
+            size_t seq = 0;
+            if ((c & 0xE0u) == 0xC0u && c >= 0xC2u && p[1] && (p[1] & 0xC0u) == 0x80u) seq = 2u;
+            else if ((c & 0xF0u) == 0xE0u && p[1] && p[2] && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u) {
+                uint32_t cp = ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)(p[1] & 0x3Fu) << 6) | (uint32_t)(p[2] & 0x3Fu);
+                if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) seq = 3u;
+            } else if ((c & 0xF8u) == 0xF0u && c <= 0xF4u &&
+                       p[1] && p[2] && p[3] && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u && (p[3] & 0xC0u) == 0x80u) {
+                uint32_t cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)(p[1] & 0x3Fu) << 12) |
+                              ((uint32_t)(p[2] & 0x3Fu) << 6) | (uint32_t)(p[3] & 0x3Fu);
+                if (cp >= 0x10000u && cp <= 0x10FFFFu) seq = 4u;
+            }
+            if (seq > 0u) {
+                fwrite(p, 1u, seq, stdout);
+                p += seq;
+            } else {
+                fputs("\\uFFFD", stdout);
+                p++;
+            }
+        }
+    }
+    putchar('"');
+}
+
+static bool useHybridMode(const QuerySession *qs) {
+    if (!qs->hasLex || qs->opt.denseOnly) return false;
+    if (qs->lastQueryText[0] == '\0') return false;
+    if (!qs->opt.interactive && qs->opt.compact && !qs->opt.hybrid && !qs->opt.jsonOut && !qs->opt.explain) {
+        return false;
+    }
+    return true;
+}
+
+static void printHybridJson(const QuerySession *qs, double embedMs) {
+    printf("{\"query\":");
+    printJsonEscaped(qs->lastQueryText);
+    printf(",\"query_class\":\"%s\",\"missed_exact\":%s,\"grouped\":%s,"
+           "\"embed_ms\":%.2f,\"lex_ms\":%.2f,\"ivf_ms\":%.2f,\"rerank_ms\":%.2f,"
+           "\"hdd_read_bytes\":%llu,\"results\":[",
+           velaLexQueryClassName(qs->lastLex.qClass),
+           qs->lastLex.missedExact ? "true" : "false",
+           qs->opt.chunks ? "false" : "true",
+           embedMs, qs->lastLex.elapsedMs, qs->last.ivfMs, qs->last.rerankMs,
+           (unsigned long long)qs->lastHddReadBytes);
+
+    for (uint32_t i = 0; i < qs->nFusedHits; i++) {
+        const VelaFusedHit *h = &qs->fusedHits[i];
+        if (i > 0u) putchar(',');
+        char *body = NULL;
+        size_t blen = 0;
+        char win[2048] = {0};
+        if (!h->isVis && qs->hasLex && velaLexGetBody(&qs->lex, (uint32_t)h->origId, &body, &blen) == 0 && body) {
+            velaLexFormatWindow(body, blen, h->kind, h->startLine, &qs->lastLex, false, true, win, sizeof(win));
+            free(body);
+        } else if (h->snippet) {
+            snprintf(win, sizeof(win), "%s", h->snippet);
+        }
+        printf("{\"rank\":%u,\"orig_id\":%llu,\"path\":", i + 1u, (unsigned long long)h->origId);
+        printJsonEscaped(h->path);
+        printf(",\"kind\":\"%s\",\"start_line\":%u,\"end_line\":%u,"
+               "\"exact\":%s,\"exact_mask\":%u,\"more_in_file\":%u,"
+               "\"scores\":{\"rrf\":%.5f,\"bm25f\":%.3f,\"dense_score\":%d,\"vis_cos\":%.4f,"
+               "\"dense_rank\":%u,\"lex_rank\":%u,\"vis_rank\":%u},"
+               "\"window\":",
+               velaLexKindTag(h->kind), h->startLine, h->endLine,
+               h->isExact ? "true" : "false", (unsigned)h->exactMask, h->moreInFile,
+               (double)h->rrfScore, (double)h->bm25f, h->denseScore, (double)h->cosEst,
+               h->denseRank, h->lexRank, h->visRank);
+        printJsonEscaped(win);
+        putchar('}');
+    }
+    printf("]}\n");
+}
+
+static void explainHit(const QuerySession *qs, uint32_t idx) {
+    if (!useHybridMode(qs) || qs->nFusedHits == 0u) {
+        printf("Run a hybrid text query first before /why.\n");
+        return;
+    }
+    if (!idx || idx > qs->nFusedHits) {
+        printf("Usage: /why N (1..%u)\n", qs->nFusedHits);
+        return;
+    }
+    const VelaFusedHit *h = &qs->fusedHits[idx - 1u];
+    printf("[WHY #%u] ", idx);
+    printSanitized(h->path ? h->path : "(no-path)");
+    if (h->kind == VELA_LEX_KIND_PDF && h->startLine) printf(" (p.%u)", h->startLine);
+    else if (h->startLine) printf(":%u-%u", h->startLine, h->endLine);
+    printf("\n  queryClass=%s | origId=%llu | exact=%s (mask=0x%x: %s%s%s%s)\n",
+           velaLexQueryClassName(qs->lastLex.qClass),
+           (unsigned long long)h->origId,
+           h->isExact ? "YES" : "NO", (unsigned)h->exactMask,
+           (h->exactMask & VELA_EXACT_SYM) ? "SYM " : "",
+           (h->exactMask & VELA_EXACT_BASE) ? "BASE " : "",
+           (h->exactMask & VELA_EXACT_PATH) ? "PATH " : "",
+           (h->exactMask & VELA_EXACT_PHRASE) ? "PHRASE" : "");
+    printf("  ranks: dense=#%u (dot=%d) | lex=#%u (bm25f=%.3f) | vis=#%u (cos=%.3f) | rrf=%.5f\n",
+           h->denseRank, h->denseScore, h->lexRank, (double)h->bm25f,
+           h->visRank, (double)h->cosEst, (double)h->rrfScore);
+    printf("  bm25f fields: body=%.2f sym=%.2f basename=%.2f dir=%.2f\n",
+           (double)h->fieldScore[VELA_FIELD_BODY],
+           (double)h->fieldScore[VELA_FIELD_SYM],
+           (double)h->fieldScore[VELA_FIELD_BASE],
+           (double)h->fieldScore[VELA_FIELD_DIR]);
+    if (h->moreInFile > 0u) {
+        printf("  grouped: +%u more chunks in this file (use /chunks to expand)\n", h->moreInFile);
+    }
+    printf("  proofNote: /proof verifies dense vector routing+rerank; lexical BM25F/RRF is sidecar fusion.\n");
+}
+
+static void displayHybridResults(const QuerySession *qs, double embedMs,
+                                 const char *proof, bool interactive) {
+    if (!interactive && qs->opt.jsonOut) {
+        printHybridJson(qs, embedMs);
+        return;
+    }
+
+    double totalMs = embedMs + qs->last.ivfMs + qs->last.rerankMs + qs->lastLex.elapsedMs +
+                     (qs->lastVis.ran ? (qs->lastVis.ivfMs + qs->lastVis.rerankMs) : 0.0);
+    bool tty = !qs->opt.plain && isatty(STDOUT_FILENO) != 0;
+    bool plainBr = qs->opt.plain || !tty;
+
+    if (qs->lastLex.missedExact) {
+        printf("[NOTE] No exact match for '%s' (%s); showing hybrid semantic hits.\n",
+               qs->lastQueryText, velaLexQueryClassName(qs->lastLex.qClass));
+    }
+
+    if (!interactive && qs->opt.compact) {
+        for (uint32_t i = 0; i < qs->nFusedHits; i++) {
+            const VelaFusedHit *h = &qs->fusedHits[i];
+            printf("%u | rrf=%.5f bm25=%.2f | %s | ", i + 1u,
+                   (double)h->rrfScore, (double)h->bm25f,
+                   h->isExact ? "EXACT" : (h->isVis ? "FIG" : "HYBRID"));
+            if (h->path) {
+                printSanitized(h->path);
+                if (h->kind == VELA_LEX_KIND_PDF && h->startLine) printf(":p.%u", h->startLine);
+                else if (h->startLine) printf(":%u-%u", h->startLine, h->endLine);
+            }
+            printf(" | ");
+            printSnippetStripped(h->snippet ? h->snippet : "");
+            putchar('\n');
+        }
+        return;
+    }
+
+    if (!interactive || qs->opt.verbose) {
+        printf("[PASS] velaQuery (hybrid | q=%s | lex=%.2fms embed=%.2fms ivf=%.2fms rerank=%.2fms total=%.2fms | hdd=%lluB)\n",
+               velaLexQueryClassName(qs->lastLex.qClass),
+               qs->lastLex.elapsedMs, embedMs, qs->last.ivfMs, qs->last.rerankMs,
+               totalMs, (unsigned long long)qs->lastHddReadBytes);
+        if (proof) {
+            printf("proof=%s (dense vector proof; lexical/RRF sidecar unproved)\n", proof);
+        }
+    } else {
+        putchar('\n');
+    }
+
+    for (uint32_t i = 0; i < qs->nFusedHits; i++) {
+        if (gCancel) return;
+        const VelaFusedHit *h = &qs->fusedHits[i];
+        const char *tag = h->isExact ? "EXACT"
+                        : (h->isVis ? "FIG"
+                        : ((h->lexRank && h->denseRank) ? "HYBRID"
+                        : (h->lexRank ? "LEX" : "SEM")));
+        const char *kTag = velaLexKindTag(h->kind);
+
+        if (tty) {
+            printf("  \x1b[1;37m%u.\x1b[0m [\x1b[1;33m%s\x1b[0m|%s] ", i + 1u, tag, kTag);
+        } else {
+            printf("  %u. [%s|%s] ", i + 1u, tag, kTag);
+        }
+        if (h->path) printSanitized(h->path);
+        else printf("origId=%llu", (unsigned long long)h->origId);
+
+        if (h->kind == VELA_LEX_KIND_PDF && h->startLine) {
+            printf(" (p.%u)", h->startLine);
+        } else if (h->startLine) {
+            printf(":%u-%u", h->startLine, h->endLine);
+        }
+        if (h->moreInFile > 0u) {
+            printf(" (+%u more)", h->moreInFile);
+        }
+        printf("  [rrf=%.4f", (double)h->rrfScore);
+        if (h->bm25f > 0.0f) printf(" bm25=%.1f", (double)h->bm25f);
+        if (h->denseRank > 0u) printf(" vec#%u", h->denseRank);
+        if (h->lexRank > 0u) printf(" lex#%u", h->lexRank);
+        if (h->visRank > 0u) printf(" vis=%.3f", (double)h->cosEst);
+        printf("]\n");
+
+        if (!h->isVis && qs->hasLex) {
+            char *body = NULL;
+            size_t blen = 0;
+            if (velaLexGetBody(&qs->lex, (uint32_t)h->origId, &body, &blen) == 0 && body) {
+                char win[2048];
+                velaLexFormatWindow(body, blen, h->kind, h->startLine,
+                                    &qs->lastLex, tty, plainBr, win, sizeof(win));
+                free(body);
+                if (win[0]) {
+                    printf("%s\n", win);
+                    if (qs->opt.explain) explainHit(qs, i + 1u);
+                    continue;
+                }
+            }
+        }
+        printf("     ");
+        printSnippetStripped(h->snippet ? h->snippet : "");
+        putchar('\n');
+        if (qs->opt.explain) explainHit(qs, i + 1u);
+    }
+
+    if (interactive && !qs->opt.verbose) {
+        printf("  (%u %s | q=%s | %.0f ms | hdd=%lluB | /why N, /open N, /chunks, /proof)\n",
+               qs->nFusedHits, qs->opt.chunks ? "chunks" : "files",
+               velaLexQueryClassName(qs->lastLex.qClass), totalMs,
+               (unsigned long long)qs->lastHddReadBytes);
+    }
+}
+
 static void displayFiguresSection(const QuerySession *qs, bool interactive) {
     if (!qs->lastVis.ran || qs->opt.figures == 0u || qs->lastVis.nPass == 0u) return;
 
@@ -1399,8 +1845,13 @@ static void displayResults(const QuerySession *qs, double embedMs,
 }
 
 static int runFloatQuery(QuerySession *qs, const float *rawVec,
-                         double embedMs, const char *proof,
-                         bool interactive) {
+                         double embedMs, uint64_t hddBytes0, const char *proof,
+                         bool interactive, const char *queryTextOpt) {
+    if (queryTextOpt) {
+        snprintf(qs->lastQueryText, sizeof(qs->lastQueryText), "%s", queryTextOpt);
+    } else {
+        qs->lastQueryText[0] = '\0';
+    }
     if (gCancel) return -2;
 
     uint8_t textQ[VELA_MAX_DIM] = {0};
@@ -1502,8 +1953,43 @@ static int runFloatQuery(QuerySession *qs, const float *rawVec,
 
     buildRrfDisplay(qs);
 
+    memset(&qs->lastLex, 0, sizeof(qs->lastLex));
+    qs->nFusedHits = 0u;
+    if (useHybridMode(qs)) {
+        uint32_t lexK = internalK(qs);
+        if (lexK < 128u) lexK = 128u;
+        if (velaLexSearch(&qs->lex, &qs->docs, qs->lastQueryText, lexK, &qs->lastLex) != 0) {
+            velaTopKDestroy(&qs->last.tk);
+            return -1;
+        }
+        VelaVisCand visCands[VELA_MAX_TOPK];
+        uint32_t nVis = 0;
+        if (qs->lastVis.ran) {
+            for (uint32_t i = 0; i < qs->lastVis.nAll && nVis < VELA_MAX_TOPK; i++) {
+                const DisplayHit *vh = &qs->lastVis.allHits[i];
+                visCands[nVis++] = (VelaVisCand){
+                    .score = vh->score, .cosEst = vh->cosEst, .origId = vh->origId,
+                    .fileIdx = vh->fileIdx, .startLine = vh->startLine, .endLine = vh->endLine,
+                    .path = vh->path, .snippet = vh->snippet
+                };
+            }
+        }
+        float visTau = qs->isBundle ? qs->bundle.visCosTau : -1.0f;
+        qs->nFusedHits = velaHybridFuse(&qs->lex, &qs->docs,
+                                        &qs->last.tk, qs->hasIdx ? &qs->idx : NULL,
+                                        &qs->lastLex, visCands, nVis, visTau,
+                                        qs->opt.rrfK, qs->opt.top,
+                                        !qs->opt.chunks, qs->fusedHits);
+    }
+    uint64_t hddBytes1 = readHddReadBytes();
+    qs->lastHddReadBytes = (hddBytes1 >= hddBytes0) ? (hddBytes1 - hddBytes0) : 0ULL;
+
     if (gCancel) return -2;
-    displayResults(qs, embedMs, proof, interactive);
+    if (useHybridMode(qs)) {
+        displayHybridResults(qs, embedMs, proof, interactive);
+    } else {
+        displayResults(qs, embedMs, proof, interactive);
+    }
 
     if (gCancel) return -2;
     return ferror(stdout) ? -1 : 0;
@@ -1741,7 +2227,10 @@ cleanup:
 
 static void printReplHelp(void) {
     printf("  <anything>       ask in natural language\n"
-           "  /open N          preview source lines/PDF page for result #N\n"
+           "  /open N          preview NVMe cached chunk + context for result #N\n"
+           "  /source N        read raw source file from disk for result #N\n"
+           "  /why N           show exact/BM25F/dense/visual score breakdown for #N\n"
+           "  /hybrid          toggle hybrid BM25F+Dense mode (default ON)\n"
            "  /open FN         verify & display figure #N from Figures section\n"
            "  /proof [FILE]    verify last text (+ visual) result offline (no GPU)\n"
            "  /files | /chunks rank distinct files or individual chunks\n"
@@ -1821,6 +2310,7 @@ static void printBanner(const QuerySession *qs) {
         if (qs->hasDocs) printf("%u files, ", qs->docs.hdr.nFiles);
         printf("%llu chunks", (unsigned long long)qs->meta.hdr.nVecs);
         if (qs->hasVis) printf(", %llu figures", (unsigned long long)qs->visMeta.hdr.nVecs);
+        if (qs->hasLex) printf(", BM25F+exact");
         printf(" | %s %u-d | Vega 3 zero-copy)\n",
                formatName(qs), qs->meta.hdr.dim);
     }
@@ -2062,6 +2552,21 @@ static int processCommand(QuerySession *qs, char *cmd) {
             printf("Usage: /nprobe N (1..%u)\n",
                    (unsigned)VELA_INDEX_MAX_BUCKETS);
         }
+    } else if (strcmp(cmd, "/hybrid") == 0) {
+        qs->opt.denseOnly = !qs->opt.denseOnly;
+        printf("Hybrid BM25F+Dense: %s\n", qs->opt.denseOnly ? "OFF (dense-only)" : "ON");
+    } else if (commandArg(cmd, "/why", &arg) || strcmp(cmd, "/why") == 0) {
+        if (arg && parseU64Strict(arg, &value) == 0 && value >= 1) {
+            explainHit(qs, (uint32_t)value);
+        } else {
+            printf("Usage: /why N (1..%u)\n", qs->nFusedHits);
+        }
+    } else if (commandArg(cmd, "/source", &arg) || strcmp(cmd, "/source") == 0) {
+        if (arg && parseU64Strict(arg, &value) == 0 && value >= 1 && value <= VELA_MAX_TOPK) {
+            previewHitSource(qs, (uint32_t)value);
+        } else {
+            printf("Usage: /source N\n");
+        }
     } else if (commandArg(cmd, "/open", &arg) ||
                commandArg(cmd, "/show", &arg) ||
                strcmp(cmd, "/open") == 0 ||
@@ -2179,6 +2684,7 @@ static int runInteractiveRepl(QuerySession *qs, bool startupCancelled) {
 
         float vec[VELA_MAX_DIM];
 
+        uint64_t hddBytes0 = readHddReadBytes();
         uint64_t t0 = nowMonoNs();
         int erc = embedText(qs, cmd, vec);
         uint64_t t1 = nowMonoNs();
@@ -2193,7 +2699,7 @@ static int runInteractiveRepl(QuerySession *qs, bool startupCancelled) {
             continue;
         }
 
-        erc = runFloatQuery(qs, vec, (double)(t1 - t0) * 1e-6, NULL, true);
+        erc = runFloatQuery(qs, vec, (double)(t1 - t0) * 1e-6, hddBytes0, NULL, true, cmd);
 
         if (erc == -2 || gCancel) {
             aborted = true;
@@ -2332,6 +2838,25 @@ static int loadIndex(QuerySession *qs) {
             if (lockFd >= 0) close(lockFd);
             return -1;
         }
+        {
+            char lexPath[PATH_MAX];
+            if (snprintf(lexPath, sizeof(lexPath), "%s.vlex", textPfx) >= (int)sizeof(lexPath)) {
+                if (lockFd >= 0) close(lockFd);
+                return -1;
+            }
+            if (velaLexLoad(lexPath, qs->meta.hdr.anchorHash, qs->meta.hdr.docsHash,
+                            qs->meta.hdr.nVecs, &qs->lex) == 0) {
+                qs->hasLex = true;
+            } else if (errno != ENOENT) {
+                fprintf(stderr, "[FAIL] Corrupt or mismatched .vlex sidecar %s\n", lexPath);
+                if (lockFd >= 0) close(lockFd);
+                return -1;
+            } else if (qs->opt.hybrid || qs->opt.jsonOut) {
+                fprintf(stderr, "[FAIL] Missing .vlex sidecar required for --hybrid/--json: %s\n", lexPath);
+                if (lockFd >= 0) close(lockFd);
+                return -1;
+            }
+        }
 
         if ((qs->bundle.flags & (uint32_t)VELA_BUNDLE_HAS_VIS) != 0u &&
             !qs->opt.noVisual) {
@@ -2372,14 +2897,25 @@ static int loadIndex(QuerySession *qs) {
                             &qs->pages, &qs->pageCap) != 0) {
             return -1;
         }
+        {
+            char lexPath[PATH_MAX];
+            if (snprintf(lexPath, sizeof(lexPath), "%s.vlex", qs->opt.prefix) >= (int)sizeof(lexPath)) {
+                return -1;
+            }
+            if (velaLexLoad(lexPath, qs->meta.hdr.anchorHash, qs->meta.hdr.docsHash,
+                            qs->meta.hdr.nVecs, &qs->lex) == 0) {
+                qs->hasLex = true;
+            } else if (errno != ENOENT) {
+                fprintf(stderr, "[FAIL] Corrupt or mismatched .vlex sidecar %s\n", lexPath);
+                return -1;
+            } else if (qs->opt.hybrid || qs->opt.jsonOut) {
+                fprintf(stderr, "[FAIL] Missing .vlex sidecar required for --hybrid/--json: %s\n", lexPath);
+                return -1;
+            }
+        }
     }
 
-    if (initRoot(qs) != 0) {
-        if (!gCancel)
-            fprintf(stderr, "[FAIL] Cannot resolve or safely open --root-dir\n");
-        return -1;
-    }
-
+    /* Defer initRoot() until /open or /source needs raw HDD access (zero-wake startup). */
     return 0;
 }
 
@@ -2434,6 +2970,7 @@ static void destroySession(QuerySession *qs) {
     velaDocsDestroy(&qs->visDocs);
     velaIndexDestroy(&qs->visIdx);
     velaMetaDestroy(&qs->visMeta);
+    velaLexDestroy(&qs->lex);
     velaDocsDestroy(&qs->docs);
     velaIndexDestroy(&qs->idx);
     velaMetaDestroy(&qs->meta);
@@ -2494,6 +3031,7 @@ int main(int argc, char **argv) {
 
     float vec[VELA_MAX_DIM];
 
+    uint64_t hddBytes0 = readHddReadBytes();
     uint64_t t0 = nowMonoNs();
 
     if (qs.opt.text) {
@@ -2518,8 +3056,8 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
-    erc = runFloatQuery(&qs, vec, (double)(t1 - t0) * 1e-6,
-                        qs.opt.proof, false);
+    erc = runFloatQuery(&qs, vec, (double)(t1 - t0) * 1e-6, hddBytes0,
+                        qs.opt.proof, false, qs.opt.text);
 
     if (gSigTerm || gSigIntCnt > 0 || erc == -2) goto cleanup;
 

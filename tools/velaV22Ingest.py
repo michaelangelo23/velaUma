@@ -44,6 +44,7 @@ IMAGE_SKIP_DIRS = frozenset({
     "velaCorpora",
     "velaModels",
     "velaScratch",
+    "backups",
     "build",
     "node_modules",
     "target",
@@ -3443,14 +3444,16 @@ def parse_args():
     parser.add_argument(
         "--scratch",
         type=Path,
-        default=Path("/mnt/hd1/velaScratch"),
+        default=Path.home() / ".cache/velaUma/scratch",
     )
 
     parser.add_argument(
         "--text-model",
         type=Path,
         default=Path(
-            "/mnt/hd1/velaModels/nomic-embed-text-v1.5.Q8_0.gguf"
+            str(Path.home() / ".local/share/velaUma/models/nomic-embed-text-v1.5.Q8_0.gguf")
+            if (Path.home() / ".local/share/velaUma/models/nomic-embed-text-v1.5.Q8_0.gguf").is_file()
+            else "/mnt/hd1/velaModels/nomic-embed-text-v1.5.Q8_0.gguf"
         ),
     )
 
@@ -3458,7 +3461,9 @@ def parse_args():
         "--vision-model",
         type=Path,
         default=Path(
-            "/mnt/hd1/velaModels/nomic-embed-vision-v1.5-int8.onnx"
+            str(Path.home() / ".local/share/velaUma/models/nomic-embed-vision-v1.5-int8.onnx")
+            if (Path.home() / ".local/share/velaUma/models/nomic-embed-vision-v1.5-int8.onnx").is_file()
+            else "/mnt/hd1/velaModels/nomic-embed-vision-v1.5-int8.onnx"
         ),
     )
 
@@ -3624,20 +3629,22 @@ def run(args):
     set_soft_as(384)
 
     # Validate /mnt/hd1/velaScratch containment BEFORE mkdir (S-M11).
-    approved_scratch = Path("/mnt/hd1/velaScratch").resolve()
+    nvme_root = (Path.home() / ".cache/velaUma/scratch").resolve(strict=False)
+    hdd_root = Path("/mnt/hd1/velaScratch").resolve(strict=False)
     cand_scratch = args.scratch.resolve(strict=False)
-    if (
-        cand_scratch != approved_scratch
-        and approved_scratch not in cand_scratch.parents
-    ):
-        raise RuntimeError("Scratch must remain under /mnt/hd1/velaScratch")
+    if cand_scratch == nvme_root or nvme_root in cand_scratch.parents:
+        approved_scratch = nvme_root
+    elif cand_scratch == hdd_root or hdd_root in cand_scratch.parents:
+        approved_scratch = hdd_root
+    else:
+        raise RuntimeError("Scratch must remain under ~/.cache/velaUma/scratch or /mnt/hd1/velaScratch")
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.scratch.mkdir(parents=True, exist_ok=True)
 
     scratch = args.scratch.resolve(strict=True)
     if scratch != approved_scratch and approved_scratch not in scratch.parents:
-        raise RuntimeError("Scratch must remain under /mnt/hd1/velaScratch")
+        raise RuntimeError("Scratch escaped approved root")
 
     os.environ["TMPDIR"] = str(scratch)
     tempfile.tempdir = str(scratch)

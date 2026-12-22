@@ -5,6 +5,7 @@
 #include "velaBundle.h"
 #include "velaBundleOps.h"
 #include "velaDocs.h"
+#include "velaLex.h"
 #include "velaEmbed.h"
 #include "velaFormat.h"
 #include "velaIndex.h"
@@ -628,7 +629,15 @@ static bool loopbackPortListening(uint16_t port) {
 
 static int computeLocalModelId(const char *modelPathOpt, uint32_t dim, uint8_t outId[VELA_HASH_BYTES]) {
     const char *modPath = (modelPathOpt && modelPathOpt[0]) ? modelPathOpt : getenv("VELA_EMBED_MODEL");
-    if (!modPath || !modPath[0]) modPath = "/mnt/hd1/velaModels/nomic-embed-text-v1.5.Q8_0.gguf";
+    static const char *const kNvmeMod =
+        "/home/zero/.local/share/velaUma/models/nomic-embed-text-v1.5.Q8_0.gguf";
+    static const char *const kHddMod =
+        "/mnt/hd1/velaModels/nomic-embed-text-v1.5.Q8_0.gguf";
+    if (!modPath || !modPath[0]) {
+        struct stat mst;
+        modPath = (lstat(kNvmeMod, &mst) == 0 && S_ISREG(mst.st_mode) && access(kNvmeMod, R_OK) == 0)
+            ? kNvmeMod : kHddMod;
+    }
 
     char realMod[PATH_MAX];
     if (!realpath(modPath, realMod)) return -1;
@@ -719,7 +728,8 @@ static bool skipDirName(const char *name) {
             strcmp(name, "target") == 0 || strcmp(name, "__pycache__") == 0 ||
             strcmp(name, "results") == 0 || strcmp(name, "lost+found") == 0 ||
             strcmp(name, "velaArchive") == 0 || strcmp(name, "velaCorpora") == 0 ||
-            strcmp(name, "velaModels") == 0 || strcmp(name, "velaScratch") == 0);
+            strcmp(name, "velaModels") == 0 || strcmp(name, "velaScratch") == 0 ||
+            strcmp(name, "backups") == 0);
 }
 
 static FileKind classifyFile(const char *name, bool includePdfs) {
@@ -2304,14 +2314,15 @@ static int cmdIngest(int argc, char **argv) {
         if (!groupLoaded[g]) allLoaded = false;
     }
     free(groupLoaded);
-    destroyChunkTexts(&ct);
 
     if (gPackStop) {
+        destroyChunkTexts(&ct);
         free(vecs);
         velaDocsBuilderDestroy(&db);
         return (gPackSig == SIGTERM) ? 143 : 130;
     }
     if (embErr || !allLoaded) {
+        destroyChunkTexts(&ct);
         free(vecs);
         velaDocsBuilderDestroy(&db);
         return 1;
@@ -2324,12 +2335,11 @@ static int cmdIngest(int argc, char **argv) {
     uint8_t docsHash[VELA_HASH_BYTES];
     if (velaDocsBuilderWrite(&db, docsPath, docsHash) != 0) {
         fprintf(stderr, "[FAIL] Failed writing %s\n", docsPath);
-        free(vecs); velaDocsBuilderDestroy(&db); return 1;
+        destroyChunkTexts(&ct); free(vecs); velaDocsBuilderDestroy(&db); return 1;
     }
 
     uint32_t nFiles = db.nFiles;
     uint32_t nChunks = db.nChunks;
-    velaDocsBuilderDestroy(&db);
 
     uint32_t kClusters = (uint32_t)clusters;
     if (kClusters == 0) {
@@ -2346,6 +2356,56 @@ static int cmdIngest(int argc, char **argv) {
     free(vecs);
     if (prc != 0) {
         fprintf(stderr, "[FAIL] Cluster-packed index build failed\n");
+        destroyChunkTexts(&ct); velaDocsBuilderDestroy(&db);
+        return 1;
+    }
+
+    /* Build NVMe-resident .vlex (BM25F postings + zlib-compressed full chunk bodies). */
+    char lexPath[PATH_MAX];
+    if (snprintf(lexPath, sizeof(lexPath), "%s.vlex", outPrefix) >= (int)sizeof(lexPath)) {
+        destroyChunkTexts(&ct); velaDocsBuilderDestroy(&db); return 1;
+    }
+    VelaLexBuilder *lb = velaLexBuilderCreate();
+    if (!lb) {
+        destroyChunkTexts(&ct); velaDocsBuilderDestroy(&db); return 1;
+    }
+    for (uint32_t ci = 0; ci < db.nChunks; ci++) {
+        const char *cPath = db.strPool + db.filePathOff[db.chunks[ci].fileIdx];
+        if (ci >= ct.count || !ct.texts[ci]) {
+            velaLexBuilderDestroy(lb);
+            destroyChunkTexts(&ct);
+            velaDocsBuilderDestroy(&db);
+            fprintf(stderr, "[FAIL] Missing chunk body %u for lexical sidecar\n", ci);
+            return 1;
+        }
+        const char *raw = ct.texts[ci];
+        if (strncmp(raw, "search_document: ", 17u) == 0) {
+            const char *nl = strchr(raw, '\n');
+            if (!nl) {
+                velaLexBuilderDestroy(lb);
+                destroyChunkTexts(&ct);
+                velaDocsBuilderDestroy(&db);
+                fprintf(stderr, "[FAIL] Malformed chunk header %u for lexical sidecar\n", ci);
+                return 1;
+            }
+            raw = nl + 1;
+        }
+        uint8_t knd = (uint8_t)velaLexInferKind(cPath, db.chunks[ci].startLine, db.chunks[ci].endLine);
+        if (velaLexBuilderAddChunk(lb, cPath, db.chunks[ci].startLine, db.chunks[ci].endLine,
+                                   knd, raw, strlen(raw)) != 0) {
+            velaLexBuilderDestroy(lb);
+            destroyChunkTexts(&ct);
+            velaDocsBuilderDestroy(&db);
+            fprintf(stderr, "[FAIL] Failed building lexical chunk %u\n", ci);
+            return 1;
+        }
+    }
+    int lrc = velaLexBuilderWrite(lb, lexPath, st.anchorHash, docsHash);
+    velaLexBuilderDestroy(lb);
+    destroyChunkTexts(&ct);
+    velaDocsBuilderDestroy(&db);
+    if (lrc != 0) {
+        fprintf(stderr, "[FAIL] Failed writing %s\n", lexPath);
         return 1;
     }
 

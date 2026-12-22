@@ -497,7 +497,8 @@ static int validateSubindex(const char *prefix, const uint8_t *pinOpt,
 }
 
 typedef struct {
-    char   paths[8][PATH_MAX];
+    #define VELA_MAX_GEN_FILES 12u
+    char   paths[VELA_MAX_GEN_FILES][PATH_MAX];
     size_t count;
 } CreatedGenList;
 
@@ -524,11 +525,20 @@ static int publishGenerationSet(const char *srcPrefix, const char *basePrefix,
     }
 
     /* Publish data files first, .vmeta last so readers only see complete generations. */
-    const char *exts[4];
+    const char *exts[5];
     size_t nExt = 0;
     exts[nExt++] = ".vshard";
     if (hasIdx)  exts[nExt++] = ".vidx";
     if (hasDocs) exts[nExt++] = ".vdocs";
+    char lexSrc[PATH_MAX];
+    if (hasDocs) {
+        if (joinPath(lexSrc, sizeof(lexSrc), srcPrefix, ".vlex") != 0) return -1;
+        if (checkRegularNoFollow(lexSrc) == 0) {
+            exts[nExt++] = ".vlex";
+        } else if (errno != ENOENT) {
+            return -1;
+        }
+    }
     exts[nExt++] = ".vmeta";
 
     for (size_t i = 0; i < nExt; i++) {
@@ -539,7 +549,7 @@ static int publishGenerationSet(const char *srcPrefix, const char *basePrefix,
         }
         bool made = false;
         if (publishImmutableFile(src, dst, &made) != 0) return -1;
-        if (made && created && created->count < 8u) {
+        if (made && created && created->count < VELA_MAX_GEN_FILES) {
             size_t dl = strlen(dst);
             memcpy(created->paths[created->count], dst, dl + 1u);
             created->count++;
