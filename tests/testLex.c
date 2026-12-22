@@ -40,23 +40,25 @@ int main(void) {
     const char *t3 = "U7 74LS245 octal bus transceiver\n";
     const char *t4 = "What is Linux memory pinning? Not adjacent: alpha ... beta. Actual: alpha beta\n";
     const char *t5 = "Separated alpha word \xe2\x80\x94 and beta word with esc \x1b[31mRED\x1b[0m\x9b" "C1\n";
+    const char *t6 = "daemon on-demand duration zero-power-governor.service fan curve\n";
     char noisy[64] = "alpha word filler beta word";
 
-    const char *paths[6] = {
+    const char *paths[7] = {
         "/home/zero/velaUma/src/io/ring.c",
         "/mnt/hd1/notes/bios/allIfr.txt",
         "/mnt/hd1/notes/Silia/schematic.txt",
         "/mnt/hd1/notes/Silia/other.txt",
         "/mnt/hd1/notes/linux/guide.md",
-        "/mnt/hd1/notes/linux/guide.md"
+        "/mnt/hd1/notes/linux/guide.md",
+        "/mnt/hd1/notes/linux/zero.md"
     };
-    const uint32_t fidxs[6] = { f0, f1, f2, f3, f4, f4 };
-    const char *texts[6] = { t0, t1, t2, t3, t4, t5 };
-    const uint8_t kinds[6] = {
+    const uint32_t fidxs[7] = { f0, f1, f2, f3, f4, f4, f4 };
+    const char *texts[7] = { t0, t1, t2, t3, t4, t5, t6 };
+    const uint8_t kinds[7] = {
         VELA_LEX_KIND_TEXT, VELA_LEX_KIND_TEXT, VELA_LEX_KIND_TEXT,
-        VELA_LEX_KIND_TEXT, VELA_LEX_KIND_MD, VELA_LEX_KIND_MD
+        VELA_LEX_KIND_TEXT, VELA_LEX_KIND_MD, VELA_LEX_KIND_MD, VELA_LEX_KIND_MD
     };
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
         CHECK(velaDocsBuilderAddChunk(&db, fidxs[i], (uint32_t)(i + 1), (uint32_t)(i + 2), texts[i]) == 0);
         CHECK(velaLexBuilderAddChunk(lb, paths[i], (uint32_t)(i + 1), (uint32_t)(i + 2),
                                      kinds[i], texts[i], strlen(texts[i])) == 0);
@@ -165,6 +167,35 @@ int main(void) {
     uint32_t nf = velaHybridFuse(&lex, &docs, &denseTk, NULL, &r4, visCands, 2, 0.08f, 60, 8, true, fused);
     CHECK(nf >= 1 && fused[0].origId == 4 && fused[0].isExact && fused[0].moreInFile >= 1);
     CHECK(fused[0].visRank == 0u); /* Both below-tau and NAN visual cands were gated out */
+
+    /* 9b. Mixed query "0x530 WWAN" requires BOTH terms for EXACT; "0x530 missingTerm" must NOT pin t1 */
+    VelaLexSearchRes rMix;
+    CHECK(velaLexSearch(&lex, &docs, "0x530 missingTerm", 10, &rMix) == 0);
+    CHECK(rMix.nExact == 0u && rMix.missedExact == true);
+
+    /* 9c. Body mention of PATH-like "zero-power-governor.service" gets exact match (not missedExact) */
+    VelaLexSearchRes rSvc;
+    CHECK(velaLexSearch(&lex, &docs, "zero-power-governor.service", 10, &rSvc) == 0);
+    CHECK(rSvc.qClass == VELA_Q_PATH && rSvc.nExact >= 1 && rSvc.hits[0].docId == 6);
+
+    /* 9d. Stopwords pruned + tight boundary highlighting (no daem[[on]]) */
+    VelaLexSearchRes rSw;
+    CHECK(velaLexSearch(&lex, &docs, "how does the fan curve work on zero", 10, &rSw) == 0);
+    char *body6 = NULL;
+    size_t b6len = 0;
+    CHECK(velaLexGetBody(&lex, 6, &body6, &b6len) == 0 && body6 != NULL);
+    velaLexFormatWindow(body6, b6len, VELA_LEX_KIND_MD, 1, &rSw, false, true, win, sizeof(win));
+    CHECK(strstr(win, "daem[[on]]") == NULL);
+    CHECK(strstr(win, "[[fan]]") != NULL);
+    free(body6);
+
+    /* 9e. Filter + negation check */
+    VelaLexFilter flt = { .kind = -1 };
+    snprintf(flt.ext, sizeof(flt.ext), "md");
+    snprintf(flt.negTerms[0], sizeof(flt.negTerms[0]), "separated");
+    flt.nNeg = 1;
+    uint32_t nff = velaHybridFuseFiltered(&lex, &docs, &denseTk, NULL, &r4, NULL, 0, -1.0f, 60, 8, false, &flt, fused);
+    CHECK(nff == 1u && fused[0].origId == 4);
 
     /* 10. Negative tamper oracle: wrong anchorHash, valid-range header tamper, payload tamper */
     uint8_t badAnchor[VELA_HASH_BYTES];

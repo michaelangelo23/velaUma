@@ -971,6 +971,29 @@ static const VelaLexTerm *findTerm(const VelaLex *lex, const char *normTok) {
     return NULL;
 }
 
+static bool isStopword(const char *norm) {
+    static const char *const kStops[] = {
+        "about", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by",
+        "can", "could", "did", "do", "does", "for", "from", "had", "has", "have",
+        "he", "her", "his", "how", "if", "in", "into", "is", "it", "its", "may",
+        "me", "might", "my", "no", "not", "of", "on", "or", "our", "out", "shall",
+        "she", "should", "so", "than", "that", "the", "their", "them", "then",
+        "there", "these", "they", "this", "those", "to", "up", "was", "we", "were",
+        "what", "when", "where", "which", "who", "why", "will", "with", "would",
+        "you", "your"
+    };
+    size_t n = sizeof(kStops) / sizeof(kStops[0]);
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        int c = strcmp(kStops[mid], norm);
+        if (c == 0) return true;
+        if (c < 0) lo = mid + 1u;
+        else hi = mid;
+    }
+    return false;
+}
+
 static void addQueryTerm(VelaLexSearchRes *res, const char *tok, size_t len) {
     if (res->nQTerms >= VELA_LEX_MAX_QTERMS || len < 2u || len >= VELA_LEX_TERM_CAP) return;
     char norm[VELA_LEX_TERM_CAP];
@@ -1045,6 +1068,9 @@ typedef struct {
     float    fScore[VELA_NUM_FIELDS];
     uint8_t  exactMask;
     uint8_t  matched;
+    uint16_t primarySymMask;
+    uint16_t primaryBaseMask;
+    uint16_t reqMask;
 } AccSlot;
 
 int velaLexSearch(const VelaLex *lex, const VelaDocs *docs,
@@ -1071,16 +1097,44 @@ int velaLexSearch(const VelaLex *lex, const VelaDocs *docs,
         }
         memcpy(out->phraseRaw, fullPhrase, plen);
         out->phraseRaw[plen] = '\0';
+    } else if (out->qClass != VELA_Q_NL) {
+        const char *qs = query;
+        size_t ql = strlen(query);
+        while (ql > 0u && isspace((unsigned char)qs[ql - 1u])) ql--;
+        while (*qs && isspace((unsigned char)*qs)) { qs++; ql--; }
+        if (ql > 0u && ql < sizeof(out->literalRaw)) {
+            memcpy(out->literalRaw, qs, ql);
+            out->literalRaw[ql] = '\0';
+        }
+    }
+
+    size_t len = strlen(query);
+    bool hasNonStop = false;
+    {
+        size_t scan = 0;
+        while (scan < len) {
+            while (scan < len && !isIdentChar((unsigned char)query[scan])) scan++;
+            if (scan >= len) break;
+            size_t ss = scan;
+            while (scan < len && isIdentChar((unsigned char)query[scan])) scan++;
+            size_t sl = scan - ss;
+            if (sl < 2u || sl >= VELA_LEX_TERM_CAP) continue;
+            char norm[VELA_LEX_TERM_CAP];
+            for (size_t m = 0; m < sl; m++) norm[m] = (char)tolower((unsigned char)query[ss + m]);
+            norm[sl] = '\0';
+            if (!isStopword(norm)) { hasNonStop = true; break; }
+        }
     }
 
     char primaryExact[VELA_LEX_MAX_QTERMS][VELA_LEX_TERM_CAP];
     uint32_t nPrimaryExact = 0;
+    char reqTerms[VELA_LEX_MAX_QTERMS][VELA_LEX_TERM_CAP];
+    uint32_t nReqTerms = 0;
 
-    typedef struct { size_t s; size_t tl; bool hasAlpha; bool hasDigit; bool hasHex; } TrigramSrc;
+    typedef struct { size_t s; size_t tl; } TrigramSrc;
     TrigramSrc triSrcs[VELA_LEX_MAX_QTERMS];
     uint32_t nTriSrcs = 0;
 
-    size_t len = strlen(query);
     size_t i = 0;
     while (i < len && out->nQTerms < VELA_LEX_MAX_QTERMS) {
         while (i < len && !isIdentChar((unsigned char)query[i])) i++;
@@ -1090,19 +1144,38 @@ int velaLexSearch(const VelaLex *lex, const VelaDocs *docs,
         size_t tl = i - s;
         if (tl < 2u || tl >= VELA_LEX_TERM_CAP) continue;
 
+        char normTok[VELA_LEX_TERM_CAP];
+        for (size_t m = 0; m < tl; m++) normTok[m] = (char)tolower((unsigned char)query[s + m]);
+        normTok[tl] = '\0';
+        if (out->qClass != VELA_Q_PHRASE && hasNonStop && isStopword(normTok)) {
+            continue;
+        }
+
         char hx[VELA_LEX_TERM_CAP];
         size_t hl = 0;
         canonicalizeHex(query + s, tl, hx, &hl);
         if (hl > 0u) addQueryTerm(out, hx, hl);
         addQueryTerm(out, query + s, tl);
 
+        if (nReqTerms < VELA_LEX_MAX_QTERMS) {
+            const char *rt = hl > 0u ? hx : normTok;
+            size_t rl = hl > 0u ? hl : tl;
+            bool dupReq = false;
+            for (uint32_t r = 0; r < nReqTerms; r++) {
+                if (strcmp(reqTerms[r], rt) == 0) { dupReq = true; break; }
+            }
+            if (!dupReq) {
+                memcpy(reqTerms[nReqTerms], rt, rl + 1u);
+                nReqTerms++;
+            }
+        }
+
         bool hasAlpha = false, hasDigit = false;
         bool isCodeSym = isCodeSymbolToken(query + s, tl, &hasAlpha, &hasDigit);
         if ((isCodeSym || hl > 0u) && nPrimaryExact < VELA_LEX_MAX_QTERMS) {
-            const char *srcT = hl > 0u ? hx : (query + s);
+            const char *srcT = hl > 0u ? hx : normTok;
             size_t srcL = hl > 0u ? hl : tl;
-            for (size_t m = 0; m < srcL; m++) primaryExact[nPrimaryExact][m] = (char)tolower((unsigned char)srcT[m]);
-            primaryExact[nPrimaryExact][srcL] = '\0';
+            memcpy(primaryExact[nPrimaryExact], srcT, srcL + 1u);
             nPrimaryExact++;
         }
 
@@ -1119,11 +1192,20 @@ int velaLexSearch(const VelaLex *lex, const VelaDocs *docs,
                 if (isupper(p) && isupper(c) && nx && islower(nx)) break;
                 si++;
             }
-            if (si - subS >= 2u && si - subS < tl) addQueryTerm(out, query + s + subS, si - subS);
+            if (si - subS >= 2u && si - subS < tl) {
+                char subNorm[VELA_LEX_TERM_CAP];
+                for (size_t m = 0; m < si - subS; m++) {
+                    subNorm[m] = (char)tolower((unsigned char)query[s + subS + m]);
+                }
+                subNorm[si - subS] = '\0';
+                if (!hasNonStop || !isStopword(subNorm)) {
+                    addQueryTerm(out, query + s + subS, si - subS);
+                }
+            }
         }
 
         if (hasAlpha && hasDigit && tl >= 5u && hl == 0u && nTriSrcs < VELA_LEX_MAX_QTERMS) {
-            triSrcs[nTriSrcs++] = (TrigramSrc){ s, tl, hasAlpha, hasDigit, false };
+            triSrcs[nTriSrcs++] = (TrigramSrc){ s, tl };
         }
     }
 
@@ -1179,10 +1261,17 @@ int velaLexSearch(const VelaLex *lex, const VelaDocs *docs,
         if (idf < 0.05f) idf = 0.05f;
         out->qIdf[qi] = idf;
 
-        bool isPrimary = false;
+        int primaryIdx = -1;
         for (uint32_t pi = 0; pi < nPrimaryExact; pi++) {
             if (strcmp(out->qTerms[qi], primaryExact[pi]) == 0) {
-                isPrimary = true;
+                primaryIdx = (int)pi;
+                break;
+            }
+        }
+        int reqIdx = -1;
+        for (uint32_t ri = 0; ri < nReqTerms; ri++) {
+            if (strcmp(out->qTerms[qi], reqTerms[ri]) == 0) {
+                reqIdx = (int)ri;
                 break;
             }
         }
@@ -1252,10 +1341,10 @@ int velaLexSearch(const VelaLex *lex, const VelaDocs *docs,
             }
             if (acc[aIdx].matched < 255u) acc[aIdx].matched++;
 
-            if (out->qClass != VELA_Q_PHRASE && out->qClass != VELA_Q_PATH &&
-                out->qClass != VELA_Q_NL && isPrimary) {
-                if (p->tf[VELA_FIELD_SYM] > 0u)  acc[aIdx].exactMask |= VELA_EXACT_SYM;
-                if (p->tf[VELA_FIELD_BASE] > 0u) acc[aIdx].exactMask |= VELA_EXACT_BASE;
+            if (reqIdx >= 0 && reqIdx < 16) acc[aIdx].reqMask |= (uint16_t)(1u << reqIdx);
+            if (primaryIdx >= 0 && primaryIdx < 16) {
+                if (p->tf[VELA_FIELD_SYM] > 0u)  acc[aIdx].primarySymMask  |= (uint16_t)(1u << primaryIdx);
+                if (p->tf[VELA_FIELD_BASE] > 0u) acc[aIdx].primaryBaseMask |= (uint16_t)(1u << primaryIdx);
             }
         }
     }
@@ -1268,13 +1357,25 @@ int velaLexSearch(const VelaLex *lex, const VelaDocs *docs,
         return 0;
     }
 
+    uint16_t needPrimaryMask = (nPrimaryExact > 0u && nPrimaryExact <= 16u)
+        ? (uint16_t)((1u << nPrimaryExact) - 1u) : 0u;
+    uint16_t needReqMask = (nReqTerms > 0u && nReqTerms <= 16u)
+        ? (uint16_t)((1u << nReqTerms) - 1u) : 0u;
+
     VelaLexHit *allHits = malloc((size_t)accCount * sizeof(VelaLexHit));
     if (!allHits) { free(acc); return -1; }
     for (uint32_t a = 0; a < accCount; a++) {
+        uint8_t em = acc[a].exactMask;
+        if (out->qClass != VELA_Q_PHRASE && out->qClass != VELA_Q_PATH &&
+            out->qClass != VELA_Q_NL && needPrimaryMask != 0u &&
+            (needReqMask == 0u || (acc[a].reqMask & needReqMask) == needReqMask)) {
+            if ((acc[a].primarySymMask & needPrimaryMask) == needPrimaryMask)   em |= VELA_EXACT_SYM;
+            if ((acc[a].primaryBaseMask & needPrimaryMask) == needPrimaryMask) em |= VELA_EXACT_BASE;
+        }
         allHits[a] = (VelaLexHit){
             .docId        = acc[a].docId,
             .bm25f        = acc[a].score,
-            .exactMask    = acc[a].exactMask,
+            .exactMask    = em,
             .matchedTerms = acc[a].matched,
             .totalTerms   = (uint8_t)out->nQTerms
         };
@@ -1300,11 +1401,27 @@ int velaLexSearch(const VelaLex *lex, const VelaDocs *docs,
             }
         }
         qsort(allHits, accCount, sizeof(VelaLexHit), cmpLexHit);
-    } else if (out->qClass == VELA_Q_PATH && docs) {
+    } else if (out->qClass == VELA_Q_PATH) {
+        size_t litLen = strlen(out->literalRaw);
+        uint32_t bodyChecked = 0;
         for (uint32_t c = 0; c < accCount; c++) {
-            const char *pStr = NULL;
-            if (velaDocsGetChunk(docs, allHits[c].docId, NULL, &pStr, NULL, NULL, NULL) == 0 && pStr) {
-                (void)pathMatchesQueryExact(pStr, query, &allHits[c].exactMask);
+            if (docs) {
+                const char *pStr = NULL;
+                if (velaDocsGetChunk(docs, allHits[c].docId, NULL, &pStr, NULL, NULL, NULL) == 0 && pStr) {
+                    (void)pathMatchesQueryExact(pStr, query, &allHits[c].exactMask);
+                }
+            }
+            if (!(allHits[c].exactMask & VELA_EXACT_PATH) && litLen > 0u &&
+                (allHits[c].matchedTerms >= nReqTerms || bodyChecked < 512u)) {
+                bodyChecked++;
+                char *body = NULL;
+                size_t bLen = 0;
+                if (velaLexGetBody(lex, allHits[c].docId, &body, &bLen) == 0 && body) {
+                    if (ciContains(body, bLen, out->literalRaw, litLen)) {
+                        allHits[c].exactMask |= VELA_EXACT_SYM;
+                    }
+                    free(body);
+                }
             }
         }
         qsort(allHits, accCount, sizeof(VelaLexHit), cmpLexHit);
@@ -1341,6 +1458,53 @@ static int cmpFuseEntry(const void *a, const void *b) {
     return (fa->h.origId < fb->h.origId) ? -1 : (fa->h.origId > fb->h.origId ? 1 : 0);
 }
 
+static bool postHasDoc(const VelaLex *lex, const VelaLexTerm *tm, uint32_t docId) {
+    if (!lex || !tm || tm->nPost == 0u) return false;
+    uint32_t lo = 0, hi = tm->nPost;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
+        uint32_t d = lex->posts[tm->postOff + mid].docId;
+        if (d == docId) return true;
+        if (d < docId) lo = mid + 1u;
+        else hi = mid;
+    }
+    return false;
+}
+
+bool velaLexMatchFilter(const VelaLex *lexOpt, uint64_t origId, bool isVis,
+                        uint8_t kind, const char *path, const VelaLexFilter *flt) {
+    if (!flt) return true;
+    if (flt->kind >= 0 && kind != (uint8_t)flt->kind) return false;
+    if (flt->ext[0]) {
+        if (!path) return false;
+        char extBuf[40];
+        if (flt->ext[0] == '.') {
+            snprintf(extBuf, sizeof(extBuf), "%s", flt->ext);
+        } else {
+            snprintf(extBuf, sizeof(extBuf), ".%s", flt->ext);
+        }
+        if (!strEndsWithI(path, extBuf)) return false;
+    }
+    if (flt->pathSub[0]) {
+        if (!path || !ciContains(path, strlen(path), flt->pathSub, strlen(flt->pathSub))) {
+            return false;
+        }
+    }
+    if (flt->nNeg > 0u) {
+        for (uint32_t i = 0; i < flt->nNeg; i++) {
+            const char *nt = flt->negTerms[i];
+            size_t nl = strlen(nt);
+            if (!nl) continue;
+            if (path && ciContains(path, strlen(path), nt, nl)) return false;
+            if (!isVis && lexOpt && origId < lexOpt->hdr.nChunks) {
+                const VelaLexTerm *tm = findTerm(lexOpt, nt);
+                if (tm && postHasDoc(lexOpt, tm, (uint32_t)origId)) return false;
+            }
+        }
+    }
+    return true;
+}
+
 uint32_t velaHybridFuse(const VelaLex *lexOpt,
                         const VelaDocs *docs,
                         const VelaTopK *denseTk,
@@ -1353,6 +1517,24 @@ uint32_t velaHybridFuse(const VelaLex *lexOpt,
                         uint32_t top,
                         bool grouped,
                         VelaFusedHit *outHits) {
+    return velaHybridFuseFiltered(lexOpt, docs, denseTk, denseIdxOpt, lexResOpt,
+                                  visCandsOpt, nVisCands, visCosTau, rrfK, top,
+                                  grouped, NULL, outHits);
+}
+
+uint32_t velaHybridFuseFiltered(const VelaLex *lexOpt,
+                                const VelaDocs *docs,
+                                const VelaTopK *denseTk,
+                                const VelaIndex *denseIdxOpt,
+                                const VelaLexSearchRes *lexResOpt,
+                                const VelaVisCand *visCandsOpt,
+                                uint32_t nVisCands,
+                                float visCosTau,
+                                uint32_t rrfK,
+                                uint32_t top,
+                                bool grouped,
+                                const VelaLexFilter *filterOpt,
+                                VelaFusedHit *outHits) {
     if (!outHits || top == 0u) return 0;
     if (rrfK == 0u) rrfK = 60u;
 
@@ -1473,6 +1655,9 @@ uint32_t velaHybridFuse(const VelaLex *lexOpt,
     uint32_t nOut = 0;
     for (uint32_t i = 0; i < nEnt; i++) {
         const VelaFusedHit *cand = &entries[i].h;
+        if (filterOpt && !velaLexMatchFilter(lexOpt, cand->origId, cand->isVis, cand->kind, cand->path, filterOpt)) {
+            continue;
+        }
         if (grouped && cand->path) {
             int existing = -1;
             for (uint32_t o = 0; o < nOut; o++) {
@@ -1554,13 +1739,30 @@ static void appendHighlightSpan(const char *s, size_t n, const VelaLexSearchRes 
     while (i < n && *pos + 8u < outCap) {
         size_t bestOff = n, bestLen = 0;
         if (lexRes) {
+            const char *lits[2] = { lexRes->phraseRaw, lexRes->literalRaw };
+            for (int li = 0; li < 2; li++) {
+                const char *lit = lits[li];
+                size_t ll = lit ? strlen(lit) : 0u;
+                if (ll >= 2u && i + ll <= n && strncasecmp(s + i, lit, ll) == 0) {
+                    bool leftOk = (i == 0 || !isIdentChar((unsigned char)s[i - 1u]));
+                    bool rightOk = (i + ll == n || !isIdentChar((unsigned char)s[i + ll]));
+                    if (leftOk && rightOk && ll > bestLen) {
+                        bestOff = i;
+                        bestLen = ll;
+                    }
+                }
+            }
             for (uint32_t t = 0; t < lexRes->nQTerms; t++) {
                 size_t tl = strlen(lexRes->qTerms[t]);
                 if (tl < 2u || i + tl > n) continue;
                 if (strncasecmp(s + i, lexRes->qTerms[t], tl) == 0) {
-                    bool leftOk = (i == 0 || !isalnum((unsigned char)s[i - 1u]));
-                    bool rightOk = (i + tl == n || !isalnum((unsigned char)s[i + tl]));
-                    if ((leftOk || rightOk || tl >= 4u) && tl > bestLen) {
+                    bool leftAlnum  = (i > 0u && isalnum((unsigned char)s[i - 1u]));
+                    bool rightAlnum = (i + tl < n && isalnum((unsigned char)s[i + tl]));
+                    bool leftCamel  = (tl >= 4u && i > 0u && islower((unsigned char)s[i - 1u]) && isupper((unsigned char)s[i]));
+                    bool rightCamel = (tl >= 4u && i + tl < n && islower((unsigned char)s[i + tl - 1u]) && isupper((unsigned char)s[i + tl]));
+                    bool leftOk  = !leftAlnum || leftCamel;
+                    bool rightOk = !rightAlnum || rightCamel;
+                    if (leftOk && rightOk && tl > bestLen) {
                         bestOff = i;
                         bestLen = tl;
                     }
@@ -1568,10 +1770,11 @@ static void appendHighlightSpan(const char *s, size_t n, const VelaLexSearchRes 
             }
         }
         if (bestLen > 0u && bestOff == i) {
-            char safeSpan[VELA_LEX_TERM_CAP * 2];
+            char safeSpan[256];
             size_t sp = 0;
-            for (size_t k = 0; k < bestLen;) {
-                k += sanitizeByteStep(s + i, bestLen, k, safeSpan, sizeof(safeSpan), &sp);
+            size_t scanLen = (bestLen < sizeof(safeSpan) - 1u) ? bestLen : (sizeof(safeSpan) - 1u);
+            for (size_t k = 0; k < scanLen;) {
+                k += sanitizeByteStep(s + i, scanLen, k, safeSpan, sizeof(safeSpan), &sp);
             }
             safeSpan[sp] = '\0';
             if (ansiColor) {
@@ -1592,6 +1795,15 @@ static void appendHighlightSpan(const char *s, size_t n, const VelaLexSearchRes 
         }
     }
     out[*pos] = '\0';
+}
+
+void velaLexHighlightLine(const char *line, size_t len, const VelaLexSearchRes *lexRes,
+                          bool ansiColor, bool plainBracket, char *out, size_t outCap) {
+    if (!out || outCap == 0u) return;
+    out[0] = '\0';
+    if (!line || len == 0u) return;
+    size_t pos = 0;
+    appendHighlightSpan(line, len, lexRes, ansiColor, plainBracket, out, outCap, &pos);
 }
 
 void velaLexFormatWindow(const char *body, size_t bodyLen, uint8_t kind, uint32_t startLine,

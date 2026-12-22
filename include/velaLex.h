@@ -118,11 +118,20 @@ typedef struct {
     bool           missedExact;
     bool           phraseTruncated;
     char           phraseRaw[256];
+    char           literalRaw[256];
     char           qTerms[VELA_LEX_MAX_QTERMS][VELA_LEX_TERM_CAP];
     float          qIdf[VELA_LEX_MAX_QTERMS];
     uint32_t       nQTerms;
     double         elapsedMs;
 } VelaLexSearchRes;
+
+typedef struct {
+    char     ext[32];
+    char     pathSub[256];
+    int8_t   kind;       /* -1 = any, else VelaLexKind */
+    char     negTerms[8][VELA_LEX_TERM_CAP];
+    uint32_t nNeg;
+} VelaLexFilter;
 
 typedef struct {
     uint64_t    origId;
@@ -184,12 +193,16 @@ int  velaLexSearch(const VelaLex *lex, const VelaDocs *docs,
                    const char *query, uint32_t k, VelaLexSearchRes *out);
 int  velaLexGetBody(const VelaLex *lex, uint32_t docId, char **outText, size_t *outLen);
 
+/* Highlight & sanitize a single line (used by both result cards and /open N). */
+void velaLexHighlightLine(const char *line, size_t len, const VelaLexSearchRes *lexRes,
+                          bool ansiColor, bool plainBracket, char *out, size_t outCap);
+
 /* Format best matching window (code 3-line or prose ~220 chars) with ANSI or [[term]] highlight. */
 void velaLexFormatWindow(const char *body, size_t bodyLen, uint8_t kind, uint32_t startLine,
                          const VelaLexSearchRes *lexRes, bool ansiColor, bool plainBracket,
                          char *out, size_t outCap);
 
-/* 3-way hybrid fusion (Dense Text + Lexical BM25F + Dense Visual) with exact-pinning & file grouping. */
+/* 3-way hybrid fusion (Dense Text + Lexical BM25F + Dense Visual) with exact-pinning, filters & file grouping. */
 typedef struct {
     int32_t     score;
     float       cosEst;
@@ -200,6 +213,9 @@ typedef struct {
     const char *path;
     const char *snippet;
 } VelaVisCand;
+
+bool velaLexMatchFilter(const VelaLex *lexOpt, uint64_t origId, bool isVis,
+                        uint8_t kind, const char *path, const VelaLexFilter *flt);
 
 uint32_t velaHybridFuse(const VelaLex *lexOpt,
                         const VelaDocs *docs,
@@ -213,5 +229,19 @@ uint32_t velaHybridFuse(const VelaLex *lexOpt,
                         uint32_t top,
                         bool grouped,
                         VelaFusedHit *outHits);
+
+uint32_t velaHybridFuseFiltered(const VelaLex *lexOpt,
+                                const VelaDocs *docs,
+                                const VelaTopK *denseTk,
+                                const VelaIndex *denseIdxOpt,
+                                const VelaLexSearchRes *lexResOpt,
+                                const VelaVisCand *visCandsOpt,
+                                uint32_t nVisCands,
+                                float visCosTau,
+                                uint32_t rrfK,
+                                uint32_t top,
+                                bool grouped,
+                                const VelaLexFilter *filterOpt,
+                                VelaFusedHit *outHits);
 
 #endif

@@ -16,6 +16,7 @@ usage:
   vela --text "query" [--explain|--json]   one-shot hybrid BM25F+exact+dense search (zero HDD wake)
   vela refs "query" [--hybrid] [--top N]   compact ranked references (default --top 64, max 256)
   vela reindex [--ocr] [ingest options]    incremental unified reindex across all drives + PDFs + images
+  vela status                              check NVMe index/models, GPU RADV, and HDD standby state
 EOF
 }
 
@@ -27,6 +28,29 @@ resolve_target_args() {
         TARGET_ARGS=(--bundle "${VELA_DATA_DIR}/thesis.vbundle")
     else
         TARGET_ARGS=(--index "${VELA_DATA_DIR}/default")
+    fi
+}
+
+cmd_status() {
+    echo "=== velaUma Status ==="
+    if [[ -f "${VELA_BUNDLE}" ]]; then
+        echo "bundle: ${VELA_BUNDLE}"
+        ls -lh "${VELA_DATA_DIR}/vela.text.vlex" "${VELA_DATA_DIR}/vela.text.vshard" "${VELA_DATA_DIR}/vela.vis.vshard" 2>/dev/null || true
+    else
+        echo "[WARNING] Missing ${VELA_BUNDLE}"
+    fi
+    echo "models (NVMe):"
+    ls -lh "${VELA_DATA_DIR}/models/" 2>/dev/null || echo "  (none)"
+    echo "GPU render node:"
+    ls -l /dev/dri/renderD* 2>/dev/null || echo "  (none)"
+    echo "HDD rotational read sectors (/sys/block/sd*):"
+    for s in /sys/block/sd*/stat; do
+        [[ -r "${s}" ]] || continue
+        read -r r_ios r_mrg r_sec _ < "${s}"
+        echo "  ${s}: read_sectors=${r_sec}"
+    done
+    if command -v hdparm >/dev/null 2>&1; then
+        sudo -n hdparm -C /dev/sda /dev/sdb 2>/dev/null || echo "  (run 'sudo hdparm -C /dev/sda /dev/sdb' for standby check)"
     fi
 }
 
@@ -97,7 +121,7 @@ cmd_refs() {
                 extra+=("$1" "$2")
                 shift 2
                 ;;
-            --bundle-hash|--anchor|--root|--root-dir|--source-root|--text-model-id|--embed-url|--model|--llama-server|--nprobe|--figures|--rrf-k|--visual-center|--proof)
+            --bundle-hash|--anchor|--root|--root-dir|--source-root|--text-model-id|--embed-url|--model|--llama-server|--nprobe|--figures|--rrf-k|--visual-center|--proof|--ext|--path|--dir|--kind)
                 if [[ $# -lt 2 ]]; then usage; exit 1; fi
                 extra+=("$1" "$2")
                 shift 2
@@ -165,6 +189,11 @@ if [[ $# -gt 0 ]]; then
         refs)
             shift
             cmd_refs "$@"
+            ;;
+        status|doctor)
+            shift
+            cmd_status "$@"
+            exit 0
             ;;
     esac
 fi
