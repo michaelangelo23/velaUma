@@ -189,13 +189,59 @@ int main(void) {
     CHECK(strstr(win, "[[fan]]") != NULL);
     free(body6);
 
-    /* 9e. Filter + negation check */
+    /* 9e. Pre-truncation lexical filter + negation check */
     VelaLexFilter flt = { .kind = -1 };
     snprintf(flt.ext, sizeof(flt.ext), "md");
     snprintf(flt.negTerms[0], sizeof(flt.negTerms[0]), "separated");
     flt.nNeg = 1;
+    VelaLexSearchRes rPreFlt;
+    CHECK(velaLexSearchFiltered(&lex, &docs, "alpha", 1, &flt, &rPreFlt) == 0);
+    CHECK(rPreFlt.nHits == 1u && rPreFlt.hits[0].docId == 4u); /* Found doc 4 even at k=1 despite 140 .txt hits */
     uint32_t nff = velaHybridFuseFiltered(&lex, &docs, &denseTk, NULL, &r4, NULL, 0, -1.0f, 60, 8, false, &flt, fused);
     CHECK(nff == 1u && fused[0].origId == 4);
+
+    /* 9f. SimHash64 near-dup collapse + lowConfidence OOD check */
+    VelaFuseStats fstats = {0};
+    VelaLexSearchRes rEmpty = { .qClass = VELA_Q_NL, .nQTerms = 2 };
+    uint32_t nOod = velaHybridFuseEx(&lex, &docs, &denseTk, NULL, &rEmpty, NULL, 0, -1.0f, 60, 8, true, NULL, &fstats, fused);
+    CHECK(nOod >= 1u && fstats.lowConfidence == true);
+
+    /* Near-duplicate collapse across two paths with identical content (different paths) */
+    VelaDocsBuilder dbDup;
+    velaDocsBuilderInit(&dbDup);
+    VelaLexBuilder *lbDup = velaLexBuilderCreate();
+    CHECK(lbDup != NULL);
+    uint32_t df0 = 0, df1 = 0;
+    const char *dupP0 = "/mnt/hd1/notes/projects/velaUma/docs/pocLog.md";
+    const char *dupP1 = "/home/zero/velaUma/docs/pocLog.md";
+    const char *dupTxt = "scxVela percpu arbiter and udmabuf pipeline verified\n";
+    CHECK(velaDocsBuilderAddFile(&dbDup, dupP0, &df0) == 0);
+    CHECK(velaDocsBuilderAddFile(&dbDup, dupP1, &df1) == 0);
+    CHECK(velaDocsBuilderAddChunk(&dbDup, df0, 1, 2, dupTxt) == 0);
+    CHECK(velaDocsBuilderAddChunk(&dbDup, df1, 1, 2, dupTxt) == 0);
+    CHECK(velaLexBuilderAddChunk(lbDup, dupP0, 1, 2, VELA_LEX_KIND_MD, dupTxt, strlen(dupTxt)) == 0);
+    CHECK(velaLexBuilderAddChunk(lbDup, dupP1, 1, 2, VELA_LEX_KIND_MD, dupTxt, strlen(dupTxt)) == 0);
+    const char *dupDocsP = "/tmp/vela_test_dup.vdocs";
+    const char *dupLexP  = "/tmp/vela_test_dup.vlex";
+    unlink(dupDocsP); unlink(dupLexP);
+    uint8_t dupDocsHash[VELA_HASH_BYTES];
+    CHECK(velaDocsBuilderWrite(&dbDup, dupDocsP, dupDocsHash) == 0);
+    velaDocsBuilderDestroy(&dbDup);
+    CHECK(velaLexBuilderWrite(lbDup, dupLexP, anchorHash, dupDocsHash) == 0);
+    velaLexBuilderDestroy(lbDup);
+    VelaDocs dDup; VelaLex lDup;
+    CHECK(velaDocsLoad(dupDocsP, dupDocsHash, &dDup) == 0);
+    CHECK(velaLexLoad(dupLexP, anchorHash, dupDocsHash, 2, &lDup) == 0);
+    VelaLexSearchRes rDup;
+    CHECK(velaLexSearch(&lDup, &dDup, "scxVela", 10, &rDup) == 0);
+    VelaFuseStats dupSt = {0};
+    uint32_t nd = velaHybridFuseEx(&lDup, &dDup, NULL, NULL, &rDup, NULL, 0, -1.0f, 60, 8, true, NULL, &dupSt, fused);
+    CHECK(nd == 1u && fused[0].nDups == 1u && dupSt.nNearDupsCollapsed == 1u);
+    CHECK(strcmp(fused[0].path, dupP1) == 0); /* Live canonical /home/zero/velaUma beats /mnt/hd1 mirror */
+    CHECK(dupSt.lowConfidence == false);
+    velaLexDestroy(&lDup);
+    velaDocsDestroy(&dDup);
+    unlink(dupDocsP); unlink(dupLexP);
 
     /* 10. Negative tamper oracle: wrong anchorHash, valid-range header tamper, payload tamper */
     uint8_t badAnchor[VELA_HASH_BYTES];

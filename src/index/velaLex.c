@@ -1075,6 +1075,12 @@ typedef struct {
 
 int velaLexSearch(const VelaLex *lex, const VelaDocs *docs,
                   const char *query, uint32_t k, VelaLexSearchRes *out) {
+    return velaLexSearchFiltered(lex, docs, query, k, NULL, out);
+}
+
+int velaLexSearchFiltered(const VelaLex *lex, const VelaDocs *docs,
+                           const char *query, uint32_t k,
+                           const VelaLexFilter *filterOpt, VelaLexSearchRes *out) {
     if (!lex || !query || !out) return -1;
     memset(out, 0, sizeof(*out));
     if (k == 0u) return 0;
@@ -1427,10 +1433,20 @@ int velaLexSearch(const VelaLex *lex, const VelaDocs *docs,
         qsort(allHits, accCount, sizeof(VelaLexHit), cmpLexHit);
     }
 
-    uint32_t take = accCount < k ? accCount : k;
-    for (uint32_t h = 0; h < take; h++) {
-        out->hits[h] = allHits[h];
-        if (allHits[h].exactMask != 0u) out->nExact++;
+    uint32_t take = 0;
+    for (uint32_t c = 0; c < accCount && take < k; c++) {
+        if (filterOpt) {
+            const char *pStr = NULL;
+            if (docs && allHits[c].docId < docs->hdr.nChunks) {
+                (void)velaDocsGetChunk(docs, allHits[c].docId, NULL, &pStr, NULL, NULL, NULL);
+            }
+            if (!velaLexMatchFilter(lex, allHits[c].docId, false,
+                                    lex->docs[allHits[c].docId].kind, pStr, filterOpt)) {
+                continue;
+            }
+        }
+        out->hits[take++] = allHits[c];
+        if (allHits[c].exactMask != 0u) out->nExact++;
     }
     out->nHits = take;
     if (out->qClass != VELA_Q_NL && out->nExact == 0u) {
@@ -1445,14 +1461,34 @@ typedef struct {
     VelaFusedHit h;
 } FuseEntry;
 
+static int pathMirrorPenalty(const char *path) {
+    if (!path || !*path) return 2;
+    size_t len = strlen(path);
+    if (ciContains(path, len, "/mnt/hd1/notes/projects/velaUma/", 32u)) return 1;
+    if (ciContains(path, len, "/rawResearch/", 13u) ||
+        ciContains(path, len, "/salvaged/", 10u) ||
+        ciContains(path, len, "/backups/", 9u) ||
+        ciContains(path, len, "/old/", 5u) ||
+        ciContains(path, len, "Copy of ", 8u)) {
+        return 1;
+    }
+    return 0;
+}
+
 static int cmpFuseEntry(const void *a, const void *b) {
     const FuseEntry *fa = (const FuseEntry *)a;
     const FuseEntry *fb = (const FuseEntry *)b;
     int ta = fa->h.isExact ? exactTier(fa->h.exactMask) : 0;
     int tb = fb->h.isExact ? exactTier(fb->h.exactMask) : 0;
     if (ta != tb) return tb - ta;
-    if (fa->h.rrfScore > fb->h.rrfScore) return -1;
-    if (fa->h.rrfScore < fb->h.rrfScore) return 1;
+    float diff = fa->h.rrfScore - fb->h.rrfScore;
+    if (diff > 0.0005f) return -1;
+    if (diff < -0.0005f) return 1;
+    int pa = pathMirrorPenalty(fa->h.path);
+    int pb = pathMirrorPenalty(fb->h.path);
+    if (pa != pb) return pa - pb;
+    if (diff > 0.0f) return -1;
+    if (diff < 0.0f) return 1;
     if (fa->h.bm25f > fb->h.bm25f) return -1;
     if (fa->h.bm25f < fb->h.bm25f) return 1;
     return (fa->h.origId < fb->h.origId) ? -1 : (fa->h.origId > fb->h.origId ? 1 : 0);
@@ -1535,7 +1571,31 @@ uint32_t velaHybridFuseFiltered(const VelaLex *lexOpt,
                                 bool grouped,
                                 const VelaLexFilter *filterOpt,
                                 VelaFusedHit *outHits) {
-    if (!outHits || top == 0u) return 0;
+    return velaHybridFuseEx(lexOpt, docs, denseTk, denseIdxOpt, lexResOpt,
+                            visCandsOpt, nVisCands, visCosTau, rrfK, top,
+                            grouped, filterOpt, NULL, outHits);
+}
+
+uint32_t velaHybridFuseEx(const VelaLex *lexOpt,
+                          const VelaDocs *docs,
+                          const VelaTopK *denseTk,
+                          const VelaIndex *denseIdxOpt,
+                          const VelaLexSearchRes *lexResOpt,
+                          const VelaVisCand *visCandsOpt,
+                          uint32_t nVisCands,
+                          float visCosTau,
+                          uint32_t rrfK,
+                          uint32_t top,
+                          bool grouped,
+                          const VelaLexFilter *filterOpt,
+                          VelaFuseStats *statsOpt,
+                          VelaFusedHit *outHits) {
+    if (statsOpt) memset(statsOpt, 0, sizeof(*statsOpt));
+    if (!outHits || top == 0u) {
+        if (statsOpt) statsOpt->lowConfidence = true;
+        return 0;
+    }
+    uint64_t tFuse0 = nowMonoNsLex();
     if (rrfK == 0u) rrfK = 60u;
 
     bool exactFirstMode = lexResOpt && (lexResOpt->qClass != VELA_Q_NL);
@@ -1653,6 +1713,11 @@ uint32_t velaHybridFuseFiltered(const VelaLex *lexOpt,
     qsort(entries, nEnt, sizeof(FuseEntry), cmpFuseEntry);
 
     uint32_t nOut = 0;
+    uint32_t nearDups = 0;
+    const char **collapsedPaths = calloc(nEnt ? nEnt : 1u, sizeof(const char *));
+    int32_t *collapsedTargets = calloc(nEnt ? nEnt : 1u, sizeof(int32_t));
+    uint32_t nCollapsedPaths = 0;
+
     for (uint32_t i = 0; i < nEnt; i++) {
         const VelaFusedHit *cand = &entries[i].h;
         if (filterOpt && !velaLexMatchFilter(lexOpt, cand->origId, cand->isVis, cand->kind, cand->path, filterOpt)) {
@@ -1673,11 +1738,74 @@ uint32_t velaHybridFuseFiltered(const VelaLex *lexOpt,
                 }
                 continue;
             }
+            if (collapsedPaths) {
+                int cpTarget = -1;
+                for (uint32_t cp = 0; cp < nCollapsedPaths; cp++) {
+                    if (strcmp(collapsedPaths[cp], cand->path) == 0) {
+                        cpTarget = collapsedTargets[cp];
+                        break;
+                    }
+                }
+                if (cpTarget >= 0 && cpTarget < (int)nOut) {
+                    outHits[cpTarget].moreInFile++;
+                    continue;
+                }
+            }
+        }
+        /* SimHash64 near-duplicate collapse across different paths (Hamming <= 3) */
+        if (lexOpt && !cand->isVis && cand->origId < lexOpt->hdr.nChunks) {
+            uint64_t shA = lexOpt->docs[cand->origId].simhash64;
+            if (shA != 0ULL) {
+                int dupTarget = -1;
+                for (uint32_t o = 0; o < nOut; o++) {
+                    if (outHits[o].isVis || outHits[o].origId >= lexOpt->hdr.nChunks) continue;
+                    if (outHits[o].path && cand->path && strcmp(outHits[o].path, cand->path) == 0) continue;
+                    uint64_t shB = lexOpt->docs[outHits[o].origId].simhash64;
+                    if (shB != 0ULL && __builtin_popcountll(shA ^ shB) <= 3) {
+                        if (!cand->isExact || outHits[o].isExact) {
+                            dupTarget = (int)o;
+                            break;
+                        }
+                    }
+                }
+                if (dupTarget >= 0) {
+                    outHits[dupTarget].nDups++;
+                    nearDups++;
+                    if (grouped && cand->path && collapsedPaths && collapsedTargets && nCollapsedPaths < nEnt) {
+                        collapsedPaths[nCollapsedPaths] = cand->path;
+                        collapsedTargets[nCollapsedPaths] = dupTarget;
+                        nCollapsedPaths++;
+                    }
+                    continue;
+                }
+            }
         }
         if (nOut < top) {
             outHits[nOut++] = *cand;
         } else if (!grouped) {
             break;
+        }
+    }
+    free(collapsedPaths);
+    free(collapsedTargets);
+
+    if (statsOpt) {
+        statsOpt->fuseMs = (double)(nowMonoNsLex() - tFuse0) * 1e-6;
+        statsOpt->nNearDupsCollapsed = nearDups;
+        bool anyExact = false;
+        for (uint32_t o = 0; o < nOut; o++) {
+            if (outHits[o].isExact) { anyExact = true; break; }
+        }
+        if (nOut == 0u) {
+            statsOpt->lowConfidence = true;
+        } else if (lexResOpt && lexResOpt->missedExact) {
+            statsOpt->lowConfidence = true;
+        } else if (!anyExact && outHits[0].lexRank == 0u && !outHits[0].isVis) {
+            statsOpt->lowConfidence = true;
+        } else if (!anyExact && lexResOpt && lexResOpt->nQTerms >= 2u &&
+                   outHits[0].bm25f < 8.0f &&
+                   (outHits[0].denseRank == 0u || outHits[0].denseScore < 1950)) {
+            statsOpt->lowConfidence = true;
         }
     }
 

@@ -1,0 +1,60 @@
+{"id": "ident_01", "q": "velaRingReapBatch", "class": "IDENT", "relevant": ["include/velaRing.h", "src/io/velaRing.c"], "neg": false}
+{"id": "ident_02", "q": "merkleVerifyAligned64", "class": "IDENT", "relevant": ["velaShaNi.h", "velaShaNi.c"], "neg": false}
+{"id": "ident_03", "q": "velaHybridFuseFiltered", "class": "IDENT", "relevant": ["include/velaLex.h", "src/index/velaLex.c"], "neg": false}
+{"id": "ident_04", "q": "DMA_BUF_IOCTL_SYNC", "class": "IDENT", "relevant": ["dmaArena.c", "gateG2DmaBuf.c"], "neg": false}
+{"id": "ident_05", "q": "anchorHash", "class": "IDENT", "relevant": ["velaFormat.h", "velaQuery.c", "velaBundleOps.c"], "neg": false}
+{"id": "ident_06", "q": "scxVela", "class": "IDENT", "relevant": ["bpf/scxVela.bpf.c", "scxVela.c"], "neg": false}
+{"id": "ident_07", "q": "velaProofVerifyOffline", "class": "IDENT", "relevant": ["velaTopK.c", "velaReplay.c"], "neg": false}
+{"id": "ident_08", "q": "canonicalizeHex", "class": "IDENT", "relevant": ["src/index/velaLex.c"], "neg": false}
+{"id": "hex_01", "q": "0x530", "class": "HEX", "relevant": ["allIfrSettings.txt"], "neg": false}
+{"id": "hex_02", "q": "0x51D", "class": "HEX", "relevant": ["allIfrSettings.txt"], "neg": false}
+{"id": "hex_03", "q": "0x66C", "class": "HEX", "relevant": ["allIfrSettings.txt"], "neg": false}
+{"id": "hex_04", "q": "0x530 WWAN", "class": "HEX", "relevant": ["allIfrSettings.txt"], "neg": false}
+{"id": "hex_05", "q": "FC000H", "class": "HEX", "relevant": ["Silia/handoff/audit_data/circuit_auditor/audit_verify_all.txt"], "neg": false}
+{"id": "hex_06", "q": "0x5A", "class": "HEX", "relevant": ["velaUma", "gateG2DmaBuf.c"], "neg": false}
+{"id": "part_01", "q": "74LS138", "class": "PART", "relevant": ["Silia/handoff/audit_data/circuit_auditor/audit_verify_all.txt", "Silia/handoff/audit_data/circuit_auditor/deep_proteus_check.txt"], "neg": false}
+{"id": "part_02", "q": "74LS373", "class": "PART", "relevant": ["Silia/handoff/audit_data/circuit_auditor/audit_verify_all.txt", "Silia/handoff/audit_data/docs_auditor/systems_design_v2.txt"], "neg": false}
+{"id": "part_03", "q": "ADC0804", "class": "PART", "relevant": ["Silia/handoff/audit_data/circuit_auditor/audit_verify_all.txt", "Silia/README.md"], "neg": false}
+{"id": "part_04", "q": "8253A", "class": "PART", "relevant": ["Silia/handoff/circuit_audit.md", "Silia/handoff/audit_data/circuit_auditor/audit_verify_all.txt"], "neg": false}
+{"id": "part_05", "q": "MM74C922", "class": "PART", "relevant": ["Silia/handoff/audit_data/circuit_auditor/audit_verify_all.txt"], "neg": false}
+{"id": "part_06", "q": "DS12887", "class": "PART", "relevant": ["Silia/handoff/audit_data/circuit_auditor/audit_verify_all.txt", "Silia/FINAL_SUMMARY.md"], "neg": false}
+{"id": "part_07", "q": "gfx902", "class": "PART", "relevant": ["zeroPostVelaUmaUtilizationResearch.md", "zeroBenchmarkReport.md"], "neg": false}
+{"id": "part_08", "q": "8284A", "class": "PART", "relevant": ["Silia/handoff/audit_data/docs_auditor/systems_design_v2.txt", "Silia/handoff/docs_and_asm_audit.md"], "neg": false}
+{"id": "path_01", "q": "src/index/velaLex.c", "class": "PATH", "relevant": ["/home/zero/velaUma/src/index/velaLex.c"], "neg": false}
+{"id": "path_02", "q": "include/velaRing.h", "class": "PATH", "relevant": ["/home/zero/velaUma/include/velaRing.h"], "neg": false}
+{"id": "path_03", "q": "apply_zero_cli_compute.sh", "class": "PATH", "relevant": ["/home/zero/zero-opt/apply_zero_cli_compute.sh"], "neg": false}
+{"id": "path_04", "q": "allIfrSettings.txt", "class": "PATH", "relevant": ["biosArtifacts/allIfrSettings.txt"], "neg": false}
+{"id": "path_05", "q": "bpf/scxVela.bpf.c", "class": "PATH", "relevant": ["/home/zero/velaUma/bpf/scxVela.bpf.c"], "neg": false}
+{"id": "path_06", "q": "README.md", "class": "PATH", "relevant": ["README.md"], "neg": false}
+{"id": "phrase_01", "q": "\"UDMABUF_CREATE\"", "class": "PHRASE", "relevant": ["dmaArena.c", "hadamardLut16QuantSurvey.md"], "neg": false}
+{"id": "phrase_02", "q": "\"Reciprocal Rank Fusion\"", "class": "PHRASE", "relevant": ["Retrieval-Augmented-Generation/notes.md"], "neg": false}
+{"id": "phrase_03", "q": "\"Effective Context Length\"", "class": "PHRASE", "relevant": ["Context-Engineering/notes.md"], "neg": false}
+{"id": "phrase_04", "q": "\"kernel hotspot analysis\"", "class": "PHRASE", "relevant": ["ROCm-Profiling-on-the-RDNA-Architecture/notes.md"], "neg": false}
+{"id": "phrase_05", "q": "\"Witches' Brew\"", "class": "PHRASE", "relevant": ["Exploring-Adversarial-Machine-Learning/notes.md"], "neg": false}
+{"id": "phrase_06", "q": "\"hysteresis deadband\"", "class": "PHRASE", "relevant": ["systems_design_v2.txt"], "neg": false}
+{"id": "nl_01", "q": "how does the fan curve work on zero", "class": "NL", "relevant": ["zeroCrossVerificationAudit.md", "zeroPostVelaUmaUtilizationResearch.md"], "neg": false}
+{"id": "nl_02", "q": "io_uring registered buffers memfd", "class": "NL", "relevant": ["deepseek_deepthink_vapu_direct.txt", "hadamardLut16QuantSurvey.md", "dmaArena.c"], "neg": false}
+{"id": "nl_03", "q": "how does ROCm profiling work on RDNA architecture", "class": "NL", "relevant": ["ROCm-Profiling-on-the-RDNA-Architecture/notes.md"], "neg": false}
+{"id": "nl_04", "q": "what are the four context failure modes in context engineering", "class": "NL", "relevant": ["Context-Engineering/notes.md"], "neg": false}
+{"id": "nl_05", "q": "difference between asymmetric zero point and scale in quantization", "class": "NL", "relevant": ["Introduction-to-Quantization/notes.md"], "neg": false}
+{"id": "nl_06", "q": "what is avoidable bias vs variance in machine learning", "class": "NL", "relevant": ["3-Structuring-Machine-Learning-Projects/notes.md"], "neg": false}
+{"id": "nl_07", "q": "how does FlashAttention avoid materializing N by N matrices in HBM", "class": "NL", "relevant": ["Transformers-in-Practice/notes.md"], "neg": false}
+{"id": "nl_08", "q": "what is the three computer solution for physical AI", "class": "NL", "relevant": ["AI-for-All-From-Basics-to-GenAI-Practice/notes.md"], "neg": false}
+{"id": "nl_09", "q": "Carlini Wagner L2 evasion", "class": "NL", "relevant": ["Exploring-Adversarial-Machine-Learning/notes.md"], "neg": false}
+{"id": "nl_10", "q": "what is orthogonalization in machine learning projects", "class": "NL", "relevant": ["3-Structuring-Machine-Learning-Projects/notes.md"], "neg": false}
+{"id": "nl_11", "q": "DDR4 bus contention Vega 3 bandwidth interference", "class": "NL", "relevant": ["zeroBenchmarks", "pocLog.md"], "neg": false}
+{"id": "nl_12", "q": "8086 minimum mode bus timing AD0 AD15 latches", "class": "NL", "relevant": ["Silia/handoff/audit_data/docs_auditor/systems_design_v2.txt", "Silia/FINAL_SUMMARY.md"], "neg": false}
+{"id": "fig_01", "q": "architecture diagram", "class": "FIG", "relevant": ["23_T-Final Manuscript.pdf", "23_P-Final Appendices.pdf", "mikeBldg1Report.md"], "neg": false}
+{"id": "fig_02", "q": "stereo vision concept", "class": "FIG", "relevant": ["23_P-Final Manuscript.pdf"], "neg": false}
+{"id": "fig_03", "q": "plant platform prototype", "class": "FIG", "relevant": ["23_P-Final Appendices.pdf"], "neg": false}
+{"id": "fig_04", "q": "return module diagram", "class": "FIG", "relevant": ["Appendix J.pdf"], "neg": false}
+{"id": "flt_01", "q": "anchorHash ext:c -testLex", "class": "FILTER", "relevant": ["tools/velaQuery.c", "src/storage/velaBundleOps.c"], "forbidden": ["testLex"], "neg": false}
+{"id": "flt_02", "q": "architecture diagram kind:pdf", "class": "FILTER", "relevant": ["23_T-Final Manuscript.pdf", "23_P-Final Appendices.pdf"], "neg": false}
+{"id": "flt_03", "q": "74LS138 ext:md", "class": "FILTER", "relevant": ["Silia/handoff/circuit_audit.md", "Silia/FINAL_SUMMARY.md", "Silia/README.md"], "neg": false}
+{"id": "flt_04", "q": "merkleVerifyAligned64 ext:h", "class": "FILTER", "relevant": ["include/velaShaNi.h"], "neg": false}
+{"id": "flt_05", "q": "quantization path:AMD", "class": "FILTER", "relevant": ["AMD/Introduction-to-Quantization/notes.md"], "neg": false}
+{"id": "flt_06", "q": "acl security path:Qdreon", "class": "FILTER", "relevant": ["Qdreon"], "neg": false}
+{"id": "ood_01", "q": "zyxwvut998811 nonexistent_quantum_banana", "class": "OOD", "relevant": [], "neg": true}
+{"id": "ood_02", "q": "fluffy unicorns baking sourdough croissants on Mars", "class": "OOD", "relevant": [], "neg": true}
+{"id": "ood_03", "q": "0xDEADBEEF_NO_SUCH_REGISTER_991", "class": "OOD", "relevant": [], "neg": true}
+{"id": "ood_04", "q": "kardashian skincare routine discount code", "class": "OOD", "relevant": [], "neg": true}

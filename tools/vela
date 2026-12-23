@@ -17,6 +17,7 @@ usage:
   vela refs "query" [--hybrid] [--top N]   compact ranked references (default --top 64, max 256)
   vela reindex [--ocr] [ingest options]    incremental unified reindex across all drives + PDFs + images
   vela status                              check NVMe index/models, GPU RADV, and HDD standby state
+  vela eval [--compare FILE]               run golden retrieval benchmark (MRR@10, Recall@5, 0B HDD)
 EOF
 }
 
@@ -194,6 +195,10 @@ if [[ $# -gt 0 ]]; then
             shift
             cmd_status "$@"
             exit 0
+            ;;
+        eval)
+            shift
+            exec python3 "${VELA_REPO}/tools/velaEval.py" --golden "${VELA_REPO}/eval/golden.jsonl" "$@"
             ;;
     esac
 fi

@@ -143,6 +143,7 @@ typedef struct {
     bool        isVis;
     bool        isExact;
     uint32_t    moreInFile;
+    uint32_t    nDups;
     uint64_t    extraChunkIds[2];
     uint32_t    extraCount;
     float       rrfScore;
@@ -156,6 +157,12 @@ typedef struct {
     const char *path;
     const char *snippet;
 } VelaFusedHit;
+
+typedef struct {
+    double   fuseMs;
+    uint32_t nNearDupsCollapsed;
+    bool     lowConfidence;
+} VelaFuseStats;
 
 typedef struct {
     VelaLexHdr   hdr;
@@ -191,6 +198,9 @@ void velaLexDestroy(VelaLex *lex);
 VelaQueryClass velaLexClassifyQuery(const char *query);
 int  velaLexSearch(const VelaLex *lex, const VelaDocs *docs,
                    const char *query, uint32_t k, VelaLexSearchRes *out);
+int  velaLexSearchFiltered(const VelaLex *lex, const VelaDocs *docs,
+                           const char *query, uint32_t k,
+                           const VelaLexFilter *filterOpt, VelaLexSearchRes *out);
 int  velaLexGetBody(const VelaLex *lex, uint32_t docId, char **outText, size_t *outLen);
 
 /* Highlight & sanitize a single line (used by both result cards and /open N). */
@@ -243,5 +253,20 @@ uint32_t velaHybridFuseFiltered(const VelaLex *lexOpt,
                                 bool grouped,
                                 const VelaLexFilter *filterOpt,
                                 VelaFusedHit *outHits);
+
+uint32_t velaHybridFuseEx(const VelaLex *lexOpt,
+                          const VelaDocs *docs,
+                          const VelaTopK *denseTk,
+                          const VelaIndex *denseIdxOpt,
+                          const VelaLexSearchRes *lexResOpt,
+                          const VelaVisCand *visCandsOpt,
+                          uint32_t nVisCands,
+                          float visCosTau,
+                          uint32_t rrfK,
+                          uint32_t top,
+                          bool grouped,
+                          const VelaLexFilter *filterOpt,
+                          VelaFuseStats *statsOpt,
+                          VelaFusedHit *outHits);
 
 #endif

@@ -173,6 +173,9 @@ typedef struct {
     uint32_t        nFusedHits;
     char            lastQueryText[4096];
     VelaLexFilter   activeFilter;
+    VelaFuseStats   fuseStats;
+    bool            filterRelaxed;
+    char            relaxedNote[128];
     uint32_t        nShownFigs;
     uint64_t        lastOpenedOrigId;
     const char     *lastOpenedPath;
@@ -1613,15 +1616,28 @@ static bool useHybridMode(const QuerySession *qs) {
 }
 
 static void printHybridJson(const QuerySession *qs, double embedMs) {
+    double visMs = qs->lastVis.ran ? (qs->lastVis.ivfMs + qs->lastVis.rerankMs) : 0.0;
+    double totalMs = embedMs + qs->last.ivfMs + qs->last.rerankMs + qs->lastLex.elapsedMs +
+                     visMs + qs->fuseStats.fuseMs;
     printf("{\"query\":");
     printJsonEscaped(qs->lastQueryText);
-    printf(",\"query_class\":\"%s\",\"missed_exact\":%s,\"grouped\":%s,"
+    printf(",\"query_class\":\"%s\",\"missed_exact\":%s,\"low_confidence\":%s,"
+           "\"relaxed\":%s,\"grouped\":%s,\"near_dups_collapsed\":%u,"
            "\"embed_ms\":%.2f,\"lex_ms\":%.2f,\"ivf_ms\":%.2f,\"rerank_ms\":%.2f,"
+           "\"vis_ms\":%.2f,\"fuse_ms\":%.2f,\"total_ms\":%.2f,"
+           "\"timing\":{\"embed_ms\":%.2f,\"lex_ms\":%.2f,\"ivf_ms\":%.2f,"
+           "\"rerank_ms\":%.2f,\"vis_ms\":%.2f,\"fuse_ms\":%.2f,\"total_ms\":%.2f},"
            "\"hdd_read_bytes\":%llu,\"results\":[",
            velaLexQueryClassName(qs->lastLex.qClass),
            qs->lastLex.missedExact ? "true" : "false",
+           qs->fuseStats.lowConfidence ? "true" : "false",
+           qs->filterRelaxed ? "true" : "false",
            qs->opt.chunks ? "false" : "true",
+           qs->fuseStats.nNearDupsCollapsed,
            embedMs, qs->lastLex.elapsedMs, qs->last.ivfMs, qs->last.rerankMs,
+           visMs, qs->fuseStats.fuseMs, totalMs,
+           embedMs, qs->lastLex.elapsedMs, qs->last.ivfMs, qs->last.rerankMs,
+           visMs, qs->fuseStats.fuseMs, totalMs,
            (unsigned long long)qs->lastHddReadBytes);
 
     for (uint32_t i = 0; i < qs->nFusedHits; i++) {
@@ -1639,12 +1655,12 @@ static void printHybridJson(const QuerySession *qs, double embedMs) {
         printf("{\"rank\":%u,\"orig_id\":%llu,\"path\":", i + 1u, (unsigned long long)h->origId);
         printJsonEscaped(h->path);
         printf(",\"kind\":\"%s\",\"start_line\":%u,\"end_line\":%u,"
-               "\"exact\":%s,\"exact_mask\":%u,\"more_in_file\":%u,"
+               "\"exact\":%s,\"exact_mask\":%u,\"more_in_file\":%u,\"near_dups\":%u,"
                "\"scores\":{\"rrf\":%.5f,\"bm25f\":%.3f,\"dense_score\":%d,\"vis_cos\":%.4f,"
                "\"dense_rank\":%u,\"lex_rank\":%u,\"vis_rank\":%u},"
                "\"window\":",
                velaLexKindTag(h->kind), h->startLine, h->endLine,
-               h->isExact ? "true" : "false", (unsigned)h->exactMask, h->moreInFile,
+               h->isExact ? "true" : "false", (unsigned)h->exactMask, h->moreInFile, h->nDups,
                (double)h->rrfScore, (double)h->bm25f, h->denseScore, (double)h->cosEst,
                h->denseRank, h->lexRank, h->visRank);
         printJsonEscaped(win);
@@ -1683,8 +1699,9 @@ static void explainHit(const QuerySession *qs, uint32_t idx) {
            (double)h->fieldScore[VELA_FIELD_SYM],
            (double)h->fieldScore[VELA_FIELD_BASE],
            (double)h->fieldScore[VELA_FIELD_DIR]);
-    if (h->moreInFile > 0u) {
-        printf("  grouped: +%u more chunks in this file (use /chunks to expand)\n", h->moreInFile);
+    if (h->moreInFile > 0u || h->nDups > 0u) {
+        printf("  grouped: +%u more chunks in file, +%u near-duplicate copies collapsed\n",
+               h->moreInFile, h->nDups);
     }
     printf("  proofNote: /proof verifies dense vector routing+rerank; lexical BM25F/RRF is sidecar fusion.\n");
 }
@@ -1696,14 +1713,22 @@ static void displayHybridResults(const QuerySession *qs, double embedMs,
         return;
     }
 
+    double visMs = qs->lastVis.ran ? (qs->lastVis.ivfMs + qs->lastVis.rerankMs) : 0.0;
     double totalMs = embedMs + qs->last.ivfMs + qs->last.rerankMs + qs->lastLex.elapsedMs +
-                     (qs->lastVis.ran ? (qs->lastVis.ivfMs + qs->lastVis.rerankMs) : 0.0);
+                     visMs + qs->fuseStats.fuseMs;
     bool tty = !qs->opt.plain && isatty(STDOUT_FILENO) != 0;
     bool plainBr = qs->opt.plain || !tty;
 
     if (qs->lastLex.missedExact) {
         printf("[NOTE] No exact match for '%s' (%s); showing hybrid semantic hits.\n",
                qs->lastQueryText, velaLexQueryClassName(qs->lastLex.qClass));
+    }
+    if (qs->filterRelaxed) {
+        printf("[NOTE] Filter relaxed (%s) to satisfy top-%u results.\n",
+               qs->relaxedNote, qs->opt.top);
+    }
+    if (qs->fuseStats.lowConfidence) {
+        printf("[LOW CONFIDENCE] Weak lexical/semantic match — verify query terms or broaden filters.\n");
     }
 
     if (!interactive && qs->opt.compact) {
@@ -1725,10 +1750,12 @@ static void displayHybridResults(const QuerySession *qs, double embedMs,
     }
 
     if (!interactive || qs->opt.verbose) {
-        printf("[PASS] velaQuery (hybrid | q=%s | lex=%.2fms embed=%.2fms ivf=%.2fms rerank=%.2fms total=%.2fms | hdd=%lluB)\n",
+        printf("[PASS] velaQuery (hybrid | q=%s | lex=%.2fms embed=%.2fms ivf=%.2fms rerank=%.2fms vis=%.2fms fuse=%.2fms total=%.2fms | dedup=%u | hdd=%lluB)\n",
                velaLexQueryClassName(qs->lastLex.qClass),
                qs->lastLex.elapsedMs, embedMs, qs->last.ivfMs, qs->last.rerankMs,
-               totalMs, (unsigned long long)qs->lastHddReadBytes);
+               visMs, qs->fuseStats.fuseMs, totalMs,
+               qs->fuseStats.nNearDupsCollapsed,
+               (unsigned long long)qs->lastHddReadBytes);
         if (proof) {
             printf("proof=%s (dense vector proof; lexical/RRF sidecar unproved)\n", proof);
         }
@@ -1760,6 +1787,9 @@ static void displayHybridResults(const QuerySession *qs, double embedMs,
         }
         if (h->moreInFile > 0u) {
             printf(" (+%u more)", h->moreInFile);
+        }
+        if (h->nDups > 0u) {
+            printf(" (+%u near-dup)", h->nDups);
         }
         printf("  [rrf=%.4f", (double)h->rrfScore);
         if (h->bm25f > 0.0f) printf(" bm25=%.1f", (double)h->bm25f);
@@ -2134,13 +2164,19 @@ static int runFloatQuery(QuerySession *qs, const float *rawVec,
     buildRrfDisplay(qs);
 
     qs->nShownFigs = 0u;
+    qs->filterRelaxed = false;
+    qs->relaxedNote[0] = '\0';
+    memset(&qs->fuseStats, 0, sizeof(qs->fuseStats));
     memset(&qs->lastLex, 0, sizeof(qs->lastLex));
     qs->nFusedHits = 0u;
     if (useHybridMode(qs)) {
         uint32_t lexK = internalK(qs);
         if (lexK < 128u) lexK = 128u;
         if (filterActive(&qs->activeFilter) && lexK < VELA_MAX_TOPK) lexK = VELA_MAX_TOPK;
-        if (velaLexSearch(&qs->lex, &qs->docs, qs->lastQueryText, lexK, &qs->lastLex) != 0) {
+        VelaLexFilter runFlt = qs->activeFilter;
+        bool hasFlt = filterActive(&runFlt);
+        if (velaLexSearchFiltered(&qs->lex, &qs->docs, qs->lastQueryText, lexK,
+                                  hasFlt ? &runFlt : NULL, &qs->lastLex) != 0) {
             velaTopKDestroy(&qs->last.tk);
             return -1;
         }
@@ -2157,13 +2193,73 @@ static int runFloatQuery(QuerySession *qs, const float *rawVec,
             }
         }
         float visTau = qs->isBundle ? qs->bundle.visCosTau : -1.0f;
-        qs->nFusedHits = velaHybridFuseFiltered(&qs->lex, &qs->docs,
-                                                &qs->last.tk, qs->hasIdx ? &qs->idx : NULL,
-                                                &qs->lastLex, visCands, nVis, visTau,
-                                                qs->opt.rrfK, qs->opt.top,
-                                                !qs->opt.chunks,
-                                                filterActive(&qs->activeFilter) ? &qs->activeFilter : NULL,
-                                                qs->fusedHits);
+        qs->nFusedHits = velaHybridFuseEx(&qs->lex, &qs->docs,
+                                          &qs->last.tk, qs->hasIdx ? &qs->idx : NULL,
+                                          &qs->lastLex, visCands, nVis, visTau,
+                                          qs->opt.rrfK, qs->opt.top,
+                                          !qs->opt.chunks,
+                                          hasFlt ? &runFlt : NULL,
+                                          &qs->fuseStats,
+                                          qs->fusedHits);
+        /* Progressive filter relaxation when strict metadata filters starve results (keep -negTerms!). */
+        if (hasFlt && qs->nFusedHits == 0u &&
+            (runFlt.ext[0] != '\0' || runFlt.kind >= 0) && runFlt.pathSub[0] != '\0') {
+            VelaLexFilter relFlt = runFlt;
+            relFlt.ext[0] = '\0';
+            relFlt.kind = -1;
+            if (velaLexSearchFiltered(&qs->lex, &qs->docs, qs->lastQueryText, lexK,
+                                      &relFlt, &qs->lastLex) == 0) {
+                qs->nFusedHits = velaHybridFuseEx(&qs->lex, &qs->docs,
+                                                  &qs->last.tk, qs->hasIdx ? &qs->idx : NULL,
+                                                  &qs->lastLex, visCands, nVis, visTau,
+                                                  qs->opt.rrfK, qs->opt.top,
+                                                  !qs->opt.chunks, &relFlt,
+                                                  &qs->fuseStats, qs->fusedHits);
+                if (qs->nFusedHits > 0u) {
+                    qs->filterRelaxed = true;
+                    snprintf(qs->relaxedNote, sizeof(qs->relaxedNote), "dropped ext/kind, kept path");
+                }
+            }
+        }
+        if (hasFlt && qs->nFusedHits == 0u &&
+            runFlt.pathSub[0] != '\0' && (runFlt.ext[0] != '\0' || runFlt.kind >= 0)) {
+            VelaLexFilter relFlt = runFlt;
+            relFlt.pathSub[0] = '\0';
+            if (velaLexSearchFiltered(&qs->lex, &qs->docs, qs->lastQueryText, lexK,
+                                      &relFlt, &qs->lastLex) == 0) {
+                qs->nFusedHits = velaHybridFuseEx(&qs->lex, &qs->docs,
+                                                  &qs->last.tk, qs->hasIdx ? &qs->idx : NULL,
+                                                  &qs->lastLex, visCands, nVis, visTau,
+                                                  qs->opt.rrfK, qs->opt.top,
+                                                  !qs->opt.chunks, &relFlt,
+                                                  &qs->fuseStats, qs->fusedHits);
+                if (qs->nFusedHits > 0u) {
+                    qs->filterRelaxed = true;
+                    snprintf(qs->relaxedNote, sizeof(qs->relaxedNote), "dropped path, kept ext/kind");
+                }
+            }
+        }
+        if (hasFlt && qs->nFusedHits == 0u &&
+            (runFlt.ext[0] != '\0' || runFlt.kind >= 0 || runFlt.pathSub[0] != '\0')) {
+            VelaLexFilter relFlt = runFlt;
+            relFlt.ext[0] = '\0';
+            relFlt.kind = -1;
+            relFlt.pathSub[0] = '\0';
+            if (velaLexSearchFiltered(&qs->lex, &qs->docs, qs->lastQueryText, lexK,
+                                      filterActive(&relFlt) ? &relFlt : NULL, &qs->lastLex) == 0) {
+                qs->nFusedHits = velaHybridFuseEx(&qs->lex, &qs->docs,
+                                                  &qs->last.tk, qs->hasIdx ? &qs->idx : NULL,
+                                                  &qs->lastLex, visCands, nVis, visTau,
+                                                  qs->opt.rrfK, qs->opt.top,
+                                                  !qs->opt.chunks,
+                                                  filterActive(&relFlt) ? &relFlt : NULL,
+                                                  &qs->fuseStats, qs->fusedHits);
+                if (qs->nFusedHits > 0u) {
+                    qs->filterRelaxed = true;
+                    snprintf(qs->relaxedNote, sizeof(qs->relaxedNote), "dropped ext/kind/path");
+                }
+            }
+        }
     }
     uint64_t hddBytes1 = readHddReadBytes();
     qs->lastHddReadBytes = (hddBytes1 >= hddBytes0) ? (hddBytes1 - hddBytes0) : 0ULL;
