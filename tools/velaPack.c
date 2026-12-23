@@ -6,6 +6,7 @@
 #include "velaBundleOps.h"
 #include "velaDocs.h"
 #include "velaLex.h"
+#include "velaGraph.h"
 #include "velaEmbed.h"
 #include "velaFormat.h"
 #include "velaIndex.h"
@@ -1264,6 +1265,48 @@ static int chunkCsvSummary(int fd, const char *displayPath, VelaDocsBuilder *db,
     return pushFileGroup(ct, startIdx, 1u, fHash);
 }
 
+static bool isCodePath(const char *p) {
+    if (!p) return false;
+    const char *dot = strrchr(p, '.');
+    if (!dot) return false;
+    return strcasecmp(dot, ".c") == 0 || strcasecmp(dot, ".h") == 0 ||
+           strcasecmp(dot, ".py") == 0 || strcasecmp(dot, ".sh") == 0 ||
+           strcasecmp(dot, ".comp") == 0 || strcasecmp(dot, ".ts") == 0;
+}
+
+static bool isCommentOrDocLine(const char *line, size_t len) {
+    size_t i = 0;
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
+    if (i >= len || line[i] == '\n' || line[i] == '\r') return false;
+    if (line[i] == '@' || line[i] == '*') return true;
+    if (i + 1u < len && line[i] == '/' && (line[i + 1u] == '/' || line[i + 1u] == '*')) return true;
+    return false;
+}
+
+static bool isCodeBoundaryLine(const char *line, size_t len) {
+    if (!line || len < 6u) return false;
+    if (isspace((unsigned char)line[0])) return false;
+    if (line[0] == '}' || line[0] == '#' || line[0] == '/') return false;
+    /* Python / JS defs */
+    if ((len >= 4u && strncmp(line, "def ", 4u) == 0) ||
+        (len >= 10u && strncmp(line, "async def ", 10u) == 0) ||
+        (len >= 6u && strncmp(line, "class ", 6u) == 0) ||
+        (len >= 9u && strncmp(line, "function ", 9u) == 0)) {
+        return true;
+    }
+    /* C/C++ function/struct definition: require '(' without trailing ';' (avoids header prototypes/globals) */
+    bool hasParen = memchr(line, '(', len) != NULL;
+    size_t trim = len;
+    while (trim > 0u && isspace((unsigned char)line[trim - 1u])) trim--;
+    bool endsSemi = (trim > 0u && line[trim - 1u] == ';');
+    if (hasParen && !endsSemi) return true;
+    if (!endsSemi && ((len >= 7u && strncmp(line, "struct ", 7u) == 0) ||
+                      (len >= 5u && strncmp(line, "enum ", 5u) == 0))) {
+        return memchr(line, '{', len) != NULL;
+    }
+    return false;
+}
+
 static int chunkTextBuffer(const char *buf, size_t sz, FileKind kind, const char *displayPath,
                            uint32_t chunkLines, uint32_t overlap,
                            VelaDocsBuilder *db, ChunkTexts *ct) {
@@ -1297,7 +1340,8 @@ static int chunkTextBuffer(const char *buf, size_t sz, FileKind kind, const char
             }
         }
 
-        /* Adaptive line window: shrink l1 to stay <= 1024 B without dropping lines; sub-window single lines > 1024 B. */
+        bool codeStruct = isCodePath(displayPath);
+        /* Adaptive + structural line window: break at top-level code defs; shrink l1 to stay <= 1024 B. */
         for (size_t l0 = 0; l0 < nLines; ) {
             size_t l1 = l0 + chunkLines;
             if (l1 > nLines) l1 = nLines;
@@ -1306,6 +1350,27 @@ static int chunkTextBuffer(const char *buf, size_t sz, FileKind kind, const char
             while (l1 > l0 + 1u && (b1 - b0) > 1024u) {
                 l1--;
                 b1 = lineOff[l1];
+            }
+            bool hitStructBreak = false;
+            if (codeStruct && l1 > l0 + 12u) {
+                for (size_t lk = l0 + 12u; lk < l1; lk++) {
+                    size_t ls = lineOff[lk];
+                    size_t le = (lk + 1u < nLines) ? lineOff[lk + 1u] : sz;
+                    if ((lineOff[lk] - b0) >= 384u && isCodeBoundaryLine(buf + ls, le - ls)) {
+                        /* Step back up to 4 lines over attached doc-comments/decorators */
+                        size_t bk = lk;
+                        for (size_t step = 0; step < 4u && bk > l0 + 8u; step++) {
+                            size_t ps = lineOff[bk - 1u];
+                            size_t pe = lineOff[bk];
+                            if (isCommentOrDocLine(buf + ps, pe - ps)) bk--;
+                            else break;
+                        }
+                        l1 = bk;
+                        b1 = lineOff[l1];
+                        hitStructBreak = true;
+                        break;
+                    }
+                }
             }
 
             uint32_t dispS = (uint32_t)(l0 + 1u);
@@ -1326,7 +1391,7 @@ static int chunkTextBuffer(const char *buf, size_t sz, FileKind kind, const char
 
             if (l1 >= nLines) break;
             size_t span = l1 - l0;
-            size_t effOv = (overlap * span) / chunkLines;
+            size_t effOv = hitStructBreak ? 0u : ((overlap * span) / chunkLines);
             if (effOv >= span) effOv = (span > 1u) ? (span - 1u) : 0u;
             size_t nextL0 = l1 - effOv;
             if (nextL0 <= l0) nextL0 = l0 + 1u;
@@ -2400,6 +2465,29 @@ static int cmdIngest(int argc, char **argv) {
             return 1;
         }
     }
+    uint64_t *fileMtimes = db.nFiles ? calloc(db.nFiles, sizeof(uint64_t)) : NULL;
+    if (db.nFiles && !fileMtimes) {
+        velaLexBuilderDestroy(lb);
+        destroyChunkTexts(&ct);
+        velaDocsBuilderDestroy(&db);
+        return 1;
+    }
+    for (uint32_t fi = 0; fi < db.nFiles; fi++) {
+        struct stat fst;
+        const char *fp = db.strPool + db.filePathOff[fi];
+        if (lstat(fp, &fst) == 0 && fst.st_mtime > 0) {
+            fileMtimes[fi] = (uint64_t)fst.st_mtime;
+        }
+    }
+    if (velaLexBuilderSetFileMtimes(lb, fileMtimes, db.nFiles) != 0) {
+        free(fileMtimes);
+        velaLexBuilderDestroy(lb);
+        destroyChunkTexts(&ct);
+        velaDocsBuilderDestroy(&db);
+        return 1;
+    }
+    free(fileMtimes);
+
     int lrc = velaLexBuilderWrite(lb, lexPath, st.anchorHash, docsHash);
     velaLexBuilderDestroy(lb);
     destroyChunkTexts(&ct);
@@ -2407,6 +2495,25 @@ static int cmdIngest(int argc, char **argv) {
     if (lrc != 0) {
         fprintf(stderr, "[FAIL] Failed writing %s\n", lexPath);
         return 1;
+    }
+
+    char graphPath[PATH_MAX];
+    if (snprintf(graphPath, sizeof(graphPath), "%s.vgraph", outPrefix) >= (int)sizeof(graphPath)) {
+        return 1;
+    }
+    {
+        VelaDocs gDocs = {0};
+        VelaLex  gLex  = {0};
+        if (velaDocsLoad(docsPath, docsHash, &gDocs) != 0 ||
+            velaLexLoad(lexPath, st.anchorHash, docsHash, gDocs.hdr.nChunks, gDocs.hdr.nFiles, &gLex) != 0 ||
+            velaGraphBuildAndWrite(&gDocs, &gLex, graphPath, st.anchorHash, docsHash) != 0) {
+            velaLexDestroy(&gLex);
+            velaDocsDestroy(&gDocs);
+            fprintf(stderr, "[FAIL] Failed writing %s\n", graphPath);
+            return 1;
+        }
+        velaLexDestroy(&gLex);
+        velaDocsDestroy(&gDocs);
     }
 
     char ancHex[65];

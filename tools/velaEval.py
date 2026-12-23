@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import math
 import statistics
 import subprocess
 import sys
@@ -11,11 +12,24 @@ import time
 from pathlib import Path
 
 
-def match_rel(path: str, rels: list[str]) -> bool:
-    pl = path.lower()
+def match_rel(path: str, rels: list[str], qclass: str = "") -> bool:
+    pl = path.lower().replace("\\", "/")
+    base = pl.rsplit("/", 1)[-1]
     for r in rels:
-        if r.lower() in pl:
-            return True
+        rl = r.lower().replace("\\", "/")
+        if qclass == "PATH":
+            if rl.startswith("/"):
+                if pl == rl:
+                    return True
+            elif "/" in rl:
+                if pl.endswith("/" + rl) or pl == rl:
+                    return True
+            else:
+                if base == rl:
+                    return True
+        else:
+            if rl in pl:
+                return True
     return False
 
 
@@ -38,8 +52,10 @@ def main() -> int:
     ap.add_argument("--top", type=int, default=10)
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--compare", type=Path, default=None, help="Baseline eval JSON for per-query diff")
+    ap.add_argument("--min-recall5", type=float, default=0.85)
     ap.add_argument("--max-p95-ms", type=float, default=150.0)
     ap.add_argument("--fail-on-hdd", action="store_true", default=True)
+    ap.add_argument("--fail-on-regression", action="store_true", default=False)
     args = ap.parse_args()
 
     if not args.golden.is_file():
@@ -90,7 +106,7 @@ def main() -> int:
         q_lat_ms.append(total_ms)
 
         forb = row.get("forbidden", [])
-        forb_bad = any(match_rel(p, forb) for p in paths) if forb else False
+        forb_bad = any(match_rel(p, forb, "") for p in paths) if forb else False
         if forb_bad:
             forbidden_hits += 1
 
@@ -115,11 +131,11 @@ def main() -> int:
 
         rr = 0.0
         for idx, p in enumerate(paths[:10], start=1):
-            if match_rel(p, row["relevant"]):
+            if match_rel(p, row["relevant"], row["class"]):
                 rr = 1.0 / idx
                 break
-        hit5 = 1.0 if any(match_rel(p, row["relevant"]) for p in paths[:5]) else 0.0
-        ex1 = 1.0 if (paths and match_rel(paths[0], row["relevant"]) and not forb_bad) else 0.0
+        hit5 = 1.0 if any(match_rel(p, row["relevant"], row["class"]) for p in paths[:5]) else 0.0
+        ex1 = 1.0 if (paths and match_rel(paths[0], row["relevant"], row["class"]) and not forb_bad) else 0.0
 
         mrr10_list.append(rr)
         rec5_list.append(hit5)
@@ -141,7 +157,8 @@ def main() -> int:
 
     q_lat_sorted = sorted(q_lat_ms)
     p50 = statistics.median(q_lat_sorted)
-    p95 = q_lat_sorted[min(len(q_lat_sorted) - 1, int(0.95 * len(q_lat_sorted)))]
+    p95_idx = min(len(q_lat_sorted) - 1, max(0, math.ceil(0.95 * len(q_lat_sorted)) - 1))
+    p95 = q_lat_sorted[p95_idx]
 
     summary = {
         "golden_file": str(args.golden),
@@ -149,6 +166,7 @@ def main() -> int:
         "total_queries": len(rows),
         "pos_queries": len(mrr10_list),
         "ood_queries": ood_total,
+        "optimizing_metric": "mrr_at_10",
         "mrr_at_10": round(sum(mrr10_list) / len(mrr10_list), 4),
         "recall_at_5": round(sum(rec5_list) / len(rec5_list), 4),
         "top1_acc": round(sum(exact1_list) / len(exact1_list), 4),
@@ -184,7 +202,7 @@ def main() -> int:
         args.out.write_text(json.dumps(out_obj, indent=2) + "\n", encoding="utf-8")
 
     print(
-        f"[EVAL] n={summary['total_queries']} MRR@10={summary['mrr_at_10']:.4f} "
+        f"[EVAL] n={summary['total_queries']} MRR@10={summary['mrr_at_10']:.4f} (opt) | "
         f"Recall@5={summary['recall_at_5']:.4f} Top1={summary['top1_acc']:.4f} "
         f"OOD={summary['ood_reject_acc']} p50={summary['p50_ms']:.1f}ms "
         f"p95={summary['p95_ms']:.1f}ms hdd={hdd_total}B forb={forbidden_hits}"
@@ -198,6 +216,7 @@ def main() -> int:
         for m in misses:
             print(f"    - {m['id']} ({m['class']}): {m['q']!r} -> top={m['top_path']}")
 
+    regressions = 0
     if args.compare and args.compare.is_file():
         base = json.loads(args.compare.read_text(encoding="utf-8"))
         base_map = {q["id"]: q for q in base.get("queries", [])}
@@ -214,6 +233,8 @@ def main() -> int:
             if not cur["neg"] and (cur["rr10"] != prev.get("rr10") or cur["hit5"] != prev.get("hit5")):
                 delta = cur["rr10"] - prev.get("rr10", 0.0)
                 tag = "IMPROVED" if delta > 0 else "REGRESSED"
+                if delta < -0.1 or (prev.get("hit5", 0) == 1 and cur["hit5"] == 0):
+                    regressions += 1
                 print(f"  [{tag}] {cur['id']}: rr10 {prev.get('rr10')} -> {cur['rr10']} ({cur['top_path']})")
 
     if args.fail_on_hdd and hdd_total != 0:
@@ -221,6 +242,15 @@ def main() -> int:
         return 1
     if forbidden_hits > 0:
         print(f"[FAIL] Forbidden negated hits returned: {forbidden_hits}", file=sys.stderr)
+        return 1
+    if summary["recall_at_5"] < args.min_recall5:
+        print(f"[FAIL] Recall@5 {summary['recall_at_5']:.4f} < {args.min_recall5:.4f}", file=sys.stderr)
+        return 1
+    if summary["p95_ms"] > args.max_p95_ms:
+        print(f"[FAIL] p95 {summary['p95_ms']:.1f}ms > {args.max_p95_ms:.1f}ms", file=sys.stderr)
+        return 1
+    if args.fail_on_regression and regressions > 0:
+        print(f"[FAIL] {regressions} per-query regressions detected", file=sys.stderr)
         return 1
     return 0
 

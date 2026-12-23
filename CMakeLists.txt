@@ -33,6 +33,7 @@ add_library(velaCore STATIC
     src/index/velaPipe.c
     src/index/velaIndex.c
     src/index/velaLex.c
+    src/index/velaGraph.c
     src/bpf/velaScx.c
 )
 target_include_directories(velaCore PUBLIC include ${LIBURING_INCLUDE_DIRS} ${LIBBPF_INCLUDE_DIRS})

@@ -216,7 +216,132 @@ static int evalSiftPrefix(VelaVkEngine *vk, VelaRing *ring, const char *prefix,
     return rc;
 }
 
-int main(void) {
+static void fwhtPow2(float *x, uint32_t n) {
+    for (uint32_t len = 1u; len < n; len <<= 1u) {
+        for (uint32_t i = 0u; i < n; i += (len << 1u)) {
+            for (uint32_t j = 0u; j < len; j++) {
+                float u = x[i + j];
+                float v = x[i + j + len];
+                x[i + j] = u + v;
+                x[i + j + len] = u - v;
+            }
+        }
+    }
+    float invSqrt = 1.0f / sqrtf((float)n);
+    for (uint32_t i = 0u; i < n; i++) x[i] *= invSqrt;
+}
+
+static void blockFwht(const float *in, float *out, uint32_t dim) {
+    memcpy(out, in, (size_t)dim * sizeof(float));
+    uint32_t state = 0x9E3779B9u;
+    for (uint32_t i = 0u; i < dim; i++) {
+        state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+        if (state & 1u) out[i] = -out[i];
+    }
+    uint32_t blk = (dim >= 256u && (dim % 256u) == 0u) ? 256u : ((dim >= 128u && (dim % 128u) == 0u) ? 128u : 0u);
+    if (blk > 0u) {
+        for (uint32_t off = 0u; off + blk <= dim; off += blk) {
+            fwhtPow2(out + off, blk);
+        }
+    }
+}
+
+static int runFwhtAbCheck(const char *fvecsPath, uint32_t nBase, uint32_t nQ) {
+    uint32_t dim = 0; uint64_t totalN = 0;
+    float *all = NULL;
+    if (loadFvecs(fvecsPath, (uint64_t)nBase + nQ, &dim, &totalN, &all) != 0 || totalN < (uint64_t)(nBase + nQ)) {
+        fprintf(stderr, "[FAIL] Cannot load %u vectors from %s\n", nBase + nQ, fvecsPath);
+        free(all);
+        return 1;
+    }
+    float *rot = malloc((size_t)totalN * dim * sizeof(float));
+    int8_t *qStdBase = malloc((size_t)nBase * dim);
+    int8_t *qRotBase = malloc((size_t)nBase * dim);
+    int8_t *qStdQ = malloc((size_t)nQ * dim);
+    int8_t *qRotQ = malloc((size_t)nQ * dim);
+    if (!rot || !qStdBase || !qRotBase || !qStdQ || !qRotQ) {
+        free(all); free(rot); free(qStdBase); free(qRotBase); free(qStdQ); free(qRotQ);
+        return 1;
+    }
+
+    struct timespec ts0, ts1;
+    clock_gettime(CLOCK_MONOTONIC, &ts0);
+    for (uint64_t i = 0; i < totalN; i++) {
+        blockFwht(all + i * dim, rot + i * dim, dim);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &ts1);
+    double fwhtUsPerVec = ((double)(ts1.tv_sec - ts0.tv_sec) * 1e6 + (double)(ts1.tv_nsec - ts0.tv_nsec) * 1e-3) / (double)totalN;
+
+    float maxAbsStd = 0.0f, maxAbsRot = 0.0f;
+    for (uint64_t i = 0; i < (uint64_t)nBase * dim; i++) {
+        float a = fabsf(all[i]), b = fabsf(rot[i]);
+        if (a > maxAbsStd) maxAbsStd = a;
+        if (b > maxAbsRot) maxAbsRot = b;
+    }
+    float sStd = maxAbsStd > 0.0f ? (maxAbsStd / 7.0f) : 1.0f;
+    float sRot = maxAbsRot > 0.0f ? (maxAbsRot / 7.0f) : 1.0f;
+    for (uint64_t i = 0; i < nBase * dim; i++) {
+        long q1 = lroundf(all[i] / sStd); if (q1 < -7) q1 = -7; if (q1 > 7) q1 = 7;
+        long q2 = lroundf(rot[i] / sRot); if (q2 < -7) q2 = -7; if (q2 > 7) q2 = 7;
+        qStdBase[i] = (int8_t)q1; qRotBase[i] = (int8_t)q2;
+    }
+    for (uint64_t i = 0; i < nQ * dim; i++) {
+        const float *qs = all + (size_t)nBase * dim;
+        const float *qr = rot + (size_t)nBase * dim;
+        long q1 = lroundf(qs[i] / sStd); if (q1 < -7) q1 = -7; if (q1 > 7) q1 = 7;
+        long q2 = lroundf(qr[i] / sRot); if (q2 < -7) q2 = -7; if (q2 > 7) q2 = 7;
+        qStdQ[i] = (int8_t)q1; qRotQ[i] = (int8_t)q2;
+    }
+
+    uint32_t hitStd = 0, hitRot = 0;
+    for (uint32_t qi = 0; qi < nQ; qi++) {
+        const float *qf = all + (size_t)(nBase + qi) * dim;
+        const int8_t *q1 = qStdQ + (size_t)qi * dim;
+        const int8_t *q2 = qRotQ + (size_t)qi * dim;
+        uint32_t topF[10] = {0}, top1[10] = {0}, top2[10] = {0};
+        double bestF[10]; int32_t best1[10], best2[10];
+        for (int k = 0; k < 10; k++) { bestF[k] = -1e30; best1[k] = INT32_MIN; best2[k] = INT32_MIN; }
+        for (uint32_t bi = 0; bi < nBase; bi++) {
+            const float *bf = all + (size_t)bi * dim;
+            const int8_t *b1 = qStdBase + (size_t)bi * dim;
+            const int8_t *b2 = qRotBase + (size_t)bi * dim;
+            double df = 0.0; int32_t d1 = 0, d2 = 0;
+            for (uint32_t d = 0; d < dim; d++) {
+                df += (double)qf[d] * (double)bf[d];
+                d1 += (int32_t)q1[d] * (int32_t)b1[d];
+                d2 += (int32_t)q2[d] * (int32_t)b2[d];
+            }
+            for (int k = 0; k < 10; k++) {
+                if (df > bestF[k]) { for (int m = 9; m > k; m--) { bestF[m] = bestF[m-1]; topF[m] = topF[m-1]; } bestF[k] = df; topF[k] = bi; break; }
+            }
+            for (int k = 0; k < 10; k++) {
+                if (d1 > best1[k]) { for (int m = 9; m > k; m--) { best1[m] = best1[m-1]; top1[m] = top1[m-1]; } best1[k] = d1; top1[k] = bi; break; }
+            }
+            for (int k = 0; k < 10; k++) {
+                if (d2 > best2[k]) { for (int m = 9; m > k; m--) { best2[m] = best2[m-1]; top2[m] = top2[m-1]; } best2[k] = d2; top2[k] = bi; break; }
+            }
+        }
+        for (int a = 0; a < 10; a++) {
+            for (int b = 0; b < 10; b++) {
+                if (top1[a] == topF[b]) { hitStd++; break; }
+            }
+            for (int b = 0; b < 10; b++) {
+                if (top2[a] == topF[b]) { hitRot++; break; }
+            }
+        }
+    }
+    double recStd = (100.0 * hitStd) / (double)(nQ * 10u);
+    double recRot = (100.0 * hitRot) / (double)(nQ * 10u);
+    printf("[FWHT-AB] file=%s dim=%u base=%u q=%u | maxAbs=%.4f->%.4f | fwht=%.2fus/vec | StdINT4_Recall@10=%.1f%% | BlockFWHT_INT4_Recall@10=%.1f%% (delta=%+.1f%%)\n",
+           fvecsPath, dim, nBase, nQ, maxAbsStd, maxAbsRot, fwhtUsPerVec, recStd, recRot, recRot - recStd);
+    free(all); free(rot); free(qStdBase); free(qRotBase); free(qStdQ); free(qRotQ);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 3 && strcmp(argv[1], "--fwht-ab") == 0) {
+        return runFwhtAbCheck(argv[2], 1000u, 50u);
+    }
     const char *baseFvecs  = "/mnt/hd1/velaCorpora/sift_base.fvecs";
     const char *queryFvecs = "/mnt/hd1/velaCorpora/sift_query.fvecs";
     const char *gtIvecs    = "/mnt/hd1/velaCorpora/sift_gt.ivecs";

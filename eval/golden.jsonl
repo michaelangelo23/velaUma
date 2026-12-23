@@ -1,4 +1,4 @@
-{"id": "ident_01", "q": "velaRingReapBatch", "class": "IDENT", "relevant": ["include/velaRing.h", "src/io/velaRing.c"], "neg": false}
+{"id": "ident_01", "q": "velaRingReapBatch", "class": "IDENT", "relevant": ["include/velaRing.h", "src/arena/velaRing.c"], "neg": false}
 {"id": "ident_02", "q": "merkleVerifyAligned64", "class": "IDENT", "relevant": ["velaShaNi.h", "velaShaNi.c"], "neg": false}
 {"id": "ident_03", "q": "velaHybridFuseFiltered", "class": "IDENT", "relevant": ["include/velaLex.h", "src/index/velaLex.c"], "neg": false}
 {"id": "ident_04", "q": "DMA_BUF_IOCTL_SYNC", "class": "IDENT", "relevant": ["dmaArena.c", "gateG2DmaBuf.c"], "neg": false}
@@ -58,3 +58,12 @@
 {"id": "ood_02", "q": "fluffy unicorns baking sourdough croissants on Mars", "class": "OOD", "relevant": [], "neg": true}
 {"id": "ood_03", "q": "0xDEADBEEF_NO_SUCH_REGISTER_991", "class": "OOD", "relevant": [], "neg": true}
 {"id": "ood_04", "q": "kardashian skincare routine discount code", "class": "OOD", "relevant": [], "neg": true}
+{"id": "ood_05", "q": "sourdough_focaccia_yeast_hydration_ratio", "class": "OOD", "relevant": [], "neg": true}
+{"id": "nl_13", "q": "how does DOCA Flow steer ethernet packets", "class": "NL", "relevant": ["Getting-Started-with-NVIDIA-DOCA/notes.md"], "neg": false}
+{"id": "comp_01", "q": "zero-fan-curve", "class": "PART", "relevant": ["zeroCrossVerificationAudit.md", "zeroPostVelaUmaUtilizationResearch.md"], "neg": false}
+{"id": "comp_02", "q": "llama-server", "class": "PART", "relevant": ["linuxLLM/README.md", "2026-06-17_Qdreon.md", "src/embed/velaEmbed.c", "tools/velaQuery.c", "tools/velaPack.c"], "neg": false}
+{"id": "comp_03", "q": "zero-power-governor.service", "class": "PART", "relevant": ["testLex.c", "velaLex.c", "zeroCrossVerificationAudit.md"], "neg": false}
+{"id": "code_01", "q": "velaGraphBuildAndWrite", "class": "IDENT", "relevant": ["src/index/velaGraph.c", "include/velaGraph.h"], "neg": false}
+{"id": "code_02", "q": "parseStrictIsoDate", "class": "IDENT", "relevant": ["tools/velaQuery.c"], "neg": false}
+{"id": "flt_07", "q": "DOCA Flow newer:2026-12-20", "class": "FILTER", "relevant": ["Getting-Started-with-NVIDIA-DOCA/notes.md"], "neg": false}
+{"id": "flt_08", "q": "velaGraphBuildAndWrite newer:2026-12-20", "class": "FILTER", "relevant": ["src/index/velaGraph.c", "tools/velaPack.c"], "neg": false}

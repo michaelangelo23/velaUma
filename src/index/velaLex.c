@@ -65,6 +65,8 @@ struct VelaLexBuilder {
     uint32_t        postCap;
 
     uint64_t        sumFieldLen[VELA_NUM_FIELDS];
+    uint64_t       *fileMtimes;
+    uint32_t        nFiles;
     bool            failed;
 };
 
@@ -148,8 +150,8 @@ static int ensureHashCap(VelaLexBuilder *b) {
     return 0;
 }
 
-static int addTermHit(VelaLexBuilder *b, const char *tok, size_t len,
-                      uint32_t docId, uint8_t field, uint8_t termFlags) {
+static int addTermHitEx(VelaLexBuilder *b, const char *tok, size_t len,
+                        uint32_t docId, uint8_t field, uint8_t termFlags, bool countLen) {
     if (b->failed || !tok || len < 2u || len >= VELA_LEX_TERM_CAP || field >= VELA_NUM_FIELDS)
         return 0;
 
@@ -245,11 +247,16 @@ static int addTermHit(VelaLexBuilder *b, const char *tok, size_t len,
         tm->df++;
     }
 
-    if (b->docs[docId].fieldLen[field] < UINT16_MAX) {
+    if (countLen && b->docs[docId].fieldLen[field] < UINT16_MAX) {
         b->docs[docId].fieldLen[field]++;
         b->sumFieldLen[field]++;
     }
     return 0;
+}
+
+static int addTermHit(VelaLexBuilder *b, const char *tok, size_t len,
+                      uint32_t docId, uint8_t field, uint8_t termFlags) {
+    return addTermHitEx(b, tok, len, docId, field, termFlags, true);
 }
 
 static bool isIdentChar(unsigned char c) {
@@ -354,6 +361,61 @@ static void indexPathTokens(VelaLexBuilder *b, const char *path, uint32_t docId)
     }
 }
 
+static bool isCompoundSep(unsigned char c) {
+    return c == '-' || c == '.' || c == ':';
+}
+
+static bool isKnownCompoundExt(const char *ext, size_t extLen) {
+    static const char *const kExts[] = {
+        "c", "h", "cc", "cpp", "hpp", "py", "sh", "md", "rst", "tex", "txt",
+        "json", "yaml", "yml", "toml", "csv", "tsv", "pdf", "docx", "pptx",
+        "comp", "service", "timer", "socket", "conf", "bpf", "vlex", "vgraph",
+        "vbundle", "vmeta", "vshard", "vidx", "vdocs", "vprf"
+    };
+    for (size_t i = 0; i < sizeof(kExts) / sizeof(kExts[0]); i++) {
+        if (strlen(kExts[i]) == extLen && strncasecmp(ext, kExts[i], extLen) == 0) return true;
+    }
+    return false;
+}
+
+/* Shared compound validator: keeps zero-power-governor.service / scx-lavd, rejects 1.0f / 1e-3 / hdr.nFiles */
+static bool isValidCompoundSpan(const char *s, size_t len) {
+    if (!s || len < 4u || len >= VELA_LEX_TERM_CAP) return false;
+    bool hasHyphenOrColon = false, hasDot = false;
+    size_t alphaParts = 0, totalParts = 0;
+    size_t lastDotOff = 0;
+    size_t i = 0;
+    while (i < len) {
+        size_t ps = i;
+        bool pAlpha = false, pDigit = false;
+        while (i < len && isIdentChar((unsigned char)s[i])) {
+            if (isalpha((unsigned char)s[i])) pAlpha = true;
+            else if (isdigit((unsigned char)s[i])) pDigit = true;
+            i++;
+        }
+        if (i == ps) return false;
+        totalParts++;
+        if (pAlpha) alphaParts++;
+        /* Reject float/scientific suffixes like 1.0f or 1e-3 */
+        if (pDigit && pAlpha && (i - ps) <= 3u &&
+            (s[i - 1u] == 'f' || s[i - 1u] == 'F' || s[i - 1u] == 'e' || s[i - 1u] == 'E')) {
+            return false;
+        }
+        if (i < len) {
+            if (s[i] == '.') { hasDot = true; lastDotOff = i + 1u; }
+            else if (s[i] == '-' || s[i] == ':') hasHyphenOrColon = true;
+            else return false;
+            i++;
+        }
+    }
+    if (totalParts < 2u) return false;
+    if (hasDot && !hasHyphenOrColon) {
+        /* For pure dot-separated tokens, require a known file/unit extension (avoids hdr.nFiles / 2.4.0) */
+        return isKnownCompoundExt(s + lastDotOff, len - lastDotOff);
+    }
+    return alphaParts >= 2u;
+}
+
 static void indexTextTokens(VelaLexBuilder *b, const char *txt, size_t len,
                             uint32_t docId, uint64_t *outSimhash) {
     uint64_t sh = 0;
@@ -363,6 +425,23 @@ static void indexTextTokens(VelaLexBuilder *b, const char *txt, size_t len,
     while (i < len) {
         while (i < len && !isIdentChar((unsigned char)txt[i])) i++;
         if (i >= len) break;
+        size_t cs = i;
+        /* Check if a valid compound token starts here, while advancing i over its parts inside one pass */
+        size_t ce = i;
+        bool sawSep = false;
+        while (ce < len) {
+            if (isIdentChar((unsigned char)txt[ce])) ce++;
+            else if (isCompoundSep((unsigned char)txt[ce]) &&
+                     ce + 1u < len && isIdentChar((unsigned char)txt[ce + 1u])) {
+                sawSep = true;
+                ce++;
+            } else break;
+        }
+        if (sawSep && isValidCompoundSpan(txt + cs, ce - cs)) {
+            /* Exclude compound from fieldLen so BM25F avgFieldLen stays unaffected */
+            (void)addTermHitEx(b, txt + cs, ce - cs, docId, VELA_FIELD_SYM, VELA_EXACT_SYM, false);
+        }
+        /* Still index the first split token at cs..i and continue normal loop */
         size_t s = i;
         while (i < len && isIdentChar((unsigned char)txt[i])) i++;
         size_t tLen = i - s;
@@ -420,7 +499,22 @@ void velaLexBuilderDestroy(VelaLexBuilder *b) {
     free(b->terms);
     free(b->hashTab);
     free(b->postNodes);
+    free(b->fileMtimes);
     free(b);
+}
+
+int velaLexBuilderSetFileMtimes(VelaLexBuilder *b, const uint64_t *mtimes, uint32_t nFiles) {
+    if (!b || b->failed) return -1;
+    free(b->fileMtimes);
+    b->fileMtimes = NULL;
+    b->nFiles = 0;
+    if (!mtimes || nFiles == 0u) return 0;
+    if (nFiles > VELA_DOCS_MAX_FILES) { b->failed = true; return -1; }
+    b->fileMtimes = malloc((size_t)nFiles * sizeof(uint64_t));
+    if (!b->fileMtimes) { b->failed = true; return -1; }
+    memcpy(b->fileMtimes, mtimes, (size_t)nFiles * sizeof(uint64_t));
+    b->nFiles = nFiles;
+    return 0;
 }
 
 int velaLexBuilderAddChunk(VelaLexBuilder *b, const char *path,
@@ -524,19 +618,21 @@ static int computeVlexDigest(const VelaLexHdr *hdr,
                              const VelaLexPost *posts,
                              const char *strPool,
                              const uint8_t *bodyBlob,
+                             const uint64_t *fileMtimes,
                              uint8_t outDigest[VELA_HASH_BYTES]) {
     VelaLexHdr canon = *hdr;
     memset(canon.payloadHash, 0, sizeof(canon.payloadHash));
 
     Sha256Ctx ctx;
     sha256Init(&ctx, true);
-    sha256Update(&ctx, "VLEX_V2", 7u);
+    sha256Update(&ctx, "VLEX_V3", 7u);
     sha256Update(&ctx, &canon, sizeof(canon));
-    if (hdr->nChunks > 0u)      sha256Update(&ctx, docs, (size_t)hdr->nChunks * sizeof(VelaLexDoc));
-    if (hdr->nTerms > 0u)       sha256Update(&ctx, terms, (size_t)hdr->nTerms * sizeof(VelaLexTerm));
-    if (hdr->nPostings > 0u)    sha256Update(&ctx, posts, (size_t)hdr->nPostings * sizeof(VelaLexPost));
-    if (hdr->strBytes > 0u)     sha256Update(&ctx, strPool, (size_t)hdr->strBytes);
+    if (hdr->nChunks > 0u)       sha256Update(&ctx, docs, (size_t)hdr->nChunks * sizeof(VelaLexDoc));
+    if (hdr->nTerms > 0u)        sha256Update(&ctx, terms, (size_t)hdr->nTerms * sizeof(VelaLexTerm));
+    if (hdr->nPostings > 0u)     sha256Update(&ctx, posts, (size_t)hdr->nPostings * sizeof(VelaLexPost));
+    if (hdr->strBytes > 0u)      sha256Update(&ctx, strPool, (size_t)hdr->strBytes);
     if (hdr->bodyBlobBytes > 0u) sha256Update(&ctx, bodyBlob, (size_t)hdr->bodyBlobBytes);
+    if (hdr->nFiles > 0u)        sha256Update(&ctx, fileMtimes, (size_t)hdr->nFiles * sizeof(uint64_t));
     return sha256Final(&ctx, outDigest);
 }
 
@@ -563,7 +659,8 @@ int velaLexBuilderWrite(VelaLexBuilder *b, const char *lexPath,
         + (uint64_t)b->nTerms * sizeof(VelaLexTerm)
         + (uint64_t)b->nPostNodes * sizeof(VelaLexPost)
         + (uint64_t)b->strBytes
-        + (uint64_t)b->bodyBytes;
+        + (uint64_t)b->bodyBytes
+        + (uint64_t)b->nFiles * sizeof(uint64_t);
     if (totalFileBytes > (uint64_t)VELA_LEX_MAX_FILE_BYTES) return -1;
 
     VelaLexTerm *sortedTerms = NULL;
@@ -635,6 +732,7 @@ int velaLexBuilderWrite(VelaLexBuilder *b, const char *lexPath,
     hdr.nPostings     = b->nPostNodes;
     hdr.strBytes      = b->strBytes;
     hdr.bodyBlobBytes = b->bodyBytes;
+    hdr.nFiles        = b->nFiles;
     for (int f = 0; f < VELA_NUM_FIELDS; f++) {
         hdr.avgFieldLen[f] = (b->nDocs > 0u && b->sumFieldLen[f] > 0u)
             ? (float)((double)b->sumFieldLen[f] / (double)b->nDocs)
@@ -643,7 +741,7 @@ int velaLexBuilderWrite(VelaLexBuilder *b, const char *lexPath,
     memcpy(hdr.anchorHash, anchorHash, VELA_HASH_BYTES);
     memcpy(hdr.docsHash, docsHash, VELA_HASH_BYTES);
 
-    if (computeVlexDigest(&hdr, b->docs, sortedTerms, flatPosts, sortedStr, b->bodyBlob, hdr.payloadHash) != 0) {
+    if (computeVlexDigest(&hdr, b->docs, sortedTerms, flatPosts, sortedStr, b->bodyBlob, b->fileMtimes, hdr.payloadHash) != 0) {
         free(sortedTerms); free(flatPosts); free(sortedStr);
         return -1;
     }
@@ -667,6 +765,7 @@ int velaLexBuilderWrite(VelaLexBuilder *b, const char *lexPath,
     if (wrc == 0 && b->nPostNodes > 0u) wrc = writeAll(fd, flatPosts, (size_t)b->nPostNodes * sizeof(VelaLexPost));
     if (wrc == 0 && b->strBytes > 0u)   wrc = writeAll(fd, sortedStr, b->strBytes);
     if (wrc == 0 && b->bodyBytes > 0u)  wrc = writeAll(fd, b->bodyBlob, b->bodyBytes);
+    if (wrc == 0 && b->nFiles > 0u)     wrc = writeAll(fd, b->fileMtimes, (size_t)b->nFiles * sizeof(uint64_t));
     if (wrc == 0 && fsync(fd) != 0)     wrc = -1;
     close(fd);
 
@@ -701,6 +800,7 @@ int velaLexLoad(const char *lexPath,
                 const uint8_t expectedAnchorOpt[VELA_HASH_BYTES],
                 const uint8_t expectedDocsOpt[VELA_HASH_BYTES],
                 uint64_t expectedChunksOpt,
+                uint32_t expectedFilesOpt,
                 VelaLex *out) {
     if (!lexPath || !out) return -1;
     memset(out, 0, sizeof(*out));
@@ -742,6 +842,11 @@ int velaLexLoad(const char *lexPath,
         errno = EBADMSG;
         return -1;
     }
+    if (expectedFilesOpt > 0u && hdr.nFiles != expectedFilesOpt) {
+        close(fd);
+        errno = EBADMSG;
+        return -1;
+    }
     if (expectedAnchorOpt && !sha256Equal(hdr.anchorHash, expectedAnchorOpt)) {
         close(fd);
         errno = EBADMSG;
@@ -765,12 +870,14 @@ int velaLexLoad(const char *lexPath,
     uint64_t termsBytes   = (uint64_t)hdr.nTerms * sizeof(VelaLexTerm);
     if (hdr.nPostings > (uint64_t)VELA_LEX_MAX_FILE_BYTES / sizeof(VelaLexPost) ||
         hdr.strBytes > (uint64_t)UINT32_MAX ||
-        hdr.bodyBlobBytes > (uint64_t)UINT32_MAX) {
+        hdr.bodyBlobBytes > (uint64_t)UINT32_MAX ||
+        hdr.nFiles > VELA_DOCS_MAX_FILES) {
         close(fd);
         errno = EBADMSG;
         return -1;
     }
     uint64_t postsBytes = hdr.nPostings * sizeof(VelaLexPost);
+    uint64_t mtimeBytes = (uint64_t)hdr.nFiles * sizeof(uint64_t);
     uint64_t acc = 0;
     if (docsBytes > payloadAvail) { close(fd); errno = EBADMSG; return -1; }
     acc += docsBytes;
@@ -780,18 +887,21 @@ int velaLexLoad(const char *lexPath,
     acc += postsBytes;
     if (hdr.strBytes > payloadAvail - acc) { close(fd); errno = EBADMSG; return -1; }
     acc += hdr.strBytes;
-    if (hdr.bodyBlobBytes != payloadAvail - acc) { close(fd); errno = EBADMSG; return -1; }
+    if (hdr.bodyBlobBytes > payloadAvail - acc) { close(fd); errno = EBADMSG; return -1; }
+    acc += hdr.bodyBlobBytes;
+    if (mtimeBytes != payloadAvail - acc) { close(fd); errno = EBADMSG; return -1; }
 
-    out->hdr      = hdr;
-    out->docs     = hdr.nChunks       ? malloc((size_t)docsBytes)          : NULL;
-    out->terms    = hdr.nTerms        ? malloc((size_t)termsBytes)         : NULL;
-    out->posts    = hdr.nPostings     ? malloc((size_t)postsBytes)         : NULL;
-    out->strPool  = hdr.strBytes      ? malloc((size_t)hdr.strBytes)       : NULL;
-    out->bodyBlob = hdr.bodyBlobBytes ? malloc((size_t)hdr.bodyBlobBytes)  : NULL;
+    out->hdr        = hdr;
+    out->docs       = hdr.nChunks       ? malloc((size_t)docsBytes)          : NULL;
+    out->terms      = hdr.nTerms        ? malloc((size_t)termsBytes)         : NULL;
+    out->posts      = hdr.nPostings     ? malloc((size_t)postsBytes)         : NULL;
+    out->strPool    = hdr.strBytes      ? malloc((size_t)hdr.strBytes)       : NULL;
+    out->bodyBlob   = hdr.bodyBlobBytes ? malloc((size_t)hdr.bodyBlobBytes)  : NULL;
+    out->fileMtimes = hdr.nFiles        ? malloc((size_t)mtimeBytes)         : NULL;
 
     if ((hdr.nChunks && !out->docs) || (hdr.nTerms && !out->terms) ||
         (hdr.nPostings && !out->posts) || (hdr.strBytes && !out->strPool) ||
-        (hdr.bodyBlobBytes && !out->bodyBlob)) {
+        (hdr.bodyBlobBytes && !out->bodyBlob) || (hdr.nFiles && !out->fileMtimes)) {
         close(fd);
         velaLexDestroy(out);
         errno = ENOMEM;
@@ -802,7 +912,8 @@ int velaLexLoad(const char *lexPath,
         (termsBytes    && readAll(fd, out->terms, (size_t)termsBytes) != 0) ||
         (postsBytes    && readAll(fd, out->posts, (size_t)postsBytes) != 0) ||
         (hdr.strBytes  && readAll(fd, out->strPool, (size_t)hdr.strBytes) != 0) ||
-        (hdr.bodyBlobBytes && readAll(fd, out->bodyBlob, (size_t)hdr.bodyBlobBytes) != 0)) {
+        (hdr.bodyBlobBytes && readAll(fd, out->bodyBlob, (size_t)hdr.bodyBlobBytes) != 0) ||
+        (mtimeBytes    && readAll(fd, out->fileMtimes, (size_t)mtimeBytes) != 0)) {
         close(fd);
         velaLexDestroy(out);
         errno = EBADMSG;
@@ -811,7 +922,8 @@ int velaLexLoad(const char *lexPath,
     close(fd);
 
     uint8_t digest[VELA_HASH_BYTES];
-    if (computeVlexDigest(&hdr, out->docs, out->terms, out->posts, out->strPool, out->bodyBlob, digest) != 0 ||
+    if (computeVlexDigest(&hdr, out->docs, out->terms, out->posts, out->strPool,
+                          out->bodyBlob, out->fileMtimes, digest) != 0 ||
         !sha256Equal(digest, hdr.payloadHash)) {
         velaLexDestroy(out);
         errno = EBADMSG;
@@ -881,7 +993,13 @@ void velaLexDestroy(VelaLex *lex) {
     free(lex->posts);
     free(lex->strPool);
     free(lex->bodyBlob);
+    free(lex->fileMtimes);
     memset(lex, 0, sizeof(*lex));
+}
+
+uint64_t velaLexGetMtime(const VelaLex *lex, uint32_t fileIdx) {
+    if (!lex || !lex->fileMtimes || fileIdx >= lex->hdr.nFiles) return 0ULL;
+    return lex->fileMtimes[fileIdx];
 }
 
 int velaLexGetBody(const VelaLex *lex, uint32_t docId, char **outText, size_t *outLen) {
@@ -1140,6 +1258,38 @@ int velaLexSearchFiltered(const VelaLex *lex, const VelaDocs *docs,
     typedef struct { size_t s; size_t tl; } TrigramSrc;
     TrigramSrc triSrcs[VELA_LEX_MAX_QTERMS];
     uint32_t nTriSrcs = 0;
+
+    /* Emit up to 4 intact compound query tokens joined by '-', '.', ':' using shared validator */
+    if (out->qClass != VELA_Q_PHRASE) {
+        size_t ci = 0;
+        uint32_t nComp = 0;
+        while (ci < len && out->nQTerms < VELA_LEX_MAX_QTERMS && nComp < 4u) {
+            while (ci < len && !isIdentChar((unsigned char)query[ci])) ci++;
+            if (ci >= len) break;
+            size_t cs = ci;
+            bool sawSep = false;
+            while (ci < len) {
+                if (isIdentChar((unsigned char)query[ci])) ci++;
+                else if (isCompoundSep((unsigned char)query[ci]) &&
+                           ci + 1u < len && isIdentChar((unsigned char)query[ci + 1u])) {
+                    sawSep = true;
+                    ci++;
+                } else break;
+            }
+            size_t cLen = ci - cs;
+            if (sawSep && isValidCompoundSpan(query + cs, cLen)) {
+                addQueryTerm(out, query + cs, cLen);
+                nComp++;
+                if (nPrimaryExact < VELA_LEX_MAX_QTERMS) {
+                    for (size_t m = 0; m < cLen; m++) {
+                        primaryExact[nPrimaryExact][m] = (char)tolower((unsigned char)query[cs + m]);
+                    }
+                    primaryExact[nPrimaryExact][cLen] = '\0';
+                    nPrimaryExact++;
+                }
+            }
+        }
+    }
 
     size_t i = 0;
     while (i < len && out->nQTerms < VELA_LEX_MAX_QTERMS) {
@@ -1440,7 +1590,7 @@ int velaLexSearchFiltered(const VelaLex *lex, const VelaDocs *docs,
             if (docs && allHits[c].docId < docs->hdr.nChunks) {
                 (void)velaDocsGetChunk(docs, allHits[c].docId, NULL, &pStr, NULL, NULL, NULL);
             }
-            if (!velaLexMatchFilter(lex, allHits[c].docId, false,
+            if (!velaLexMatchFilter(lex, docs, allHits[c].docId, false,
                                     lex->docs[allHits[c].docId].kind, pStr, filterOpt)) {
                 continue;
             }
@@ -1491,6 +1641,7 @@ static int cmpFuseEntry(const void *a, const void *b) {
     if (diff < 0.0f) return 1;
     if (fa->h.bm25f > fb->h.bm25f) return -1;
     if (fa->h.bm25f < fb->h.bm25f) return 1;
+    if (fa->h.mtime != fb->h.mtime) return (fa->h.mtime > fb->h.mtime) ? -1 : 1;
     return (fa->h.origId < fb->h.origId) ? -1 : (fa->h.origId > fb->h.origId ? 1 : 0);
 }
 
@@ -1507,10 +1658,17 @@ static bool postHasDoc(const VelaLex *lex, const VelaLexTerm *tm, uint32_t docId
     return false;
 }
 
-bool velaLexMatchFilter(const VelaLex *lexOpt, uint64_t origId, bool isVis,
+bool velaLexMatchFilter(const VelaLex *lexOpt, const VelaDocs *docsOpt,
+                        uint64_t origId, bool isVis,
                         uint8_t kind, const char *path, const VelaLexFilter *flt) {
     if (!flt) return true;
     if (flt->kind >= 0 && kind != (uint8_t)flt->kind) return false;
+    if (flt->hasNewer) {
+        if (isVis || !lexOpt || !docsOpt || origId >= docsOpt->hdr.nChunks) return false;
+        uint32_t fidx = docsOpt->chunks[origId].fileIdx;
+        uint64_t mt = velaLexGetMtime(lexOpt, fidx);
+        if (mt == 0ULL || mt < flt->newerThan) return false;
+    }
     if (flt->ext[0]) {
         if (!path) return false;
         char extBuf[40];
@@ -1624,6 +1782,7 @@ uint32_t velaHybridFuseEx(const VelaLex *lexOpt,
             if (docs && oid < docs->hdr.nChunks) {
                 (void)velaDocsGetChunk(docs, oid, &e->h.fileIdx, &e->h.path,
                                        &e->h.startLine, &e->h.endLine, &e->h.snippet);
+                e->h.mtime = velaLexGetMtime(lexOpt, e->h.fileIdx);
             }
             if (lexOpt && oid < lexOpt->hdr.nChunks) {
                 e->h.kind = lexOpt->docs[oid].kind;
@@ -1651,6 +1810,7 @@ uint32_t velaHybridFuseEx(const VelaLex *lexOpt,
                 if (docs && oid < docs->hdr.nChunks) {
                     (void)velaDocsGetChunk(docs, oid, &e->h.fileIdx, &e->h.path,
                                            &e->h.startLine, &e->h.endLine, &e->h.snippet);
+                    e->h.mtime = velaLexGetMtime(lexOpt, e->h.fileIdx);
                 }
                 if (lexOpt && oid < lexOpt->hdr.nChunks) {
                     e->h.kind = lexOpt->docs[oid].kind;
@@ -1720,7 +1880,7 @@ uint32_t velaHybridFuseEx(const VelaLex *lexOpt,
 
     for (uint32_t i = 0; i < nEnt; i++) {
         const VelaFusedHit *cand = &entries[i].h;
-        if (filterOpt && !velaLexMatchFilter(lexOpt, cand->origId, cand->isVis, cand->kind, cand->path, filterOpt)) {
+        if (filterOpt && !velaLexMatchFilter(lexOpt, docs, cand->origId, cand->isVis, cand->kind, cand->path, filterOpt)) {
             continue;
         }
         if (grouped && cand->path) {

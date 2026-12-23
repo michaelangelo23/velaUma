@@ -1,4 +1,5 @@
 #include "velaDocs.h"
+#include "velaGraph.h"
 #include "velaLex.h"
 #include "velaShaNi.h"
 
@@ -40,7 +41,7 @@ int main(void) {
     const char *t3 = "U7 74LS245 octal bus transceiver\n";
     const char *t4 = "What is Linux memory pinning? Not adjacent: alpha ... beta. Actual: alpha beta\n";
     const char *t5 = "Separated alpha word \xe2\x80\x94 and beta word with esc \x1b[31mRED\x1b[0m\x9b" "C1\n";
-    const char *t6 = "daemon on-demand duration zero-power-governor.service fan curve\n";
+    const char *t6 = "#include \"ring.c\"\ndaemon on-demand duration zero-power-governor.service fan curve 1.0f 1e-3 hdr.field\n";
     char noisy[64] = "alpha word filler beta word";
 
     const char *paths[7] = {
@@ -71,7 +72,11 @@ int main(void) {
     uint8_t docsHash[VELA_HASH_BYTES];
     CHECK(velaDocsBuilderWrite(&db, docsPath, docsHash) == 0);
     uint32_t totalChunks = db.nChunks;
+    uint32_t totalFiles = db.nFiles;
     velaDocsBuilderDestroy(&db);
+
+    uint64_t mtimes[5] = { 1700000000ULL, 1730000000ULL, 1750000000ULL, 1760000000ULL, 1797000000ULL };
+    CHECK(velaLexBuilderSetFileMtimes(lb, mtimes, totalFiles) == 0);
 
     uint8_t anchorHash[VELA_HASH_BYTES];
     for (size_t i = 0; i < VELA_HASH_BYTES; i++) anchorHash[i] = (uint8_t)(i + 17u);
@@ -82,7 +87,7 @@ int main(void) {
     VelaDocs docs;
     CHECK(velaDocsLoad(docsPath, docsHash, &docs) == 0);
     VelaLex lex;
-    CHECK(velaLexLoad(lexPath, anchorHash, docsHash, totalChunks, &lex) == 0);
+    CHECK(velaLexLoad(lexPath, anchorHash, docsHash, totalChunks, totalFiles, &lex) == 0);
 
     /* 1. Query classification checks */
     CHECK(velaLexClassifyQuery("What is Linux") == VELA_Q_NL);
@@ -173,10 +178,60 @@ int main(void) {
     CHECK(velaLexSearch(&lex, &docs, "0x530 missingTerm", 10, &rMix) == 0);
     CHECK(rMix.nExact == 0u && rMix.missedExact == true);
 
-    /* 9c. Body mention of PATH-like "zero-power-governor.service" gets exact match (not missedExact) */
+    /* 9c. Body mention of PATH-like "zero-power-governor.service" gets exact match via SYM compound + body */
     VelaLexSearchRes rSvc;
     CHECK(velaLexSearch(&lex, &docs, "zero-power-governor.service", 10, &rSvc) == 0);
     CHECK(rSvc.qClass == VELA_Q_PATH && rSvc.nExact >= 1 && rSvc.hits[0].docId == 6);
+    CHECK(rSvc.hits[0].fieldScore[VELA_FIELD_SYM] > 0.0f); /* Indexed directly as compound SYM */
+
+    /* Compound rejections: 1.0f, 1e-3, hdr.field must NOT be indexed in SYM */
+    VelaLexSearchRes rJunk;
+    CHECK(velaLexSearch(&lex, &docs, "hdr.field", 10, &rJunk) == 0);
+    CHECK(rJunk.nHits >= 1u && rJunk.hits[0].fieldScore[VELA_FIELD_SYM] == 0.0f);
+    VelaLexSearchRes rFloat;
+    CHECK(velaLexSearch(&lex, &docs, "1.0f", 10, &rFloat) == 0);
+    CHECK(rFloat.nQTerms == 1u && strcmp(rFloat.qTerms[0], "0f") == 0); /* "1.0f" rejected as compound */
+
+    CHECK(velaLexGetMtime(&lex, f4) == 1797000000ULL);
+    VelaLexFilter fltNew = { .kind = -1, .hasNewer = true, .newerThan = 1790000000ULL };
+    VelaLexSearchRes rNew;
+    CHECK(velaLexSearchFiltered(&lex, &docs, "fan", 10, &fltNew, &rNew) == 0);
+    CHECK(rNew.nHits == 1u && rNew.hits[0].docId == 6u);
+    VelaLexFilter fltOldOnly = { .kind = -1, .hasNewer = true, .newerThan = 1800000000ULL };
+    CHECK(velaLexSearchFiltered(&lex, &docs, "fan", 10, &fltOldOnly, &rNew) == 0);
+    CHECK(rNew.nHits == 0u);
+
+    /* 9f. .vgraph cross-file link build, load, query, edge verification, and tamper rejection */
+    const char *graphPath = "/tmp/vela_test_lex.vgraph";
+    unlink(graphPath);
+    CHECK(velaGraphBuildAndWrite(&docs, &lex, graphPath, anchorHash, docsHash) == 0);
+    VelaGraph vg;
+    CHECK(velaGraphLoad(graphPath, anchorHash, docsHash, lex.hdr.payloadHash, totalFiles, &vg) == 0);
+    VelaGraphEdge gEdges[8];
+    uint32_t totF4 = 0;
+    uint32_t nge = velaGraphGetNeighbors(&vg, f4, gEdges, 8, &totF4);
+    bool foundIncRing = false;
+    for (uint32_t gi = 0; gi < nge; gi++) {
+        if (gEdges[gi].dstFileIdx == f0 && gEdges[gi].kind == VELA_EDGE_INCLUDE) {
+            foundIncRing = true;
+            CHECK(strcmp(gEdges[gi].evidence, "ring.c") == 0);
+        }
+    }
+    CHECK(foundIncRing);
+    FILE *gfp = fopen(graphPath, "r+b");
+    CHECK(gfp != NULL);
+    uint8_t gb = 0;
+    CHECK(fseek(gfp, -1, SEEK_END) == 0);
+    int glb = fgetc(gfp);
+    CHECK(glb != EOF);
+    gb = (uint8_t)(glb ^ 0x42);
+    CHECK(fseek(gfp, -1, SEEK_END) == 0);
+    CHECK(fwrite(&gb, 1, 1, gfp) == 1);
+    fclose(gfp);
+    VelaGraph badVg;
+    CHECK(velaGraphLoad(graphPath, anchorHash, docsHash, lex.hdr.payloadHash, totalFiles, &badVg) != 0);
+    velaGraphDestroy(&vg);
+    unlink(graphPath);
 
     /* 9d. Stopwords pruned + tight boundary highlighting (no daem[[on]]) */
     VelaLexSearchRes rSw;
@@ -227,11 +282,13 @@ int main(void) {
     uint8_t dupDocsHash[VELA_HASH_BYTES];
     CHECK(velaDocsBuilderWrite(&dbDup, dupDocsP, dupDocsHash) == 0);
     velaDocsBuilderDestroy(&dbDup);
+    uint64_t dm[2] = { 1750000000ULL, 1790000000ULL };
+    CHECK(velaLexBuilderSetFileMtimes(lbDup, dm, 2) == 0);
     CHECK(velaLexBuilderWrite(lbDup, dupLexP, anchorHash, dupDocsHash) == 0);
     velaLexBuilderDestroy(lbDup);
     VelaDocs dDup; VelaLex lDup;
     CHECK(velaDocsLoad(dupDocsP, dupDocsHash, &dDup) == 0);
-    CHECK(velaLexLoad(dupLexP, anchorHash, dupDocsHash, 2, &lDup) == 0);
+    CHECK(velaLexLoad(dupLexP, anchorHash, dupDocsHash, 2, 2, &lDup) == 0);
     VelaLexSearchRes rDup;
     CHECK(velaLexSearch(&lDup, &dDup, "scxVela", 10, &rDup) == 0);
     VelaFuseStats dupSt = {0};
@@ -248,7 +305,7 @@ int main(void) {
     memcpy(badAnchor, anchorHash, VELA_HASH_BYTES);
     badAnchor[0] ^= 0x5Au;
     VelaLex badLex;
-    CHECK(velaLexLoad(lexPath, badAnchor, docsHash, totalChunks, &badLex) != 0);
+    CHECK(velaLexLoad(lexPath, badAnchor, docsHash, totalChunks, totalFiles, &badLex) != 0);
 
     FILE *fp = fopen(lexPath, "r+b");
     CHECK(fp != NULL);
@@ -260,7 +317,7 @@ int main(void) {
     CHECK(fseek(fp, 40, SEEK_SET) == 0);
     CHECK(fwrite(&fakeAvg, sizeof(float), 1, fp) == 1);
     fclose(fp);
-    CHECK(velaLexLoad(lexPath, anchorHash, docsHash, totalChunks, &badLex) != 0);
+    CHECK(velaLexLoad(lexPath, anchorHash, docsHash, totalChunks, totalFiles, &badLex) != 0);
 
     /* Restore avgFieldLen[0], flip last byte of compressed bodyBlob -> must fail payload SHA-256 */
     fp = fopen(lexPath, "r+b");
@@ -274,7 +331,7 @@ int main(void) {
     CHECK(fseek(fp, -1, SEEK_END) == 0);
     CHECK(fwrite(&flipped, 1, 1, fp) == 1);
     fclose(fp);
-    CHECK(velaLexLoad(lexPath, anchorHash, docsHash, totalChunks, &badLex) != 0);
+    CHECK(velaLexLoad(lexPath, anchorHash, docsHash, totalChunks, totalFiles, &badLex) != 0);
 
     velaLexDestroy(&lex);
     velaDocsDestroy(&docs);

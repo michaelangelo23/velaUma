@@ -10,6 +10,7 @@
 #include "velaFormat.h"
 #include "velaIndex.h"
 #include "velaLex.h"
+#include "velaGraph.h"
 #include "velaPipe.h"
 #include "velaRing.h"
 #include "velaTopK.h"
@@ -90,6 +91,7 @@ typedef struct {
     const char *filterExt;
     const char *filterPath;
     const char *filterKind;
+    const char *filterNewer;
 } Options;
 
 typedef struct {
@@ -144,6 +146,10 @@ typedef struct {
     VelaDocs        docs;
     VelaLex         lex;
     bool            hasLex;
+    VelaGraph       graph;
+    bool            hasGraph;
+    bool            graphTried;
+    char            graphPath[PATH_MAX];
     VelaMeta        visMeta;
     VelaIndex       visIdx;
     VelaDocs        visDocs;
@@ -245,7 +251,7 @@ static void usage(void) {
         "         [--top K] [--nprobe P] [--figures N] [--rrf|--fuse] [--rrf-k K]\n"
         "         [--visual-center auto|on|off] [--no-visual] [--report-clamp]\n"
         "         [--chunks] [--full-scan] [--hybrid|--dense-only] [--explain] [--json] [--plain]\n"
-        "         [--ext EXT] [--path SUB] [--kind src|md|pdf|csv|doc|img]\n"
+        "         [--ext EXT] [--path SUB] [--kind src|md|pdf|csv|doc|img] [--newer YYYY-MM-DD]\n"
         "         [--compact] [--verbose] [--proof OUT.vprf]\n"
         "  (omitting --text and --fvec-file enters conversational prompt mode)\n");
 }
@@ -408,6 +414,9 @@ static int parseOptions(int argc, char **argv, Options *o) {
             } else if (strcmp(arg, "--kind") == 0) {
                 if (!*value) return -1;
                 o->filterKind = value;
+            } else if (strcmp(arg, "--newer") == 0) {
+                if (!*value) return -1;
+                o->filterNewer = value;
             } else {
                 return -1;
             }
@@ -881,6 +890,30 @@ static void previewHitSource(const QuerySession *qs, uint32_t index) {
     previewSingleHit(qs, &qs->docs, &qs->last.hits[index - 1u]);
 }
 
+static bool parseStrictIsoDate(const char *s, size_t len, uint64_t *outEpoch) {
+    if (!s || len != 10u || s[4] != '-' || s[7] != '-') return false;
+    for (size_t i = 0; i < 10u; i++) {
+        if (i == 4u || i == 7u) continue;
+        if (!isdigit((unsigned char)s[i])) return false;
+    }
+    int yr = (s[0]-'0')*1000 + (s[1]-'0')*100 + (s[2]-'0')*10 + (s[3]-'0');
+    int mo = (s[5]-'0')*10 + (s[6]-'0');
+    int dy = (s[8]-'0')*10 + (s[9]-'0');
+    if (yr < 1970 || yr > 2100 || mo < 1 || mo > 12 || dy < 1) return false;
+    static const int kDim[12] = { 31,28,31,30,31,30,31,31,30,31,30,31 };
+    int maxD = kDim[mo - 1];
+    if (mo == 2 && ((yr % 4 == 0 && yr % 100 != 0) || (yr % 400 == 0))) maxD = 29;
+    if (dy > maxD) return false;
+    struct tm tmv = {0};
+    tmv.tm_year = yr - 1900;
+    tmv.tm_mon  = mo - 1;
+    tmv.tm_mday = dy;
+    time_t ep = timegm(&tmv);
+    if (ep < 0) return false;
+    *outEpoch = (uint64_t)ep;
+    return true;
+}
+
 static int8_t parseKindToken(const char *s) {
     if (!s || !*s) return -1;
     if (strcasecmp(s, "src") == 0 || strcasecmp(s, "code") == 0 || strcasecmp(s, "text") == 0)
@@ -899,18 +932,25 @@ static int8_t parseKindToken(const char *s) {
 }
 
 static bool filterActive(const VelaLexFilter *flt) {
-    return flt && (flt->ext[0] != '\0' || flt->pathSub[0] != '\0' || flt->kind >= 0 || flt->nNeg > 0u);
+    return flt && (flt->ext[0] != '\0' || flt->pathSub[0] != '\0' || flt->kind >= 0 || flt->hasNewer || flt->nNeg > 0u);
 }
 
-static void parseQueryFilters(const char *rawQuery, const Options *opt,
+static bool parseQueryFilters(const char *rawQuery, const Options *opt,
                               VelaLexFilter *outFlt, char *cleanQuery, size_t cleanCap) {
     memset(outFlt, 0, sizeof(*outFlt));
     outFlt->kind = -1;
     if (opt->filterExt)  snprintf(outFlt->ext, sizeof(outFlt->ext), "%s", opt->filterExt);
     if (opt->filterPath) snprintf(outFlt->pathSub, sizeof(outFlt->pathSub), "%s", opt->filterPath);
     if (opt->filterKind) outFlt->kind = parseKindToken(opt->filterKind);
+    if (opt->filterNewer) {
+        if (!parseStrictIsoDate(opt->filterNewer, strlen(opt->filterNewer), &outFlt->newerThan)) {
+            fprintf(stderr, "[FAIL] Invalid --newer date (expected YYYY-MM-DD): %s\n", opt->filterNewer);
+            return false;
+        }
+        outFlt->hasNewer = true;
+    }
 
-    if (!rawQuery) { cleanQuery[0] = '\0'; return; }
+    if (!rawQuery) { cleanQuery[0] = '\0'; return true; }
     size_t pos = 0;
     cleanQuery[0] = '\0';
     size_t i = 0, len = strlen(rawQuery);
@@ -958,6 +998,13 @@ static void parseQueryFilters(const char *rawQuery, const Options *opt,
                     int8_t kv = parseKindToken(kb);
                     if (kv >= 0) { outFlt->kind = kv; consumed = true; }
                 }
+            } else if (tl >= 6u && strncasecmp(rawQuery + s, "newer:", 6u) == 0) {
+                if (!parseStrictIsoDate(rawQuery + s + 6u, tl - 6u, &outFlt->newerThan)) {
+                    fprintf(stderr, "[FAIL] Invalid newer:YYYY-MM-DD date token\n");
+                    return false;
+                }
+                outFlt->hasNewer = true;
+                consumed = true;
             } else if (rawQuery[s] == '-' && tl >= 3u && outFlt->nNeg < 8u) {
                 size_t vl = tl - 1u;
                 if (vl < VELA_LEX_TERM_CAP) {
@@ -981,6 +1028,7 @@ static void parseQueryFilters(const char *rawQuery, const Options *opt,
     if (cleanQuery[0] == '\0') {
         snprintf(cleanQuery, cleanCap, "%s", rawQuery);
     }
+    return true;
 }
 
 static void printBodySanitized(const char *s, size_t len, bool preserveNewlines) {
@@ -1655,18 +1703,72 @@ static void printHybridJson(const QuerySession *qs, double embedMs) {
         printf("{\"rank\":%u,\"orig_id\":%llu,\"path\":", i + 1u, (unsigned long long)h->origId);
         printJsonEscaped(h->path);
         printf(",\"kind\":\"%s\",\"start_line\":%u,\"end_line\":%u,"
-               "\"exact\":%s,\"exact_mask\":%u,\"more_in_file\":%u,\"near_dups\":%u,"
-               "\"scores\":{\"rrf\":%.5f,\"bm25f\":%.3f,\"dense_score\":%d,\"vis_cos\":%.4f,"
+               "\"exact\":%s,\"exact_mask\":%u,\"more_in_file\":%u,\"near_dups\":%u,",
+               velaLexKindTag(h->kind), h->startLine, h->endLine,
+               h->isExact ? "true" : "false", (unsigned)h->exactMask, h->moreInFile, h->nDups);
+        if (h->mtime > 0ULL) printf("\"mtime\":%llu,", (unsigned long long)h->mtime);
+        else fputs("\"mtime\":null,", stdout);
+        printf("\"scores\":{\"rrf\":%.5f,\"bm25f\":%.3f,\"dense_score\":%d,\"vis_cos\":%.4f,"
                "\"dense_rank\":%u,\"lex_rank\":%u,\"vis_rank\":%u},"
                "\"window\":",
-               velaLexKindTag(h->kind), h->startLine, h->endLine,
-               h->isExact ? "true" : "false", (unsigned)h->exactMask, h->moreInFile, h->nDups,
                (double)h->rrfScore, (double)h->bm25f, h->denseScore, (double)h->cosEst,
                h->denseRank, h->lexRank, h->visRank);
         printJsonEscaped(win);
         putchar('}');
     }
     printf("]}\n");
+}
+
+static void ensureGraphLoaded(QuerySession *qs) {
+    if (qs->graphTried || !qs->hasLex || !qs->hasDocs || !qs->graphPath[0]) return;
+    qs->graphTried = true;
+    if (velaGraphLoad(qs->graphPath, qs->meta.hdr.anchorHash, qs->meta.hdr.docsHash,
+                      qs->lex.hdr.payloadHash, qs->docs.hdr.nFiles, &qs->graph) == 0) {
+        qs->hasGraph = true;
+    } else if (errno != ENOENT) {
+        fprintf(stderr, "[WARNING] .vgraph sidecar ignored (corrupt or stale): %s\n", qs->graphPath);
+    }
+}
+
+static void showRelatedFiles(QuerySession *qs, uint32_t idx) {
+    ensureGraphLoaded(qs);
+    if (!qs->hasGraph || !qs->hasDocs) {
+        printf("Cross-file graph (.vgraph) is unavailable for this index.\n");
+        return;
+    }
+    uint32_t fidx = UINT32_MAX;
+    const char *srcPath = NULL;
+    if (useHybridMode(qs) && qs->nFusedHits > 0u) {
+        if (!idx || idx > qs->nFusedHits) { printf("Usage: /related N (1..%u)\n", qs->nFusedHits); return; }
+        fidx = qs->fusedHits[idx - 1u].fileIdx;
+        srcPath = qs->fusedHits[idx - 1u].path;
+    } else if (qs->last.tk.items && qs->last.nHits > 0u) {
+        if (!idx || idx > qs->last.nHits) { printf("Usage: /related N (1..%u)\n", qs->last.nHits); return; }
+        fidx = qs->last.hits[idx - 1u].fileIdx;
+        srcPath = qs->last.hits[idx - 1u].path;
+    } else {
+        printf("Run a query first before /related N.\n");
+        return;
+    }
+    VelaGraphEdge edges[16];
+    uint32_t totalN = 0;
+    uint32_t n = velaGraphGetNeighbors(&qs->graph, fidx, edges, 16u, &totalN);
+    printf("[RELATED #%u] ", idx);
+    printSanitized(srcPath ? srcPath : "(no-path)");
+    if (totalN > n) printf(" (showing %u/%u links)\n", n, totalN);
+    else printf(" (%u links)\n", totalN);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t df = edges[i].dstFileIdx;
+        const char *dp = (df < qs->docs.hdr.nFiles) ? (qs->docs.strPool + qs->docs.filePathOff[df]) : "(unknown)";
+        printf("  [%s w=%u", velaGraphEdgeTag(edges[i].kind), (unsigned)edges[i].weight);
+        if (edges[i].evidence[0]) {
+            printf(" ");
+            printSanitized(edges[i].evidence);
+        }
+        printf("] ");
+        printSanitized(dp);
+        putchar('\n');
+    }
 }
 
 static void explainHit(const QuerySession *qs, uint32_t idx) {
@@ -1699,6 +1801,15 @@ static void explainHit(const QuerySession *qs, uint32_t idx) {
            (double)h->fieldScore[VELA_FIELD_SYM],
            (double)h->fieldScore[VELA_FIELD_BASE],
            (double)h->fieldScore[VELA_FIELD_DIR]);
+    if (h->mtime > 0ULL) {
+        time_t mt = (time_t)h->mtime;
+        struct tm tmb;
+        if (gmtime_r(&mt, &tmb)) {
+            printf("  mtime=%04d-%02d-%02d (%llu)\n",
+                   tmb.tm_year + 1900, tmb.tm_mon + 1, tmb.tm_mday,
+                   (unsigned long long)h->mtime);
+        }
+    }
     if (h->moreInFile > 0u || h->nDups > 0u) {
         printf("  grouped: +%u more chunks in file, +%u near-duplicate copies collapsed\n",
                h->moreInFile, h->nDups);
@@ -2512,6 +2623,7 @@ static void printReplHelp(void) {
            "  /next | /prev    step forward/backward through NVMe cached chunks in file\n"
            "  /source N        read raw source file from disk for result #N\n"
            "  /why N           show exact/BM25F/dense/visual score breakdown for #N\n"
+           "  /related N       show cross-linked files (.vgraph) for result #N\n"
            "  /hybrid          toggle hybrid BM25F+Dense mode (default ON)\n"
            "  /open FN         verify & display figure #N from Figures section\n"
            "  /proof [FILE]    verify last text (+ visual) result offline (no GPU)\n"
@@ -2841,6 +2953,15 @@ static int processCommand(QuerySession *qs, char *cmd) {
     } else if (strcmp(cmd, "/hybrid") == 0) {
         qs->opt.denseOnly = !qs->opt.denseOnly;
         printf("Hybrid BM25F+Dense: %s\n", qs->opt.denseOnly ? "OFF (dense-only)" : "ON");
+    } else if (commandArg(cmd, "/related", &arg) || strcmp(cmd, "/related") == 0) {
+        uint32_t maxR = (useHybridMode(qs) && qs->nFusedHits > 0u) ? qs->nFusedHits : qs->last.nHits;
+        if (arg && parseU64Strict(arg, &value) == 0 && value >= 1 && value <= VELA_MAX_TOPK) {
+            showRelatedFiles(qs, (uint32_t)value);
+        } else if (maxR > 0u) {
+            printf("Usage: /related N (1..%u)\n", maxR);
+        } else {
+            printf("Usage: /related N (run a query first)\n");
+        }
     } else if (commandArg(cmd, "/why", &arg) || strcmp(cmd, "/why") == 0) {
         if (arg && parseU64Strict(arg, &value) == 0 && value >= 1) {
             explainHit(qs, (uint32_t)value);
@@ -2971,7 +3092,7 @@ static int runInteractiveRepl(QuerySession *qs, bool startupCancelled) {
         float vec[VELA_MAX_DIM];
 
         char cleanCmd[4096];
-        parseQueryFilters(cmd, &qs->opt, &qs->activeFilter, cleanCmd, sizeof(cleanCmd));
+        if (!parseQueryFilters(cmd, &qs->opt, &qs->activeFilter, cleanCmd, sizeof(cleanCmd))) continue;
         uint64_t hddBytes0 = readHddReadBytes();
         uint64_t t0 = nowMonoNs();
         int erc = embedText(qs, cleanCmd, vec);
@@ -3133,7 +3254,7 @@ static int loadIndex(QuerySession *qs) {
                 return -1;
             }
             if (velaLexLoad(lexPath, qs->meta.hdr.anchorHash, qs->meta.hdr.docsHash,
-                            qs->meta.hdr.nVecs, &qs->lex) == 0) {
+                            qs->meta.hdr.nVecs, qs->docs.hdr.nFiles, &qs->lex) == 0) {
                 qs->hasLex = true;
             } else if (errno != ENOENT) {
                 fprintf(stderr, "[FAIL] Corrupt or mismatched .vlex sidecar %s\n", lexPath);
@@ -3145,6 +3266,7 @@ static int loadIndex(QuerySession *qs) {
                 return -1;
             }
         }
+        if (snprintf(qs->graphPath, sizeof(qs->graphPath), "%s.vgraph", textPfx) >= (int)sizeof(qs->graphPath)) qs->graphPath[0] = '\0';
 
         if ((qs->bundle.flags & (uint32_t)VELA_BUNDLE_HAS_VIS) != 0u &&
             !qs->opt.noVisual) {
@@ -3191,7 +3313,7 @@ static int loadIndex(QuerySession *qs) {
                 return -1;
             }
             if (velaLexLoad(lexPath, qs->meta.hdr.anchorHash, qs->meta.hdr.docsHash,
-                            qs->meta.hdr.nVecs, &qs->lex) == 0) {
+                            qs->meta.hdr.nVecs, qs->docs.hdr.nFiles, &qs->lex) == 0) {
                 qs->hasLex = true;
             } else if (errno != ENOENT) {
                 fprintf(stderr, "[FAIL] Corrupt or mismatched .vlex sidecar %s\n", lexPath);
@@ -3201,6 +3323,7 @@ static int loadIndex(QuerySession *qs) {
                 return -1;
             }
         }
+        if (snprintf(qs->graphPath, sizeof(qs->graphPath), "%s.vgraph", qs->opt.prefix) >= (int)sizeof(qs->graphPath)) qs->graphPath[0] = '\0';
     }
 
     /* Defer initRoot() until /open or /source needs raw HDD access (zero-wake startup). */
@@ -3258,6 +3381,7 @@ static void destroySession(QuerySession *qs) {
     velaDocsDestroy(&qs->visDocs);
     velaIndexDestroy(&qs->visIdx);
     velaMetaDestroy(&qs->visMeta);
+    velaGraphDestroy(&qs->graph);
     velaLexDestroy(&qs->lex);
     velaDocsDestroy(&qs->docs);
     velaIndexDestroy(&qs->idx);
@@ -3322,10 +3446,10 @@ int main(int argc, char **argv) {
     char cleanText[4096];
     const char *queryForRun = qs.opt.text;
     if (qs.opt.text) {
-        parseQueryFilters(qs.opt.text, &qs.opt, &qs.activeFilter, cleanText, sizeof(cleanText));
+        if (!parseQueryFilters(qs.opt.text, &qs.opt, &qs.activeFilter, cleanText, sizeof(cleanText))) goto cleanup;
         queryForRun = cleanText;
     } else {
-        parseQueryFilters(NULL, &qs.opt, &qs.activeFilter, cleanText, sizeof(cleanText));
+        if (!parseQueryFilters(NULL, &qs.opt, &qs.activeFilter, cleanText, sizeof(cleanText))) goto cleanup;
     }
     uint64_t hddBytes0 = readHddReadBytes();
     uint64_t t0 = nowMonoNs();

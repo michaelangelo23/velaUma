@@ -5,7 +5,7 @@ with Vulkan and Linux 6.14. I wanted a way to search my code, notes, PDFs, and
 figures offline without cloud APIs or copying everything back and forth over the
 same shared memory.
 
-`v2.3.2` is the current version. Queries run completely off the NVMe with zero
+`v2.4.0` is the current version. Queries run completely off the NVMe with zero
 HDD wakeups (`0 B` read from `/dev/sd*`).
 
 ## How it works
@@ -17,30 +17,36 @@ commitments (`anchorHash` and `bundleHash`), and dense queries can output `.vprf
 proofs that verify offline without a GPU.
 
 Alongside the dense `nomic-embed-text-v1.5` and `nomic-embed-vision-v1.5-int8`
-indexes, `velaPack` builds a checksummed `.vlex` sidecar (pinned to `anchorHash`
-and `docsHash`) storing `zlib`-compressed chunk bodies, `simhash64` signatures,
-and a 4-field BM25F inverted index. `velaQuery` pins exact identifiers, hex
-constants (`0x530`), part numbers (`74LS138`), file paths, and quoted phrases
-above semantic 3-way RRF hits, collapses near-duplicate files via `simhash64`,
-groups hits by file, flags weak out-of-domain queries (`[LOW CONFIDENCE]`), and
-serves `/open N`, `/next`, `/prev`, and `/why N` from NVMe cache without
-spinning up `/mnt/hd1` or `/mnt/hd2`. Incremental reindexing runs manually via
-`vela reindex` (and during `zero`'s nightly `04:00` backup window). There is
-also an optional `sched_ext` scheduler (`scxVela`) to keep background reads from
-starving the iGPU.
+indexes, `velaPack` builds a checksummed `.vlex` v3 sidecar (pinned to
+`anchorHash`, `docsHash`, and `nFiles`) storing `zlib`-compressed chunk bodies,
+`simhash64` signatures, per-file `mtime` timestamps, and a 4-field BM25F
+inverted index with compound tokens (`zero-fan-curve`, `zero-power-governor.service`),
+plus a static `.vgraph` v2 cross-file link sidecar (`#include`, markdown links,
+part/hex refs). Source files (`.c`/`.h`/`.py`/`.sh`/`.comp`/`.ts`) use
+structural boundary chunking. `velaQuery` pins exact identifiers, compound
+tokens, hex constants (`0x530`), part numbers (`74LS138`), file paths, and
+quoted phrases above semantic 3-way RRF hits, breaks ties by file `mtime`,
+collapses near-duplicate files via `simhash64`, groups hits by file, flags weak
+out-of-domain queries (`[LOW CONFIDENCE]`), and serves `/open N`, `/next`,
+`/prev`, `/why N`, and `/related N` from NVMe cache without spinning up
+`/mnt/hd1` or `/mnt/hd2`. Incremental reindexing runs manually via `vela reindex`
+(and during `zero`'s nightly `04:00` backup window), with an optional
+`.vmanifest` export/import bridge (`tools/velaColabBridge.py`) for bulk GPU
+re-embeds. There is also an optional `sched_ext` scheduler (`scxVela`) to keep
+background reads from starving the iGPU.
 
 ## CLI & JSON Flags (for scripting and AI agents)
 
 - `vela --text "query" --json --top N`: structured output with `query_class`,
   `missed_exact`, `low_confidence`, `relaxed`, `near_dups_collapsed`, `timing`
   (`embed_ms`, `lex_ms`, `ivf_ms`, `rerank_ms`, `vis_ms`, `fuse_ms`,
-  `total_ms`), `hdd_read_bytes`, and per-hit `scores` + `window`.
+  `total_ms`), `hdd_read_bytes`, and per-hit `mtime`, `scores`, and `window`.
 - Filtering & exclusion (CLI flags or inline): `--ext EXT` (`ext:c`),
   `--path SUB` (`path:Silia`), `--kind src|md|pdf|csv|doc|img` (`kind:pdf`),
-  and `-exclude` negation tokens (with progressive filter relaxation when zero
-  hits match).
-- `vela --text "query" --explain` / interactive `/why N`: per-field BM25F and
-  rank decomposition.
+  `--newer YYYY-MM-DD` (`newer:2026-12-20`), and `-exclude` negation tokens
+  (with progressive filter relaxation when zero hits match).
+- `vela --text "query" --explain` / interactive `/why N` and `/related N`:
+  per-field BM25F/rank decomposition and `.vgraph` cross-file links.
 - `vela eval` (`tools/velaEval.py` on `eval/golden.jsonl`): golden retrieval
   benchmark (`MRR@10`, `Recall@5`, OOD reject accuracy, `p50`/`p95`, `0 B` HDD).
 - `vela status`: NVMe index/model, RADV GPU, and rotational HDD counter check.

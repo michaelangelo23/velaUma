@@ -525,16 +525,22 @@ static int publishGenerationSet(const char *srcPrefix, const char *basePrefix,
     }
 
     /* Publish data files first, .vmeta last so readers only see complete generations. */
-    const char *exts[5];
+    const char *exts[6];
     size_t nExt = 0;
     exts[nExt++] = ".vshard";
     if (hasIdx)  exts[nExt++] = ".vidx";
     if (hasDocs) exts[nExt++] = ".vdocs";
-    char lexSrc[PATH_MAX];
+    char lexSrc[PATH_MAX], graphSrc[PATH_MAX];
     if (hasDocs) {
         if (joinPath(lexSrc, sizeof(lexSrc), srcPrefix, ".vlex") != 0) return -1;
         if (checkRegularNoFollow(lexSrc) == 0) {
             exts[nExt++] = ".vlex";
+        } else if (errno != ENOENT) {
+            return -1;
+        }
+        if (joinPath(graphSrc, sizeof(graphSrc), srcPrefix, ".vgraph") != 0) return -1;
+        if (checkRegularNoFollow(graphSrc) == 0) {
+            exts[nExt++] = ".vgraph";
         } else if (errno != ENOENT) {
             return -1;
         }

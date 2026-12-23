@@ -12,7 +12,7 @@
 #include <stdint.h>
 
 enum {
-    VELA_LEX_VERSION        = 2,
+    VELA_LEX_VERSION        = 3,
     VELA_LEX_MAX_QTERMS     = 16,
     VELA_LEX_TERM_CAP       = 64,
     VELA_LEX_MAX_CHUNKS     = VELA_DOCS_MAX_CHUNKS,
@@ -65,7 +65,8 @@ typedef struct {
     uint8_t  anchorHash[VELA_HASH_BYTES];
     uint8_t  docsHash[VELA_HASH_BYTES];
     uint8_t  payloadHash[VELA_HASH_BYTES];
-    uint8_t  reserved[8];
+    uint32_t nFiles;
+    uint8_t  reserved[4];
 } VelaLexHdr;
 
 _Static_assert(sizeof(VelaLexHdr) == 160, "VelaLexHdr must be 160B");
@@ -129,6 +130,8 @@ typedef struct {
     char     ext[32];
     char     pathSub[256];
     int8_t   kind;       /* -1 = any, else VelaLexKind */
+    bool     hasNewer;
+    uint64_t newerThan;  /* UNIX epoch seconds when hasNewer == true */
     char     negTerms[8][VELA_LEX_TERM_CAP];
     uint32_t nNeg;
 } VelaLexFilter;
@@ -144,6 +147,7 @@ typedef struct {
     bool        isExact;
     uint32_t    moreInFile;
     uint32_t    nDups;
+    uint64_t    mtime;
     uint64_t    extraChunkIds[2];
     uint32_t    extraCount;
     float       rrfScore;
@@ -171,6 +175,7 @@ typedef struct {
     VelaLexPost *posts;
     char        *strPool;
     uint8_t     *bodyBlob;
+    uint64_t    *fileMtimes;
 } VelaLex;
 
 typedef struct VelaLexBuilder VelaLexBuilder;
@@ -181,6 +186,7 @@ const char *velaLexQueryClassName(VelaQueryClass qc);
 
 VelaLexBuilder *velaLexBuilderCreate(void);
 void            velaLexBuilderDestroy(VelaLexBuilder *b);
+int             velaLexBuilderSetFileMtimes(VelaLexBuilder *b, const uint64_t *mtimes, uint32_t nFiles);
 int             velaLexBuilderAddChunk(VelaLexBuilder *b, const char *path,
                                         uint32_t startLine, uint32_t endLine,
                                         uint8_t kind, const char *rawText, size_t rawLen);
@@ -188,12 +194,14 @@ int             velaLexBuilderWrite(VelaLexBuilder *b, const char *lexPath,
                                       const uint8_t anchorHash[VELA_HASH_BYTES],
                                       const uint8_t docsHash[VELA_HASH_BYTES]);
 
-int  velaLexLoad(const char *lexPath,
-                 const uint8_t expectedAnchorOpt[VELA_HASH_BYTES],
-                 const uint8_t expectedDocsOpt[VELA_HASH_BYTES],
-                 uint64_t expectedChunksOpt,
-                 VelaLex *out);
-void velaLexDestroy(VelaLex *lex);
+int      velaLexLoad(const char *lexPath,
+                     const uint8_t expectedAnchorOpt[VELA_HASH_BYTES],
+                     const uint8_t expectedDocsOpt[VELA_HASH_BYTES],
+                     uint64_t expectedChunksOpt,
+                     uint32_t expectedFilesOpt,
+                     VelaLex *out);
+void     velaLexDestroy(VelaLex *lex);
+uint64_t velaLexGetMtime(const VelaLex *lex, uint32_t fileIdx);
 
 VelaQueryClass velaLexClassifyQuery(const char *query);
 int  velaLexSearch(const VelaLex *lex, const VelaDocs *docs,
@@ -224,7 +232,8 @@ typedef struct {
     const char *snippet;
 } VelaVisCand;
 
-bool velaLexMatchFilter(const VelaLex *lexOpt, uint64_t origId, bool isVis,
+bool velaLexMatchFilter(const VelaLex *lexOpt, const VelaDocs *docsOpt,
+                        uint64_t origId, bool isVis,
                         uint8_t kind, const char *path, const VelaLexFilter *flt);
 
 uint32_t velaHybridFuse(const VelaLex *lexOpt,
