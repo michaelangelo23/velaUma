@@ -143,6 +143,7 @@ typedef struct {
     uint32_t    endLine;
     uint8_t     kind;
     uint8_t     exactMask;
+    uint8_t     matchedTerms;
     bool        isVis;
     bool        isExact;
     uint32_t    moreInFile;

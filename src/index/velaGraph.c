@@ -165,7 +165,7 @@ static uint64_t fnvLower64(const char *s, size_t n) {
 
 typedef struct {
     uint64_t baseHash;
-    uint32_t fileIdx[6];
+    uint32_t fileIdx[16];
     uint16_t count;
 } BaseBucket;
 
@@ -200,7 +200,7 @@ static int buildBaseIndex(const VelaDocs *docs, BaseIndex *bi) {
         }
         BaseBucket *bk = &bi->buckets[sl];
         if (bk->count == 0u) bk->baseHash = h;
-        if (bk->count < 6u) bk->fileIdx[bk->count] = fi;
+        if (bk->count < 16u) bk->fileIdx[bk->count] = fi;
         bk->count++;
     }
     return 0;
@@ -257,7 +257,7 @@ static uint32_t resolveBaseRefFast(const VelaDocs *docs, const BaseIndex *bi,
     const char *srcBase = baseOfPath(srcPath);
     size_t srcDirLen = (size_t)(srcBase - srcPath);
 
-    uint32_t limit = bk->count < 6u ? bk->count : 6u;
+    uint32_t limit = bk->count < 16u ? bk->count : 16u;
     uint32_t best = UINT32_MAX;
     int bestRank = -1;
     int ties = 0;
@@ -286,7 +286,7 @@ static uint32_t resolveBaseRefFast(const VelaDocs *docs, const BaseIndex *bi,
     }
     /* Reject unresolved ambiguity (e.g. 2+ notes.md in different dirs without explicit suffix) */
     if (ties > 1 && bestRank < 3) return UINT32_MAX;
-    if (bk->count > 6u && bestRank < 4) return UINT32_MAX;
+    if (bk->count > 16u && bestRank < 4) return UINT32_MAX;
     return best;
 }
 
@@ -587,13 +587,17 @@ int velaGraphLoad(const char *graphPath,
             }
         }
     }
-    for (uint32_t i = 0; i < hdr.nEdges; i++) {
-        if (out->edges[i].dstFileIdx >= hdr.nFiles) {
-            velaGraphDestroy(out);
-            errno = EBADMSG;
-            return -1;
+    for (uint32_t fi = 0; fi < hdr.nFiles; fi++) {
+        for (uint32_t ei = out->nodeStart[fi]; ei < out->nodeStart[fi + 1u]; ei++) {
+            if (out->edges[ei].dstFileIdx >= hdr.nFiles ||
+                out->edges[ei].dstFileIdx == fi ||
+                out->edges[ei].kind > VELA_EDGE_PART) {
+                velaGraphDestroy(out);
+                errno = EBADMSG;
+                return -1;
+            }
+            out->edges[ei].evidence[15] = '\0';
         }
-        out->edges[i].evidence[15] = '\0';
     }
     return 0;
 }

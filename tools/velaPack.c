@@ -746,7 +746,8 @@ static FileKind classifyFile(const char *name, bool includePdfs) {
     static const char *exts[] = {
         ".c", ".h", ".cc", ".cpp", ".hpp", ".comp", ".glsl",
         ".md", ".txt", ".rst", ".py", ".sh", ".json", ".yaml", ".yml",
-        ".toml", ".cmake", ".rs", ".go", ".js", ".ts", ".s", ".S", ".asm", ".tex"
+        ".toml", ".cmake", ".rs", ".go", ".js", ".ts", ".tsx", ".java",
+        ".v", ".sv", ".ps1", ".s", ".S", ".asm", ".tex"
     };
     for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
         if (strcasecmp(dot, exts[i]) == 0) return KIND_TEXT;

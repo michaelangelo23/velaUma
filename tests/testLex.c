@@ -41,7 +41,7 @@ int main(void) {
     const char *t3 = "U7 74LS245 octal bus transceiver\n";
     const char *t4 = "What is Linux memory pinning? Not adjacent: alpha ... beta. Actual: alpha beta\n";
     const char *t5 = "Separated alpha word \xe2\x80\x94 and beta word with esc \x1b[31mRED\x1b[0m\x9b" "C1\n";
-    const char *t6 = "#include \"ring.c\"\ndaemon on-demand duration zero-power-governor.service fan curve 1.0f 1e-3 hdr.field\n";
+    const char *t6 = "#include \"ring.c\"\ndaemon on-demand duration zero-power-governor.service scx-lavd 0x9e3779b97f4a7c15ULL fan curve 1.0f 1e-3 hdr.field\n";
     char noisy[64] = "alpha word filler beta word";
 
     const char *paths[7] = {
@@ -183,6 +183,27 @@ int main(void) {
     CHECK(velaLexSearch(&lex, &docs, "zero-power-governor.service", 10, &rSvc) == 0);
     CHECK(rSvc.qClass == VELA_Q_PATH && rSvc.nExact >= 1 && rSvc.hits[0].docId == 6);
     CHECK(rSvc.hits[0].fieldScore[VELA_FIELD_SYM] > 0.0f); /* Indexed directly as compound SYM */
+    /* Inner suffix "governor.service" must NOT be emitted as a separate compound exact match */
+    VelaLexSearchRes rSubSvc;
+    CHECK(velaLexSearch(&lex, &docs, "governor.service", 10, &rSubSvc) == 0);
+    CHECK(rSubSvc.nExact == 0u);
+    /* Dotted multi-word query must not hijack as VELA_Q_PATH */
+    VelaLexSearchRes rDotMulti;
+    CHECK(velaLexSearch(&lex, &docs, "ring.c fan", 10, &rDotMulti) == 0);
+    CHECK(rDotMulti.qClass != VELA_Q_PATH);
+    /* Repeated identifier query must preserve exact pinning */
+    VelaLexSearchRes rRep;
+    CHECK(velaLexSearch(&lex, &docs, "velaRingReapBatch velaRingReapBatch", 10, &rRep) == 0);
+    CHECK(rRep.nExact >= 1u);
+    /* Hyphenated non-digit compound token (e.g. scx-lavd) classifies as VELA_Q_PART and exact-pins */
+    CHECK(velaLexClassifyQuery("scx-lavd") == VELA_Q_PART);
+    VelaLexSearchRes rScx;
+    CHECK(velaLexSearch(&lex, &docs, "scx-lavd", 10, &rScx) == 0);
+    CHECK(rScx.nExact >= 1u && rScx.hits[0].docId == 6u && (rScx.hits[0].exactMask & VELA_EXACT_SYM));
+    /* C integer suffixes (ULL/u) on 0x literals canonicalize cleanly */
+    VelaLexSearchRes rHyp;
+    CHECK(velaLexSearch(&lex, &docs, "0x9e3779b97f4a7c15", 10, &rHyp) == 0);
+    CHECK(rHyp.qClass == VELA_Q_HEX && rHyp.nExact >= 1u && rHyp.hits[0].docId == 6u);
 
     /* Compound rejections: 1.0f, 1e-3, hdr.field must NOT be indexed in SYM */
     VelaLexSearchRes rJunk;

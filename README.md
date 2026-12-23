@@ -5,7 +5,7 @@ with Vulkan and Linux 6.14. I wanted a way to search my code, notes, PDFs, and
 figures offline without cloud APIs or copying everything back and forth over the
 same shared memory.
 
-`v2.4.0` is the current version. Queries run completely off the NVMe with zero
+`v2.4.1` is the current version. Queries run completely off the NVMe with zero
 HDD wakeups (`0 B` read from `/dev/sd*`).
 
 ## How it works
@@ -22,8 +22,8 @@ indexes, `velaPack` builds a checksummed `.vlex` v3 sidecar (pinned to
 `simhash64` signatures, per-file `mtime` timestamps, and a 4-field BM25F
 inverted index with compound tokens (`zero-fan-curve`, `zero-power-governor.service`),
 plus a static `.vgraph` v2 cross-file link sidecar (`#include`, markdown links,
-part/hex refs). Source files (`.c`/`.h`/`.py`/`.sh`/`.comp`/`.ts`) use
-structural boundary chunking. `velaQuery` pins exact identifiers, compound
+part/hex refs). Source files (`.c`/`.h`/`.py`/`.sh`/`.comp`/`.ts`/`.tsx`/`.java`/`.v`/`.sv`/`.ps1`)
+use structural boundary chunking. `velaQuery` pins exact identifiers, compound
 tokens, hex constants (`0x530`), part numbers (`74LS138`), file paths, and
 quoted phrases above semantic 3-way RRF hits, breaks ties by file `mtime`,
 collapses near-duplicate files via `simhash64`, groups hits by file, flags weak

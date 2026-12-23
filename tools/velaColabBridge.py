@@ -20,8 +20,10 @@ import struct
 import urllib.request
 from pathlib import Path
 
-VMAN_VERSION = 1
+VMAN_VERSION = 2
 DIM = 768
+CODE_EXTS = {".c", ".h", ".py", ".sh", ".comp", ".ts"}
+SKIP_DIRS = {".git", "build", "node_modules", "__pycache__", "results", "target", ".cache"}
 
 
 def compute_gguf_model_id(gguf_path: Path, dim: int = DIM) -> bytes:
@@ -35,31 +37,75 @@ def compute_gguf_model_id(gguf_path: Path, dim: int = DIM) -> bytes:
     return hashlib.sha256(b"VEMB_GGUF_V2\x00" + struct.pack("<I", dim) + h.digest()).digest()
 
 
-def chunk_code_or_text(path: Path, chunk_lines: int = 24, overlap: int = 4) -> list[str]:
+def _is_comment_or_doc_line(line: str) -> bool:
+    s = line.lstrip(" \t")
+    if not s or s[0] in ("\n", "\r"):
+        return False
+    return s.startswith(("@", "*", "//", "/*"))
+
+
+def _is_code_boundary_line(line: str) -> bool:
+    if len(line) < 6 or line[0].isspace() or line[0] in ("}", "#", "/"):
+        return False
+    if line.startswith(("def ", "async def ", "class ", "function ")):
+        return True
+    trim = line.rstrip()
+    ends_semi = trim.endswith(";")
+    if "(" in line and not ends_semi:
+        return True
+    if not ends_semi and line.startswith(("struct ", "enum ")) and "{" in line:
+        return True
+    return False
+
+
+def chunk_code_or_text(path: Path, chunk_lines: int = 24, overlap: int = 6) -> list[str]:
     raw = path.read_bytes()
     if not raw or b"\x00" in raw:
         return []
     txt = raw.decode("utf-8", errors="replace")
-    lines = txt.splitlines(keepends=True)
+    # Split strictly on '\n' to match C chunkTextBuffer
+    lines = [ln + ("\n" if i < txt.count("\n") else "") for i, ln in enumerate(txt.split("\n"))]
+    if lines and lines[-1] == "":
+        lines.pop()
     if not lines:
         return []
-    disp = str(path)
-    if len(disp) > 256:
-        disp = disp[-256:]
+    disp_b = str(path).encode("utf-8")
+    if len(disp_b) > 256:
+        disp_b = disp_b[-256:]
+    disp = disp_b.decode("utf-8", errors="ignore")
+    code_struct = path.suffix.lower() in CODE_EXTS
+    line_bytes = [len(ln.encode("utf-8")) for ln in lines]
+    pref = [0]
+    for lb in line_bytes:
+        pref.append(pref[-1] + lb)
     out = []
     l0 = 0
     n = len(lines)
     while l0 < n:
         l1 = min(n, l0 + chunk_lines)
-        while l1 > l0 + 1 and sum(len(lines[k].encode("utf-8")) for k in range(l0, l1)) > 1024:
+        while l1 > l0 + 1 and (pref[l1] - pref[l0]) > 1024:
             l1 -= 1
+        hit_struct = False
+        if code_struct and l1 > l0 + 12:
+            for lk in range(l0 + 12, l1):
+                b_span = pref[lk] - pref[l0]
+                if b_span >= 384 and _is_code_boundary_line(lines[lk]):
+                    bk = lk
+                    for _ in range(4):
+                        if bk > l0 + 8 and _is_comment_or_doc_line(lines[bk - 1]):
+                            bk -= 1
+                        else:
+                            break
+                    l1 = bk
+                    hit_struct = True
+                    break
         body = "".join(lines[l0:l1])
         if body.strip():
             out.append(f"search_document: {disp}\n{body}")
         if l1 >= n:
             break
         span = l1 - l0
-        ov = (overlap * span) // chunk_lines
+        ov = 0 if hit_struct else (overlap * span) // chunk_lines
         if ov >= span:
             ov = max(0, span - 1)
         nxt = l1 - ov
@@ -75,7 +121,9 @@ def cmd_export(args) -> int:
             for p in sorted(root.rglob("*")):
                 if not p.is_file():
                     continue
-                if p.suffix.lower() not in (".c", ".h", ".py", ".sh", ".md", ".txt", ".comp"):
+                if any(part in SKIP_DIRS or part.startswith(".") for part in p.parts):
+                    continue
+                if p.suffix.lower() not in (".c", ".h", ".py", ".sh", ".md", ".txt", ".comp", ".v", ".sv", ".java", ".tsx", ".ts", ".cpp", ".ps1"):
                     continue
                 chunks = chunk_code_or_text(p)
                 if not chunks:
@@ -111,7 +159,13 @@ def post_embed_batch(url: str, texts: list[str]) -> list[list[float]]:
             vecs.append(emb)
         return vecs
     if isinstance(data, dict) and "data" in data:
-        return [d["embedding"] for d in sorted(data["data"], key=lambda x: x.get("index", 0))]
+        vecs = []
+        for d in sorted(data["data"], key=lambda x: x.get("index", 0)):
+            emb = d["embedding"]
+            if emb and isinstance(emb[0], list):
+                raise RuntimeError("Per-token nested embedding not supported; enable --pooling mean")
+            vecs.append(emb)
+        return vecs
     raise RuntimeError(f"Unexpected /embedding response shape: {type(data)}")
 
 
@@ -130,11 +184,16 @@ def cmd_embed(args) -> int:
             chunks = obj["chunks"]
             all_vecs = []
             for i in range(0, len(chunks), args.batch):
-                batch_vecs = post_embed_batch(args.url, chunks[i:i + args.batch])
+                sub = chunks[i:i + args.batch]
+                batch_vecs = post_embed_batch(args.url, sub)
+                if len(batch_vecs) != len(sub):
+                    raise RuntimeError(f"Batch size mismatch: requested {len(sub)}, got {len(batch_vecs)}")
                 for v in batch_vecs:
                     if len(v) != DIM:
                         raise RuntimeError(f"Expected dim={DIM}, got {len(v)}")
                     all_vecs.extend(v)
+            if len(all_vecs) != len(chunks) * DIM:
+                raise RuntimeError("Total vector element mismatch")
             entries.append((bytes.fromhex(obj["hash"]), len(chunks), all_vecs))
 
     hctx = hashlib.sha256()
