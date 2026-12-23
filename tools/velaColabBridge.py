@@ -16,7 +16,9 @@ Usage:
 import argparse
 import hashlib
 import json
+import os
 import struct
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -142,6 +144,14 @@ def cmd_export(args) -> int:
 
 
 def post_embed_batch(url: str, texts: list[str]) -> list[list[float]]:
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "http" and host not in ("127.0.0.1", "localhost", "::1"):
+        if os.environ.get("VELA_ALLOW_REMOTE_HTTP") != "1":
+            raise RuntimeError(
+                f"Refusing plaintext HTTP to non-loopback host {host!r}; "
+                "use https:// or set VELA_ALLOW_REMOTE_HTTP=1"
+            )
     payload = json.dumps({"input": texts}).encode("utf-8")
     req = urllib.request.Request(
         url.rstrip("/") + "/embedding",

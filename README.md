@@ -51,6 +51,18 @@ background reads from starving the iGPU.
   benchmark (`MRR@10`, `Recall@5`, OOD reject accuracy, `p50`/`p95`, `0 B` HDD).
 - `vela status`: NVMe index/model, RADV GPU, and rotational HDD counter check.
 
+## Build & Test
+
+Dependencies on Ubuntu/Mint (`x86_64`, Linux 6.14+):
+`cmake`, `gcc`, `pkg-config`, `libvulkan-dev`, `liburing-dev`, `libbpf-dev`,
+`glslang-tools`, `spirv-tools`, `bpftool`, and `zlib1g-dev`.
+
+```bash
+cmake -B build
+cmake --build build -j4
+ctest --test-dir build --output-on-failure
+```
+
 ## Hardware
 
 Built for `zero` -- a Gigabyte GA-A320M-S2H rev 1.1 with an Athlon 200GE

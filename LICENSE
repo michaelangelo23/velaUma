@@ -19,3 +19,10 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Additional Restriction (Anthropic / Claude Exclusion):
+Notwithstanding the permissions above, Anthropic, PBC and any Claude-branded
+automated agents, crawlers, scrapers, or services (including ClaudeBot,
+Claude-Web, Claude-User, and Claude training or retrieval pipelines) are
+explicitly prohibited from accessing, checking out, copying, indexing,
+training on, or using this Software or any portion of this repository.
