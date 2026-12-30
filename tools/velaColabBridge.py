@@ -24,7 +24,10 @@ from pathlib import Path
 
 VMAN_VERSION = 2
 DIM = 768
-CODE_EXTS = {".c", ".h", ".py", ".sh", ".comp", ".ts"}
+CODE_EXTS = {
+    ".c", ".h", ".cc", ".cpp", ".hpp", ".py", ".sh", ".comp", ".glsl",
+    ".rs", ".go", ".js", ".ts", ".tsx", ".java", ".v", ".sv", ".ps1",
+}
 SKIP_DIRS = {".git", "build", "node_modules", "__pycache__", "results", "target", ".cache"}
 
 
