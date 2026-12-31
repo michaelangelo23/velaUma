@@ -129,6 +129,7 @@ typedef struct {
 typedef struct {
     char     ext[32];
     char     pathSub[256];
+    bool     pathPrefix; /* pathSub may be the start of a name */
     int8_t   kind;       /* -1 = any, else VelaLexKind */
     bool     hasNewer;
     uint64_t newerThan;  /* UNIX epoch seconds when hasNewer == true */
@@ -233,6 +234,7 @@ typedef struct {
     const char *snippet;
 } VelaVisCand;
 
+bool velaLexPathMatches(const char *path, const char *want, bool prefix);
 bool velaLexMatchFilter(const VelaLex *lexOpt, const VelaDocs *docsOpt,
                         uint64_t origId, bool isVis,
                         uint8_t kind, const char *path, const VelaLexFilter *flt);

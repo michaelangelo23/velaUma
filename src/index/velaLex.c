@@ -1252,6 +1252,68 @@ int velaLexSearch(const VelaLex *lex, const VelaDocs *docs,
     return velaLexSearchFiltered(lex, docs, query, k, NULL, out);
 }
 
+static bool postHasDoc(const VelaLex *lex, const VelaLexTerm *tm, uint32_t docId) {
+    if (!lex || !tm || tm->nPost == 0u) return false;
+    uint32_t lo = 0, hi = tm->nPost;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
+        uint32_t d = lex->posts[tm->postOff + mid].docId;
+        if (d == docId) return true;
+        if (d < docId) lo = mid + 1u;
+        else hi = mid;
+    }
+    return false;
+}
+
+/* Singular or plural form of a plain lowercase word, or NULL if it is not indexed */
+static const VelaLexTerm *findNumberTwin(const VelaLex *lex, const char *word) {
+    size_t len = strlen(word);
+    if (len < 4u || len + 3u > VELA_LEX_TERM_CAP) return NULL;
+    for (size_t i = 0; i < len; i++) {
+        if (word[i] < 'a' || word[i] > 'z') return NULL;
+    }
+
+    char buf[VELA_LEX_TERM_CAP];
+    memcpy(buf, word, len + 1u);
+    char last = word[len - 1u];
+    char prev = word[len - 2u];
+    const VelaLexTerm *tm = NULL;
+
+    if (last == 's' && prev != 's' && prev != 'u' && prev != 'i') {
+        if (len < 5u) return NULL;
+        if (prev == 'e' && word[len - 3u] == 'i') {
+            memcpy(buf + len - 3u, "y", 2u);
+            tm = findTerm(lex, buf);
+            if (tm) return tm;
+            memcpy(buf, word, len + 1u);
+        }
+        if (prev == 'e' && len >= 6u && strchr("sxzho", word[len - 3u])) {
+            buf[len - 2u] = '\0';
+            tm = findTerm(lex, buf);
+            if (tm) return tm;
+            memcpy(buf, word, len + 1u);
+        }
+        buf[len - 1u] = '\0';
+        return findTerm(lex, buf);
+    }
+
+    if (last == 'o') {
+        /* potato -> potatoes, but demo -> demos */
+        memcpy(buf + len, "es", 3u);
+        tm = findTerm(lex, buf);
+        if (tm) return tm;
+    }
+    if (last == 'y' && !strchr("aeiou", prev)) {
+        memcpy(buf + len - 1u, "ies", 4u);
+    } else if (last == 's' || last == 'x' || last == 'z' ||
+               (last == 'h' && (prev == 'c' || prev == 's'))) {
+        memcpy(buf + len, "es", 3u);
+    } else {
+        memcpy(buf + len, "s", 2u);
+    }
+    return findTerm(lex, buf);
+}
+
 int velaLexSearchFiltered(const VelaLex *lex, const VelaDocs *docs,
                            const char *query, uint32_t k,
                            const VelaLexFilter *filterOpt, VelaLexSearchRes *out) {
@@ -1466,14 +1528,26 @@ int velaLexSearchFiltered(const VelaLex *lex, const VelaDocs *docs,
     memset(docMap, 0xFF, hashCap * sizeof(uint32_t));
 
     double N = (double)lex->hdr.nChunks;
-    for (uint32_t qi = 0; qi < out->nQTerms; qi++) {
-        const VelaLexTerm *tm = findTerm(lex, out->qTerms[qi]);
+    /* Score each term as typed, then its singular/plural twin at reduced weight */
+    bool useTwins = out->qClass != VELA_Q_PHRASE && out->qClass != VELA_Q_PATH;
+    for (uint32_t step = 0; step < out->nQTerms * 2u; step++) {
+        uint32_t qi = step / 2u;
+        bool twin = (step & 1u) != 0u;
+        if (twin && !useTwins) continue;
+        const VelaLexTerm *typed = findTerm(lex, out->qTerms[qi]);
+        const VelaLexTerm *tm = twin ? findNumberTwin(lex, out->qTerms[qi]) : typed;
         if (!tm || tm->nPost == 0u) continue;
 
         double df = (double)tm->df;
+        if (twin && typed) df += (double)typed->df;
+        if (df > N) df = N;
         float idf = (float)log1p((N - df + 0.5) / (df + 0.5));
         if (idf < 0.05f) idf = 0.05f;
-        out->qIdf[qi] = idf;
+        if (twin) {
+            idf *= 0.4f;
+        } else {
+            out->qIdf[qi] = idf;
+        }
 
         int primaryIdx = -1;
         for (uint32_t pi = 0; pi < nPrimaryExact; pi++) {
@@ -1494,6 +1568,7 @@ int velaLexSearchFiltered(const VelaLex *lex, const VelaDocs *docs,
             const VelaLexPost *p = &lex->posts[tm->postOff + j];
             uint32_t dId = p->docId;
             if (dId >= lex->hdr.nChunks) continue;
+            if (twin && postHasDoc(lex, typed, dId)) continue;
 
             if ((uint64_t)(accCount + 1u) * 10u >= (uint64_t)hashCap * 7u) {
                 if (hashCap > UINT32_MAX / 2u) { free(acc); free(docMap); return -1; }
@@ -1555,6 +1630,7 @@ int velaLexSearchFiltered(const VelaLex *lex, const VelaDocs *docs,
             }
             if (acc[aIdx].matched < 255u) acc[aIdx].matched++;
 
+            if (twin) continue; /* Twins never count as exact */
             if (reqIdx >= 0 && reqIdx < 16) acc[aIdx].reqMask |= (uint16_t)(1u << reqIdx);
             if (primaryIdx >= 0 && primaryIdx < 16) {
                 if (p->tf[VELA_FIELD_SYM] > 0u)  acc[aIdx].primarySymMask  |= (uint16_t)(1u << primaryIdx);
@@ -1702,15 +1778,27 @@ static int cmpFuseEntry(const void *a, const void *b) {
     return (fa->h.origId < fb->h.origId) ? -1 : (fa->h.origId > fb->h.origId ? 1 : 0);
 }
 
-static bool postHasDoc(const VelaLex *lex, const VelaLexTerm *tm, uint32_t docId) {
-    if (!lex || !tm || tm->nPost == 0u) return false;
-    uint32_t lo = 0, hi = tm->nPost;
-    while (lo < hi) {
-        uint32_t mid = lo + (hi - lo) / 2u;
-        uint32_t d = lex->posts[tm->postOff + mid].docId;
-        if (d == docId) return true;
-        if (d < docId) lo = mid + 1u;
-        else hi = mid;
+/* Match whole folder/file names only, so "Net" does not match "Networking" */
+bool velaLexPathMatches(const char *path, const char *want, bool prefix) {
+    if (!want || !want[0]) return true;
+    if (!path) return false;
+
+    bool anchored = want[0] == '/';
+    if (want[0] == '.' && want[1] == '/') want += 2;
+    size_t wl = strlen(want);
+    size_t pl = strlen(path);
+    while (wl > 0u && want[wl - 1u] == '/') wl--;
+    if (wl == 0u) return true;
+
+    for (size_t i = 0; i + wl <= pl; i++) {
+        if (anchored && i > 0u) return false;
+        if (i > 0u && path[i - 1u] != '/') continue;
+        if (strncasecmp(path + i, want, wl) != 0) continue;
+
+        const char *end = path + i + wl;
+        if (prefix || *end == '\0' || *end == '/') return true;
+        /* File name given without its extension */
+        if (*end == '.' && !strchr(end, '/') && !strchr(end + 1, '.')) return true;
     }
     return false;
 }
@@ -1736,11 +1824,7 @@ bool velaLexMatchFilter(const VelaLex *lexOpt, const VelaDocs *docsOpt,
         }
         if (!strEndsWithI(path, extBuf)) return false;
     }
-    if (flt->pathSub[0]) {
-        if (!path || !ciContains(path, strlen(path), flt->pathSub, strlen(flt->pathSub))) {
-            return false;
-        }
-    }
+    if (!velaLexPathMatches(path, flt->pathSub, flt->pathPrefix)) return false;
     if (flt->nNeg > 0u) {
         for (uint32_t i = 0; i < flt->nNeg; i++) {
             const char *nt = flt->negTerms[i];

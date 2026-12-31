@@ -70,7 +70,7 @@ Designed for both interactive terminal use and scripting / AI agents:
 # Structured JSON retrieval (for scripts & coding agents)
 vela --text "0x530 74LS138 address decode" --json --top 5
 
-# Inline or flag filtering + negation (with progressive filter relaxation)
+# Inline or flag filtering + negation (ext and kind can relax, the folder never does)
 vela --text "ext:c path:Silia -test timer interrupt" --explain
 
 # Golden benchmark & system health check
@@ -78,7 +78,7 @@ vela eval
 vela status
 ```
 
-- **Filters:** `--ext EXT` (`ext:c`), `--path SUB` (`path:Silia`), `--kind src|md|pdf|csv|doc|img` (`kind:pdf`), `--newer YYYY-MM-DD` (`newer:2026-12-20`), and `-exclude` negation tokens.
+- **Filters:** `--ext EXT` (`ext:c`), `--path SUB` (`path:Silia`), `--kind src|md|pdf|csv|doc|img` (`kind:pdf`), `--newer YYYY-MM-DD` (`newer:2026-12-20`), and `-exclude` negation tokens. `path:` matches whole folder or file names, and a shortened name only counts when no whole name exists.
 - **JSON telemetry:** Returns `query_class`, `missed_exact`, `low_confidence`, `relaxed`, `near_dups_collapsed`, per-stage `timing` (`embed_ms`, `lex_ms`, `ivf_ms`, `rerank_ms`, `vis_ms`, `fuse_ms`, `total_ms`), `hdd_read_bytes`, and per-hit `mtime`, `scores`, and `window`.
 - **Interactive commands:** `/open N`, `/next`, `/prev`, `/why N` (per-field BM25F/rank decomposition), and `/related N` (`.vgraph` cross-file links).
 
