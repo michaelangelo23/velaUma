@@ -942,7 +942,8 @@ static bool parseQueryFilters(const char *rawQuery, const Options *opt,
     if (opt->filterExt)  snprintf(outFlt->ext, sizeof(outFlt->ext), "%s", opt->filterExt);
     if (opt->filterPath) {
         if (strlen(opt->filterPath) >= sizeof(outFlt->pathSub)) {
-            fprintf(stderr, "[FAIL] --path is longer than %zu bytes\n", sizeof(outFlt->pathSub) - 1u);
+            fprintf(stderr, "[FAIL] --path is longer than %zu bytes\n",
+                    sizeof(outFlt->pathSub) - 1u);
             return false;
         }
         snprintf(outFlt->pathSub, sizeof(outFlt->pathSub), "%s", opt->filterPath);
@@ -990,23 +991,23 @@ static bool parseQueryFilters(const char *rawQuery, const Options *opt,
             } else if (tl > 5u && strncasecmp(rawQuery + s, "path:", 5u) == 0) {
                 size_t vl = tl - 5u;
                 if (vl >= sizeof(outFlt->pathSub)) {
-                    fprintf(stderr, "[FAIL] path: filter is longer than %zu bytes\n", sizeof(outFlt->pathSub) - 1u);
+                    fprintf(stderr, "[FAIL] path: filter is longer than %zu bytes\n",
+                            sizeof(outFlt->pathSub) - 1u);
                     return false;
-                } else {
-                    memcpy(outFlt->pathSub, rawQuery + s + 5u, vl);
-                    outFlt->pathSub[vl] = '\0';
-                    consumed = true;
                 }
+                memcpy(outFlt->pathSub, rawQuery + s + 5u, vl);
+                outFlt->pathSub[vl] = '\0';
+                consumed = true;
             } else if (tl > 4u && strncasecmp(rawQuery + s, "dir:", 4u) == 0) {
                 size_t vl = tl - 4u;
                 if (vl >= sizeof(outFlt->pathSub)) {
-                    fprintf(stderr, "[FAIL] dir: filter is longer than %zu bytes\n", sizeof(outFlt->pathSub) - 1u);
+                    fprintf(stderr, "[FAIL] dir: filter is longer than %zu bytes\n",
+                            sizeof(outFlt->pathSub) - 1u);
                     return false;
-                } else {
-                    memcpy(outFlt->pathSub, rawQuery + s + 4u, vl);
-                    outFlt->pathSub[vl] = '\0';
-                    consumed = true;
                 }
+                memcpy(outFlt->pathSub, rawQuery + s + 4u, vl);
+                outFlt->pathSub[vl] = '\0';
+                consumed = true;
             } else if (tl > 5u && strncasecmp(rawQuery + s, "kind:", 5u) == 0) {
                 char kb[32];
                 size_t vl = tl - 5u;
@@ -1445,7 +1446,9 @@ static int collectHits(const QuerySession *qs, QueryResult *r) {
                 bool known = qs->hasLex && hit.origId < qs->lex.hdr.nChunks;
                 uint8_t kind = known ? qs->lex.docs[hit.origId].kind : UINT8_MAX;
                 if (!velaLexMatchFilter(known ? &qs->lex : NULL, &qs->docs, hit.origId, false,
-                                        kind, hit.path, &qs->activeFilter)) continue;
+                                        kind, hit.path, &qs->activeFilter)) {
+                    continue;
+                }
             }
 
             if (!qs->opt.chunks) {
@@ -1465,7 +1468,8 @@ static int collectHits(const QuerySession *qs, QueryResult *r) {
         r->hits[r->nHits++] = hit;
     }
 
-    return (r->nHits || filterActive(&qs->activeFilter)) ? 0 : -1; /* a filter may match nothing */
+    /* Zero hits is fine when a filter is active */
+    return (r->nHits || filterActive(&qs->activeFilter)) ? 0 : -1;
 }
 
 static const char *formatName(const QuerySession *qs) {
@@ -1556,7 +1560,10 @@ static int collectVisHits(const QuerySession *qs, VisQueryResult *vr) {
                 !hit.path || !hit.snippet ||
                 hit.fileIdx >= qs->visDocs.hdr.nFiles)
                 return -1;
-            if (!velaLexPathMatches(hit.path, qs->activeFilter.pathSub, qs->activeFilter.pathPrefix)) continue;
+            if (!velaLexPathMatches(hit.path, qs->activeFilter.pathSub,
+                                    qs->activeFilter.pathPrefix)) {
+                continue;
+            }
         }
         uint32_t pos = vr->nAll++;
         vr->allHits[pos] = hit;
@@ -1693,9 +1700,9 @@ static void printJsonEscaped(const char *s) {
 static bool useHybridMode(const QuerySession *qs) {
     if (!qs->hasLex || qs->opt.denseOnly) return false;
     if (qs->lastQueryText[0] == '\0') return false;
-    /* Compact dense results cannot be filtered before ranking, so a filter needs the hybrid search. */
-    if (!qs->opt.interactive && qs->opt.compact && !qs->opt.hybrid && !qs->opt.jsonOut && !qs->opt.explain &&
-        !filterActive(&qs->activeFilter)) {
+    /* Filters need hybrid mode, dense-only compact cannot filter before ranking */
+    if (!qs->opt.interactive && qs->opt.compact && !qs->opt.hybrid && !qs->opt.jsonOut &&
+        !qs->opt.explain && !filterActive(&qs->activeFilter)) {
         return false;
     }
     return true;
@@ -1882,18 +1889,21 @@ static void displayHybridResults(const QuerySession *qs, double embedMs,
     bool tty = !qs->opt.plain && isatty(STDOUT_FILENO) != 0;
     bool plainBr = qs->opt.plain || !tty;
 
-    bool legacyCompact = !interactive && qs->opt.compact && !qs->opt.hybrid; /* keeps the refs layout */
     if (qs->nFusedHits == 0u && qs->activeFilter.pathSub[0]) {
         fprintf(stderr, "[NOTE] No matches inside '%s'.\n", qs->activeFilter.pathSub);
     }
-    if (legacyCompact) {
+    /* Keep the plain refs layout when a filter switched it to hybrid */
+    if (!interactive && qs->opt.compact && !qs->opt.hybrid) {
         for (uint32_t i = 0; i < qs->nFusedHits; i++) {
             const VelaFusedHit *h = &qs->fusedHits[i];
-            printf(h->isVis ? "F%u | rrf=%.5f | " : "%u | rrf=%.5f | ", i + 1u, (double)h->rrfScore);
+            printf("%s%u | rrf=%.5f | ", h->isVis ? "F" : "", i + 1u, (double)h->rrfScore);
             if (h->path) printSanitized(h->path);
-            if (h->isVis && h->startLine) printf(":%u", h->startLine);
-            else if (h->isVis) printf(":img");
-            else if (h->startLine) printf(":%u-%u", h->startLine, h->endLine);
+            if (h->isVis) {
+                if (h->startLine) printf(":%u", h->startLine);
+                else printf(":img");
+            } else if (h->startLine) {
+                printf(":%u-%u", h->startLine, h->endLine);
+            }
             printf(" | ");
             printSnippetStripped(h->snippet ? h->snippet : "");
             putchar('\n');
@@ -2236,32 +2246,33 @@ static void displayResults(const QuerySession *qs, double embedMs,
 }
 
 static bool docsHavePath(const VelaDocs *docs, const char *want, bool prefix) {
-    uint32_t seen = UINT32_MAX;
-    for (uint64_t c = 0; c < docs->hdr.nChunks; c++) {
-        uint32_t f = 0;
+    uint32_t prevFile = UINT32_MAX;
+    for (uint64_t i = 0; i < docs->hdr.nChunks; i++) {
+        uint32_t fileIdx = 0;
         const char *path = NULL;
-        if (velaDocsGetChunk(docs, c, &f, &path, NULL, NULL, NULL) != 0 || f == seen) continue;
-        seen = f;
+        if (velaDocsGetChunk(docs, i, &fileIdx, &path, NULL, NULL, NULL) != 0) continue;
+        if (fileIdx == prevFile) continue;
+        prevFile = fileIdx;
         if (velaLexPathMatches(path, want, prefix)) return true;
     }
     return false;
 }
 
-/* Whole names win. Only when none exists may the filter stand for the start of a name. */
+static bool sessionHasPath(const QuerySession *qs, const char *want, bool prefix) {
+    if (qs->hasDocs && docsHavePath(&qs->docs, want, prefix)) return true;
+    return qs->visHasDocs && docsHavePath(&qs->visDocs, want, prefix);
+}
+
+/* Fall back to name prefixes only when no whole name matches */
 static void resolvePathFilter(QuerySession *qs) {
     VelaLexFilter *flt = &qs->activeFilter;
     flt->pathPrefix = false;
-    if (!flt->pathSub[0]) return;
-    for (int prefix = 0; prefix < 2; prefix++) {
-        if ((qs->hasDocs && docsHavePath(&qs->docs, flt->pathSub, prefix != 0)) ||
-            (qs->visHasDocs && docsHavePath(&qs->visDocs, flt->pathSub, prefix != 0))) {
-            flt->pathPrefix = prefix != 0;
-            break;
-        }
-    }
-    if (flt->pathPrefix) {
-        fprintf(stderr, "[NOTE] No folder or file is named exactly '%s'; using names that start with it.\n", flt->pathSub);
-    }
+    if (!flt->pathSub[0] || sessionHasPath(qs, flt->pathSub, false)) return;
+    if (!sessionHasPath(qs, flt->pathSub, true)) return;
+
+    flt->pathPrefix = true;
+    fprintf(stderr, "[NOTE] No exact name '%s', matching names that start with it.\n",
+            flt->pathSub);
 }
 
 static int runFloatQuery(QuerySession *qs, const float *rawVec,
@@ -2414,7 +2425,7 @@ static int runFloatQuery(QuerySession *qs, const float *rawVec,
                                           &qs->fuseStats,
                                           qs->fusedHits);
         double fuseMsAcc = qs->fuseStats.fuseMs;
-        /* ext/kind may be relaxed when they starve results; the folder filter and -negTerms never are. */
+        /* Relax ext/kind when they starve results (keep path and -negTerms!). */
         if (hasFlt && qs->nFusedHits == 0u && (runFlt.ext[0] != '\0' || runFlt.kind >= 0)) {
             VelaLexFilter relFlt = runFlt;
             relFlt.ext[0] = '\0';

@@ -276,34 +276,52 @@ int main(void) {
     uint32_t nff = velaHybridFuseFiltered(&lex, &docs, &denseTk, NULL, &r4, NULL, 0, -1.0f, 60, 8, false, &flt, fused);
     CHECK(nff == 1u && fused[0].origId == 4);
 
-    /* 9e2. Folder filter: whole names only, never widened */
+    /* 9e2. Path filter matches whole names only */
     const char *np = "/data/notes/academics/Networking/ospf.md";
-    CHECK(velaLexPathMatches(np, "academics/Networking", false) && velaLexPathMatches(np, "networking/", false));
-    CHECK(velaLexPathMatches(np, "/data/notes", false) && velaLexPathMatches(np, "ospf.md", false) && velaLexPathMatches(np, "ospf", false));
-    CHECK(velaLexPathMatches(np, "", false) && velaLexPathMatches(np, "/", false) && velaLexPathMatches("src/io/ring.c", "./src/io", false));
-    CHECK(!velaLexPathMatches(np, "academics/Net", false) && !velaLexPathMatches(np, "working", false) && !velaLexPathMatches(np, "/notes", false));
-    CHECK(!velaLexPathMatches("/a/Networking2/x.md", "Networking", false) && !velaLexPathMatches("/a/SBA13.13/x.md", "SBA13", false));
-    CHECK(!velaLexPathMatches(NULL, "a", false) && !velaLexPathMatches("/a", "/a/b/c/d", false));
-    CHECK(velaLexPathMatches(np, "academics/Net", true) && !velaLexPathMatches(np, "working", true));
+    CHECK(velaLexPathMatches(np, "academics/Networking", false));
+    CHECK(velaLexPathMatches(np, "networking/", false));
+    CHECK(velaLexPathMatches(np, "/data/notes", false));
+    CHECK(velaLexPathMatches(np, "ospf.md", false));
+    CHECK(velaLexPathMatches(np, "ospf", false));
+    CHECK(velaLexPathMatches(np, "", false));
+    CHECK(velaLexPathMatches(np, "/", false));
+    CHECK(velaLexPathMatches("src/io/ring.c", "./src/io", false));
+    CHECK(!velaLexPathMatches(np, "academics/Net", false));
+    CHECK(!velaLexPathMatches(np, "working", false));
+    CHECK(!velaLexPathMatches(np, "/notes", false));
+    CHECK(!velaLexPathMatches("/a/Networking2/x.md", "Networking", false));
+    CHECK(!velaLexPathMatches("/a/SBA13.13/x.md", "SBA13", false));
+    CHECK(!velaLexPathMatches(NULL, "a", false));
+    CHECK(!velaLexPathMatches("/a", "/a/b/c/d", false));
+    CHECK(velaLexPathMatches(np, "academics/Net", true));
+    CHECK(!velaLexPathMatches(np, "working", true));
     VelaLexFilter pf = { .kind = -1 };
     VelaLexSearchRes rPath;
     snprintf(pf.pathSub, sizeof(pf.pathSub), "notes/linux");
-    CHECK(velaLexSearchFiltered(&lex, &docs, "alpha", 1, &pf, &rPath) == 0 && rPath.nHits == 1u && rPath.hits[0].docId == 4u);
+    CHECK(velaLexSearchFiltered(&lex, &docs, "alpha", 1, &pf, &rPath) == 0);
+    CHECK(rPath.nHits == 1u && rPath.hits[0].docId == 4u);
     snprintf(pf.pathSub, sizeof(pf.pathSub), "notes/lin");
-    CHECK(velaLexSearchFiltered(&lex, &docs, "alpha", 10, &pf, &rPath) == 0 && rPath.nHits == 0u);
-    CHECK(velaHybridFuseFiltered(&lex, &docs, &denseTk, NULL, &r4, NULL, 0, -1.0f, 60, 8, false, &pf, fused) == 0u);
+    CHECK(velaLexSearchFiltered(&lex, &docs, "alpha", 10, &pf, &rPath) == 0);
+    CHECK(rPath.nHits == 0u);
+    nff = velaHybridFuseFiltered(&lex, &docs, &denseTk, NULL, &r4, NULL, 0, -1.0f, 60, 8, false, &pf, fused);
+    CHECK(nff == 0u);
 
-    /* 9e3. Singular and plural find each other; the typed word still wins and scores the same */
+    /* 9e3. Singular/plural twins, typed word still ranks higher */
     VelaLexSearchRes rOne, rMany;
-    CHECK(velaLexSearch(&lex, &docs, "transceivers", 10, &rMany) == 0 && rMany.nHits == 1u && rMany.hits[0].docId == 3u);
-    CHECK(velaLexSearch(&lex, &docs, "transceiver", 10, &rOne) == 0 && rOne.nHits == 1u && rOne.hits[0].docId == 3u);
+    CHECK(velaLexSearch(&lex, &docs, "transceivers", 10, &rMany) == 0);
+    CHECK(rMany.nHits == 1u && rMany.hits[0].docId == 3u);
+    CHECK(velaLexSearch(&lex, &docs, "transceiver", 10, &rOne) == 0);
+    CHECK(rOne.nHits == 1u && rOne.hits[0].docId == 3u);
     CHECK(rOne.hits[0].bm25f > rMany.hits[0].bm25f);
-    const char *oWords[3] = { "potatoes", "shoes", "torpedo" };
-    for (int w = 0; w < 3; w++) {
-        CHECK(velaLexSearch(&lex, &docs, oWords[w], 10, &rMany) == 0 && rMany.nHits == 1u && rMany.hits[0].docId == 3u);
+    const char *twinWords[3] = { "potatoes", "shoes", "torpedo" };
+    for (uint32_t i = 0; i < 3u; i++) {
+        CHECK(velaLexSearch(&lex, &docs, twinWords[i], 10, &rMany) == 0);
+        CHECK(rMany.nHits == 1u && rMany.hits[0].docId == 3u);
     }
-    CHECK(velaLexSearch(&lex, &docs, "buses", 10, &rMany) == 0 && rMany.nHits == 0u); /* three letters: left alone */
-    CHECK(velaLexSearch(&lex, &docs, "\"transceivers\"", 10, &rMany) == 0 && rMany.nHits == 0u);
+    CHECK(velaLexSearch(&lex, &docs, "buses", 10, &rMany) == 0);
+    CHECK(rMany.nHits == 0u); /* "bus" is too short for a twin */
+    CHECK(velaLexSearch(&lex, &docs, "\"transceivers\"", 10, &rMany) == 0);
+    CHECK(rMany.nHits == 0u);
 
     /* 9f. SimHash64 near-dup collapse + lowConfidence OOD check */
     VelaFuseStats fstats = {0};

@@ -129,7 +129,7 @@ typedef struct {
 typedef struct {
     char     ext[32];
     char     pathSub[256];
-    bool     pathPrefix; /* no whole-name match exists: accept names starting with pathSub */
+    bool     pathPrefix; /* pathSub may be the start of a name */
     int8_t   kind;       /* -1 = any, else VelaLexKind */
     bool     hasNewer;
     uint64_t newerThan;  /* UNIX epoch seconds when hasNewer == true */
