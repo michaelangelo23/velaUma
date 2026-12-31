@@ -1252,6 +1252,46 @@ int velaLexSearch(const VelaLex *lex, const VelaDocs *docs,
     return velaLexSearchFiltered(lex, docs, query, k, NULL, out);
 }
 
+static bool postHasDoc(const VelaLex *lex, const VelaLexTerm *tm, uint32_t docId);
+
+/* The indexed singular or plural twin of a plain lowercase English word, or NULL. */
+static const VelaLexTerm *findNumberTwin(const VelaLex *lex, const char *w) {
+    size_t n = strlen(w);
+    if (n < 4u || n + 3u > VELA_LEX_TERM_CAP) return NULL;
+    for (size_t i = 0; i < n; i++) if (w[i] < 'a' || w[i] > 'z') return NULL;
+    char t[VELA_LEX_TERM_CAP];
+    const VelaLexTerm *tm = NULL;
+    char last = w[n - 1u], prev = w[n - 2u];
+    bool vowelY = strchr("aeiou", prev) != NULL;
+    bool hiss = last == 'x' || last == 'z' || (last == 'h' && (prev == 'c' || prev == 's')) || last == 's';
+    memcpy(t, w, n + 1u);
+    if (last == 's' && prev != 's' && prev != 'u' && prev != 'i') {
+        if (n >= 5u && strcmp(w + n - 3u, "ies") == 0) {
+            memcpy(t + n - 3u, "y", 2u);
+            tm = findTerm(lex, t);
+            if (tm) return tm;
+            memcpy(t, w, n + 1u);
+        }
+        if (prev == 'e' && n >= 6u && strchr("sxzho", w[n - 3u])) {
+            t[n - 2u] = '\0';
+            tm = findTerm(lex, t);
+            if (tm) return tm;
+            memcpy(t, w, n + 1u);
+        }
+        t[n - 1u] = '\0';
+        return n >= 5u ? findTerm(lex, t) : NULL;
+    }
+    if (last == 'o') { /* potato -> potatoes, but router demo -> demos */
+        memcpy(t + n, "es", 3u);
+        tm = findTerm(lex, t);
+        if (tm) return tm;
+    }
+    if (last == 'y' && !vowelY) memcpy(t + n - 1u, "ies", 4u);
+    else if (hiss) memcpy(t + n, "es", 3u);
+    else memcpy(t + n, "s", 2u);
+    return findTerm(lex, t);
+}
+
 int velaLexSearchFiltered(const VelaLex *lex, const VelaDocs *docs,
                            const char *query, uint32_t k,
                            const VelaLexFilter *filterOpt, VelaLexSearchRes *out) {
@@ -1466,14 +1506,22 @@ int velaLexSearchFiltered(const VelaLex *lex, const VelaDocs *docs,
     memset(docMap, 0xFF, hashCap * sizeof(uint32_t));
 
     double N = (double)lex->hdr.nChunks;
-    for (uint32_t qi = 0; qi < out->nQTerms; qi++) {
-        const VelaLexTerm *tm = findTerm(lex, out->qTerms[qi]);
+    /* Each word is scored first as typed; its singular/plural twin then adds only documents that
+     * lack the typed word, at a reduced weight, so existing scores never change. */
+    bool useTwins = out->qClass != VELA_Q_PHRASE && out->qClass != VELA_Q_PATH;
+    for (uint32_t step = 0; step < out->nQTerms * 2u; step++) {
+        uint32_t qi = step / 2u;
+        bool twin = (step & 1u) != 0u;
+        if (twin && !useTwins) continue;
+        const VelaLexTerm *typed = findTerm(lex, out->qTerms[qi]);
+        const VelaLexTerm *tm = twin ? findNumberTwin(lex, out->qTerms[qi]) : typed;
         if (!tm || tm->nPost == 0u) continue;
 
-        double df = (double)tm->df;
+        double df = (double)tm->df + (twin && typed ? (double)typed->df : 0.0);
         float idf = (float)log1p((N - df + 0.5) / (df + 0.5));
-        if (idf < 0.05f) idf = 0.05f;
-        out->qIdf[qi] = idf;
+        if (!(idf >= 0.05f)) idf = 0.05f;
+        if (twin) idf *= 0.4f;
+        else out->qIdf[qi] = idf;
 
         int primaryIdx = -1;
         for (uint32_t pi = 0; pi < nPrimaryExact; pi++) {
@@ -1494,6 +1542,7 @@ int velaLexSearchFiltered(const VelaLex *lex, const VelaDocs *docs,
             const VelaLexPost *p = &lex->posts[tm->postOff + j];
             uint32_t dId = p->docId;
             if (dId >= lex->hdr.nChunks) continue;
+            if (twin && postHasDoc(lex, typed, dId)) continue;
 
             if ((uint64_t)(accCount + 1u) * 10u >= (uint64_t)hashCap * 7u) {
                 if (hashCap > UINT32_MAX / 2u) { free(acc); free(docMap); return -1; }
@@ -1555,6 +1604,7 @@ int velaLexSearchFiltered(const VelaLex *lex, const VelaDocs *docs,
             }
             if (acc[aIdx].matched < 255u) acc[aIdx].matched++;
 
+            if (twin) continue; /* a twin is never an exact match */
             if (reqIdx >= 0 && reqIdx < 16) acc[aIdx].reqMask |= (uint16_t)(1u << reqIdx);
             if (primaryIdx >= 0 && primaryIdx < 16) {
                 if (p->tf[VELA_FIELD_SYM] > 0u)  acc[aIdx].primarySymMask  |= (uint16_t)(1u << primaryIdx);
@@ -1715,6 +1765,29 @@ static bool postHasDoc(const VelaLex *lex, const VelaLexTerm *tm, uint32_t docId
     return false;
 }
 
+/* Whole folder or file names only: "Net" must not match "Networking". A leading '/' anchors
+ * the filter at the start of the path; a file name may be given without its extension.
+ * With `prefix`, the last name may be cut short ("vela" for "velaUma"); callers use that
+ * only when no indexed file matches the whole name. */
+bool velaLexPathMatches(const char *path, const char *want, bool prefix) {
+    if (!want || !want[0]) return true;
+    if (!path) return false;
+    bool anchored = want[0] == '/';
+    if (want[0] == '.' && want[1] == '/') want += 2;
+    size_t wl = strlen(want), pl = strlen(path);
+    while (wl > 0u && want[wl - 1u] == '/') wl--;
+    if (wl == 0u) return true;
+    for (size_t i = 0; i + wl <= pl; i++) {
+        if (anchored && i > 0u) return false;
+        if (i > 0u && path[i - 1u] != '/') continue;
+        if (strncasecmp(path + i, want, wl) != 0) continue;
+        const char *end = path + i + wl;
+        if (prefix || *end == '\0' || *end == '/') return true;
+        if (*end == '.' && !strchr(end, '/') && !strchr(end + 1, '.')) return true;
+    }
+    return false;
+}
+
 bool velaLexMatchFilter(const VelaLex *lexOpt, const VelaDocs *docsOpt,
                         uint64_t origId, bool isVis,
                         uint8_t kind, const char *path, const VelaLexFilter *flt) {
@@ -1736,11 +1809,7 @@ bool velaLexMatchFilter(const VelaLex *lexOpt, const VelaDocs *docsOpt,
         }
         if (!strEndsWithI(path, extBuf)) return false;
     }
-    if (flt->pathSub[0]) {
-        if (!path || !ciContains(path, strlen(path), flt->pathSub, strlen(flt->pathSub))) {
-            return false;
-        }
-    }
+    if (!velaLexPathMatches(path, flt->pathSub, flt->pathPrefix)) return false;
     if (flt->nNeg > 0u) {
         for (uint32_t i = 0; i < flt->nNeg; i++) {
             const char *nt = flt->negTerms[i];
